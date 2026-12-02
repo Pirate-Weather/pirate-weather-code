@@ -34,7 +34,7 @@ LIGHTNING_RECENT_WINDOW_SECONDS = 15 * 60
 # rules out a storm nearer than this, and the API takes the GFS distance beyond.
 LIGHTNING_SEARCH_DISTANCE_M = 300_000.0
 # A recent strike within this distance (m) of a point with precipitation makes
-# the version 2 currently summary a thunderstorm.
+# the currently summary a thunderstorm (every API version).
 LIGHTNING_THUNDERSTORM_DISTANCE_M = 15_000.0
 # currently.lightningCount counts the recent strikes within this distance (m)
 # of the point, the same radius that makes a thunderstorm.

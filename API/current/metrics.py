@@ -2424,7 +2424,7 @@ def build_current_section(
     )
 
     # Satellite lightning (LibreWXR, never Time Machine): the nearest storm, and
-    # in version 2 a nearby strike makes current precipitation a thunderstorm
+    # a nearby strike makes current precipitation a thunderstorm (every version)
     lightning = (
         None
         if timeMachine
@@ -2837,8 +2837,7 @@ def build_current_section(
             currentDay,
             "current",
             icon,
-            lightning_nearby=version >= 2
-            and lightning is not None
+            lightning_nearby=lightning is not None
             and lightning[0] <= LIGHTNING_THUNDERSTORM_DISTANCE_M,
         )
     except Exception:
