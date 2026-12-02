@@ -465,9 +465,10 @@ def _librewxr_lightning(distance_m, bearing, count=0.0):
 
 def test_satellite_lightning_sets_nearest_storm_and_thunderstorm_summary():
     """Satellite lightning replaces the GFS nearest storm in `currently` for every
-    version, and in version 2 a strike within 15 km turns current rain into a
-    thunderstorm even when the models have no instability data (here, none) and
-    reports the strike count within 15 km as `lightningCount`. It
+    version, and a strike within 15 km turns current rain into a thunderstorm in
+    every version (so the summary does not differ between v1 and v2) even when
+    the models have no instability data (here, none). Version 2 also reports the
+    strike count within 15 km as `lightningCount`. It
     must not leak where it is not valid: no strike within the 300 km search only
     floors the GFS distance, and lightning fields computed over 20 minutes ago
     (a stalled export) fall back to GFS entirely, so a dead feed never reads as
@@ -476,7 +477,7 @@ def test_satellite_lightning_sets_nearest_storm_and_thunderstorm_summary():
     from API.api_utils import remove_conditional_fields
 
     # Three strikes, the nearest 8 km south: lightning wins, summary is a
-    # thunderstorm in v2 only, and lightningCount is a v2 field
+    # thunderstorm in every version, and lightningCount is a v2 field
     strikes = _librewxr_lightning(8_000.0, 180.0, count=3.0)
     v2 = _currently_with_lightning(strikes, version=2)
     assert v2["nearestStormDistance"] == pytest.approx(8.0)
@@ -486,7 +487,8 @@ def test_satellite_lightning_sets_nearest_storm_and_thunderstorm_summary():
     assert v2["summary"] == "thunderstorm"
     v1 = _currently_with_lightning(_librewxr_lightning(8_000.0, 180.0), version=1)
     assert v1["nearestStormDistance"] == pytest.approx(8.0)
-    assert v1["icon"] != "thunderstorm"
+    assert v1["icon"] == "thunderstorm"
+    assert v1["summary"] == v2["summary"]
     assert "lightningCount" not in remove_conditional_fields(
         dict(v1), version=1, time_machine=False, tm_extra=False
     )
