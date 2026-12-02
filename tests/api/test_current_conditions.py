@@ -504,6 +504,17 @@ def test_satellite_lightning_sets_nearest_storm_and_thunderstorm_summary():
         "thunderstorm",
         "thunderstorm",
     )
+    # Current conditions never hedge with "possible": rain below the icon
+    # threshold is nowcast noise and reads as no precipitation, unless a strike
+    # is nearby, which still makes it a thunderstorm
+    trace = dict(v2, precipIntensity=0.005, rainIntensity=0.005)
+    for icon_set in ("darksky", "pirate"):
+        text, trace_icon = calculate_text(trace, True, "current", icon_set)
+        assert "possible" not in str(text) and "rain" not in str(text)
+        assert "possible" not in trace_icon and "rain" not in trace_icon
+        assert calculate_text(
+            trace, True, "current", icon_set, lightning_nearby=True
+        ) == ("thunderstorm", "thunderstorm")
 
     # Covered, nothing within 300 km: GFS's 50 km storm is ruled out
     none_near = _currently_with_lightning(

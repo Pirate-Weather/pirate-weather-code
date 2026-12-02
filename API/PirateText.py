@@ -120,6 +120,20 @@ def calculate_text(
         eff_ice_intensity=hourObject.get("iceIntensity"),
     )
 
+    # Current conditions describe what is happening now, so they carry no
+    # "possible" hedge. Current summaries fix the chance of precipitation at 1,
+    # so "possible" here only marks an intensity below the icon threshold
+    # (0.02 mm/h liquid, 0.2 mm/h snow): mostly nowcast noise, reported as no
+    # precipitation, as the legacy current summary does. Nearby observed
+    # lightning still turns it into a thunderstorm below.
+    precip_detected = precipText is not None or precipIcon is not None
+    if (
+        type == "current"
+        and precipText is not None
+        and precipText.startswith("possible-")
+    ):
+        precipText = precipIcon = None
+
     windText, windIcon = calculate_wind_text(wind, icon, "both")
     visText, visIcon = calculate_vis_text(
         vis, temp, dewPoint, wind, smoke, icon, "both"
@@ -142,14 +156,15 @@ def calculate_text(
             dewpoint=dewPoint,
             temperature=temp,
         )
-        # Observed lightning overrides the stability score
-        if lightning_nearby:
-            thuText = thuIcon = "thunderstorm"
-            lightning_override = True
+    # Observed lightning overrides the stability score, including for
+    # precipitation too light to report on its own
+    if lightning_nearby and precip_detected:
+        thuText = thuIcon = "thunderstorm"
+        lightning_override = True
     skyText, skyIcon = calculate_sky_text(cloudCover, isDayTime, icon, "both")
 
     # If there is precipitation text use that and join with wind texts if they exist
-    if precipText is not None:
+    if precipText is not None or lightning_override:
         # If there are thunderstorms then use that text instead of the precipitation text unless it's a current summary and the thunderstorm text is just "possible thunderstorms"
         if thuText is not None and not (type == "current" and "possible" in thuText):
             c_text = thuText
