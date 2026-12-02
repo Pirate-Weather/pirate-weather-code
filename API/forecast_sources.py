@@ -1,12 +1,15 @@
 import datetime
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 
 import numpy as np
 
+from API.api_utils import relative_humidity_from_dewpoint_c
 from API.constants.model_const import (
     AIGEFS,
     AIGFS,
+    CFS,
     DWD_MOSMIX,
     ECMWF,
     ECMWF_AIFS,
@@ -16,13 +19,50 @@ from API.constants.model_const import (
     GFS,
     HRDPS,
     REPS,
+    RRFS,
     URMA,
 )
-from API.constants.shared_const import MISSING_DATA
+from API.constants.shared_const import MISSING_DATA, PUBLISH_SCHEDULE_HOURS
 from API.request.grid_indexing import GridIndexingResult
 from API.utils.geo import rounder
 
+SECONDS_PER_HOUR = 3600
+
 URMA_TIME_TOLERANCE_SECONDS = 300
+
+# The sources the per-element selections report as having supplied a value, as
+# the columns of the per-hour usage mask. The keys are the selection code's own
+# names: "hrrr" and "rrfs" stand for both of their hourly stores, "hrrrsubh" and
+# "rrfssubh" for the sub-hourly ones (select_used_sources maps them to flag names).
+USED_SOURCE_KEYS = (
+    "rrfs",
+    "rrfssubh",
+    "urma",
+    "rtma_ru",
+    "hrrrsubh",
+    "librewxr",
+    "nbm",
+    "hrrr",
+    "hrdps",
+    "reps",
+    "gdps",
+    "geps",
+    "ecmwf_ifs",
+    "era5",
+    "gfs",
+    "gefs",
+    "dwd_mosmix",
+    "rdaqa",
+    "raqdps",
+    "silam",
+    "cfs",
+)
+USED_SOURCE_COLUMN = {key: column for column, key in enumerate(USED_SOURCE_KEYS)}
+# The hourly stacks and the daily member masks call ECMWF IFS "ecmwf"
+USED_SOURCE_COLUMN["ecmwf"] = USED_SOURCE_COLUMN["ecmwf_ifs"]
+
+# sourceTimes keys that differ from the flags.sources name they belong to
+_SOURCE_TIME_KEYS = {"hrrr_subh": "hrrrsubh", "rrfs_subh": "rrfssubh"}
 
 
 @dataclass
@@ -30,23 +70,35 @@ class SourceMetadata:
     source_list: list[str]
     source_times: dict[str, str]
     source_idx: dict[str, dict]
+    # The sources that supplied at least one returned value and their run
+    # times (version 2 flags.sources / sourceTimes), in source_list order; set by
+    # select_used_sources. source_list stays the sources that were available.
+    used_sources: list[str] | None = None
+    used_source_times: dict[str, str] | None = None
+
+    # Run time of each source as unix seconds (the time sourceTimes shows), keyed
+    # by flags.sources name; next_update_time projects the next refresh from it.
+    source_run_times: dict[str, int] = field(default_factory=dict)
 
     def add(
         self,
         source: str,
         *,
-        time_value: str | None = None,
+        run_time: datetime.datetime | None = None,
+        time_fmt: str = "%Y-%m-%d %HZ",
         time_key: str | None = None,
     ) -> None:
         if source not in self.source_list:
             self.source_list.append(source)
-        if time_value is not None:
-            self.source_times[time_key or source] = time_value
+        if run_time is not None:
+            self.source_times[time_key or source] = run_time.strftime(time_fmt)
+            self.source_run_times[source] = int(run_time.timestamp())
 
     def drop(self, source: str, *, time_key: str | None = None) -> None:
         if source in self.source_list:
             self.source_list.remove(source)
         self.source_times.pop(time_key or source, None)
+        self.source_run_times.pop(source, None)
 
     def has_sources(self, *sources: str) -> bool:
         return all(src in self.source_list for src in sources)
@@ -69,6 +121,8 @@ class MergeResult:
     aifs: np.ndarray | None
     metadata: SourceMetadata
     urma: np.ndarray | None = None
+    rrfs: np.ndarray | None = None
+    cfs: np.ndarray | None = None
 
 
 def nearest_index(a, v) -> int:
@@ -79,34 +133,47 @@ def nearest_index(a, v) -> int:
     return idx if abs(right - v) < abs(v - left) else idx - 1
 
 
-def _format_run_time(
+def _aligned_rows(
+    times: np.ndarray, base_timestamp: float, num_hours: int
+) -> tuple[int, int, int]:
+    """Return ``(dest_start, src_start, rows)`` placing source rows at their valid hour.
+
+    Stores that keep a short history (GFS, ECMWF) start before local midnight
+    and are sliced from the row nearest midnight. Forecast-only stores start after
+    it, so their first row is placed at its own hour and the earlier hours stay
+    missing for the next source in the per-variable priority order to fill.
+    """
+    first_time = times[0]
+    if np.isfinite(first_time) and first_time > base_timestamp:
+        dest_start = round((first_time - base_timestamp) / 3600)
+        src_start = 0
+    else:
+        dest_start = 0
+        # A day that starts after the store ends (a future request, #689) has
+        # no rows here: the nearest row would be the store's last hour, copied
+        # onto local midnight. Only the end matters; an all-NaN row inside the
+        # store (NaN time) must not drop the whole store.
+        if not np.any(times >= base_timestamp - SECONDS_PER_HOUR + 1):
+            return 0, 0, 0
+        src_start = nearest_index(times, base_timestamp)
+    rows = max(0, min(len(times) - src_start, num_hours - dest_start))
+    return dest_start, src_start, rows
+
+
+def _rounded_run_time(
     run_time: float | np.generic | None,
     *,
     offset_hours: int = 0,
     round_to: int | None = None,
-    fmt: str = "%Y-%m-%d %HZ",
-) -> str | None:
+) -> datetime.datetime | None:
+    """A store's run time (unix seconds) as a UTC datetime, rounded as sourceTimes shows it."""
     if run_time is None:
         return None
 
-    runtime = datetime.datetime.fromtimestamp(int(run_time), datetime.UTC).replace(
-        tzinfo=None
-    )
+    runtime = datetime.datetime.fromtimestamp(int(run_time), datetime.UTC)
     if offset_hours:
         runtime -= datetime.timedelta(hours=offset_hours)
-    rounded = rounder(runtime, to=round_to) if round_to else rounder(runtime)
-    return rounded.strftime(fmt)
-
-
-def _format_rtma_time(data_out_rtma: np.ndarray) -> str | None:
-    if not isinstance(data_out_rtma, np.ndarray):
-        return None
-
-    rtma_timestamp = datetime.datetime.fromtimestamp(
-        int(data_out_rtma[0, 0]), datetime.UTC
-    ).replace(tzinfo=None)
-    rounded_rtma_time = rounder(rtma_timestamp, to=15)
-    return rounded_rtma_time.strftime("%Y-%m-%d %H:%MZ")
+    return rounder(runtime, to=round_to) if round_to else rounder(runtime)
 
 
 def build_source_metadata(
@@ -122,19 +189,52 @@ def build_source_metadata(
     if use_etopo:
         metadata.add("ETOPO1")
 
-    if isinstance(era5_merged, np.ndarray):
+    # Listed only if it has data for the request: a recent time-machine request
+    # can read ERA5 rows that are all NaN (hours ERA5 hasn't reached yet, which
+    # GFS history fills), and code that branches on "era5" assumes values.
+    if isinstance(era5_merged, np.ndarray) and np.isfinite(era5_merged[:, 1:]).any():
         metadata.add("era5")
+
+    # RRFS (include=rrfs). Each block is listed under the grid it came from
+    # ("rrfs" for 3 km CONUS, "rrfs_na" for 13 km North America), like HRRR's
+    # 0-18 and 18-48 h stores.
+    rrfs_grid = grid_result.rrfs_grid
+    if isinstance(grid_result.dataOut_rrfs_subh, np.ndarray):
+        metadata.add(
+            "rrfssubh",
+            run_time=_rounded_run_time(grid_result.rrfsSubhRunTime),
+            time_key="rrfs_subh",
+        )
+    if isinstance(grid_result.dataOut_rrfs, np.ndarray):
+        metadata.add(
+            f"{rrfs_grid}_0-18", run_time=_rounded_run_time(grid_result.rrfsRunTime)
+        )
+    if isinstance(grid_result.dataOut_rrfs_6h, np.ndarray):
+        metadata.add(
+            f"{rrfs_grid}_18-83",
+            run_time=_rounded_run_time(grid_result.rrfs6hRunTime),
+        )
 
     if isinstance(grid_result.dataOut, np.ndarray):
         metadata.add(
             "hrrrsubh",
-            time_value=_format_run_time(grid_result.subhRunTime),
+            run_time=_rounded_run_time(grid_result.subhRunTime),
             time_key="hrrr_subh",
         )
 
-    if isinstance(grid_result.dataOut_rtma_ru, np.ndarray) and not time_machine:
+    if isinstance(grid_result.dataOut_librewxr, np.ndarray):
         metadata.add(
-            "rtma_ru", time_value=_format_rtma_time(grid_result.dataOut_rtma_ru)
+            "librewxr",
+            run_time=_rounded_run_time(grid_result.librewxrRunTime, round_to=10),
+            time_fmt="%Y-%m-%d %H:%MZ",
+        )
+
+    if isinstance(grid_result.dataOut_rtma_ru, np.ndarray) and not time_machine:
+        # RTMA-RU is an analysis: its run time is the valid time (15-minute cycles)
+        metadata.add(
+            "rtma_ru",
+            run_time=_rounded_run_time(grid_result.dataOut_rtma_ru[0, 0], round_to=15),
+            time_fmt="%Y-%m-%d %H:%MZ",
         )
         metadata.source_idx["rtma_ru"] = {
             "x": int(grid_result.x_rtma),
@@ -147,35 +247,34 @@ def build_source_metadata(
         if not time_machine:
             metadata.add(
                 "hrrr_0-18",
-                time_value=_format_run_time(grid_result.hrrrhRunTime),
+                run_time=_rounded_run_time(grid_result.hrrrhRunTime),
             )
         else:
             metadata.add("hrrr")
 
     if isinstance(grid_result.dataOut_nbm, np.ndarray):
         if not time_machine:
-            metadata.add("nbm", time_value=_format_run_time(grid_result.nbmRunTime))
+            metadata.add("nbm", run_time=_rounded_run_time(grid_result.nbmRunTime))
         else:
             metadata.add("nbm")
 
     if isinstance(grid_result.dataOut_dwd_mosmix, np.ndarray) and not time_machine:
         metadata.add(
-            "dwd_mosmix", time_value=_format_run_time(grid_result.dwdMosmixRunTime)
+            "dwd_mosmix", run_time=_rounded_run_time(grid_result.dwdMosmixRunTime)
         )
 
     if isinstance(grid_result.dataOut_ecmwf, np.ndarray) and not time_machine:
-        metadata.add("ecmwf_ifs", time_value=_format_run_time(grid_result.ecmwfRunTime))
+        metadata.add("ecmwf_ifs", run_time=_rounded_run_time(grid_result.ecmwfRunTime))
 
     if isinstance(grid_result.dataOut_h2, np.ndarray):
         metadata.add(
             "hrrr_18-48",
-            time_value=_format_run_time(
-                grid_result.h2RunTime, offset_hours=18, round_to=None
-            ),
+            # The 18-48 h store starts at lead 18
+            run_time=_rounded_run_time(grid_result.h2RunTime, offset_hours=18),
         )
 
     if isinstance(grid_result.dataOut_gfs, np.ndarray):
-        metadata.add("gfs", time_value=_format_run_time(grid_result.gfsRunTime))
+        metadata.add("gfs", run_time=_rounded_run_time(grid_result.gfsRunTime))
         metadata.source_idx["gfs"] = {
             "x": int(grid_result.x_p),
             "y": int(grid_result.y_p),
@@ -184,31 +283,51 @@ def build_source_metadata(
         }
 
     if isinstance(grid_result.dataOut_gefs, np.ndarray):
-        metadata.add("gefs", time_value=_format_run_time(grid_result.gefsRunTime))
+        metadata.add("gefs", run_time=_rounded_run_time(grid_result.gefsRunTime))
+
+    # CFS is only read for a future day past the GFS store (grid_indexing)
+    if isinstance(grid_result.dataOut_cfs, np.ndarray):
+        metadata.add("cfs", run_time=_rounded_run_time(grid_result.cfsRunTime))
 
     if isinstance(grid_result.dataOut_hrdps, np.ndarray):
-        metadata.add("hrdps", time_value=_format_run_time(grid_result.hrdpsRunTime))
+        metadata.add("hrdps", run_time=_rounded_run_time(grid_result.hrdpsRunTime))
 
     if isinstance(grid_result.dataOut_gdps, np.ndarray):
-        metadata.add("gdps", time_value=_format_run_time(grid_result.gdpsRunTime))
+        metadata.add("gdps", run_time=_rounded_run_time(grid_result.gdpsRunTime))
 
     if isinstance(grid_result.dataOut_geps, np.ndarray):
-        metadata.add("geps", time_value=_format_run_time(grid_result.gepsRunTime))
+        metadata.add("geps", run_time=_rounded_run_time(grid_result.gepsRunTime))
 
     if isinstance(grid_result.dataOut_reps, np.ndarray):
-        metadata.add("reps", time_value=_format_run_time(grid_result.repsRunTime))
+        metadata.add("reps", run_time=_rounded_run_time(grid_result.repsRunTime))
 
     if isinstance(grid_result.dataOut_aigfs, np.ndarray):
-        metadata.add("aigfs", time_value=_format_run_time(grid_result.aigfsRunTime))
+        metadata.add("aigfs", run_time=_rounded_run_time(grid_result.aigfsRunTime))
 
     if isinstance(grid_result.dataOut_aigefs, np.ndarray):
-        metadata.add("aigefs", time_value=_format_run_time(grid_result.aigefsRunTime))
+        metadata.add("aigefs", run_time=_rounded_run_time(grid_result.aigefsRunTime))
 
     if isinstance(grid_result.dataOut_aifs, np.ndarray):
-        metadata.add("ecmwf_aifs", time_value=_format_run_time(grid_result.aifsRunTime))
+        metadata.add("ecmwf_aifs", run_time=_rounded_run_time(grid_result.aifsRunTime))
+
+    # RDAQA's run time is its newest analysis hour. It is on the RAQDPS grid, so
+    # its cell is RAQDPS's.
+    if isinstance(grid_result.dataOut_rdaqa, np.ndarray):
+        metadata.add("rdaqa", run_time=_rounded_run_time(grid_result.rdaqaRunTime))
+        if grid_result.x_raqdps is not None and grid_result.y_raqdps is not None:
+            metadata.source_idx["rdaqa"] = {
+                "x": int(grid_result.x_raqdps),
+                "y": int(grid_result.y_raqdps),
+                "lat": round(float(grid_result.raqdps_lat), 2)
+                if grid_result.raqdps_lat is not None
+                else None,
+                "lon": round(float(grid_result.raqdps_lon), 2)
+                if grid_result.raqdps_lon is not None
+                else None,
+            }
 
     if isinstance(grid_result.dataOut_raqdps, np.ndarray):
-        metadata.add("raqdps", time_value=_format_run_time(grid_result.raqdpsRunTime))
+        metadata.add("raqdps", run_time=_rounded_run_time(grid_result.raqdpsRunTime))
         if grid_result.x_raqdps is not None and grid_result.y_raqdps is not None:
             metadata.source_idx["raqdps"] = {
                 "x": int(grid_result.x_raqdps),
@@ -222,7 +341,7 @@ def build_source_metadata(
             }
 
     if isinstance(grid_result.dataOut_silam, np.ndarray):
-        metadata.add("silam", time_value=_format_run_time(grid_result.silamRunTime))
+        metadata.add("silam", run_time=_rounded_run_time(grid_result.silamRunTime))
         if grid_result.x_silam is not None and grid_result.y_silam is not None:
             metadata.source_idx["silam"] = {
                 "x": int(grid_result.x_silam),
@@ -239,57 +358,247 @@ def build_source_metadata(
 
 
 def _merge_aigfs_as_gfs(
-    data_aigfs: np.ndarray, start_idx: int, num_hours: int
+    data_aigfs: np.ndarray, base_timestamp: float, num_hours: int
 ) -> np.ndarray:
     merged = np.full((num_hours, max(GFS.values()) + 1), MISSING_DATA)
-    end_idx = min(len(data_aigfs), num_hours + start_idx)
-    src = data_aigfs[start_idx:end_idx, :]
-    rows = end_idx - start_idx
-    merged[:rows, 0] = src[:, 0]
-    merged[:rows, GFS["pressure"]] = src[:, AIGFS["pressure"]]
-    merged[:rows, GFS["temp"]] = src[:, AIGFS["temp"]]
-    merged[:rows, GFS["wind_u"]] = src[:, AIGFS["wind_u"]]
-    merged[:rows, GFS["wind_v"]] = src[:, AIGFS["wind_v"]]
-    merged[:rows, GFS["accum"]] = src[:, AIGFS["accum"]]
-    merged[:rows, GFS["intensity"]] = src[:, AIGFS["accum"]]
+    dest_start, src_start, rows = _aligned_rows(
+        data_aigfs[:, 0], base_timestamp, num_hours
+    )
+    src = data_aigfs[src_start : src_start + rows, :]
+    out = merged[dest_start : dest_start + rows]
+    out[:, 0] = src[:, 0]
+    out[:, GFS["pressure"]] = src[:, AIGFS["pressure"]]
+    out[:, GFS["temp"]] = src[:, AIGFS["temp"]]
+    out[:, GFS["wind_u"]] = src[:, AIGFS["wind_u"]]
+    out[:, GFS["wind_v"]] = src[:, AIGFS["wind_v"]]
+    out[:, GFS["accum"]] = src[:, AIGFS["accum"]]
+    out[:, GFS["intensity"]] = src[:, AIGFS["accum"]]
     return merged
 
 
+def member_mask_columns(index_map: dict) -> list[int]:
+    """The member bitmask word columns of a model's column map, in word order."""
+    keys = sorted(key for key in index_map if key.startswith("member_mask_"))
+    return [index_map[key] for key in keys]
+
+
+def _copy_member_mask_columns(out, src, target_map: dict, source_map: dict) -> None:
+    """Copy the AI ensemble's member bitmask words into the columns of the model
+    it stands in for (equal member counts, see ENSEMBLE_MEMBER_COUNTS). A store
+    from before the masks is narrower and leaves the columns missing, so the daily
+    probability falls back to the hourly maximum."""
+    source_columns = member_mask_columns(source_map)
+    if src.shape[1] > max(source_columns):
+        out[:, member_mask_columns(target_map)] = src[:, source_columns]
+
+
 def _merge_aigefs_as_gefs(
-    data_aigefs: np.ndarray, start_idx: int, num_hours: int
+    data_aigefs: np.ndarray, base_timestamp: float, num_hours: int
 ) -> np.ndarray:
     merged = np.full((num_hours, max(GEFS.values()) + 1), MISSING_DATA)
-    end_idx = min(len(data_aigefs), num_hours + start_idx)
-    src = data_aigefs[start_idx:end_idx, :]
-    rows = end_idx - start_idx
-    merged[:rows, 0] = src[:, 0]
-    merged[:rows, GEFS["prob"]] = src[:, AIGEFS["prob"]]
-    merged[:rows, GEFS["accum"]] = src[:, AIGEFS["accum"]]
-    merged[:rows, GEFS["error"]] = src[:, AIGEFS["error"]]
+    dest_start, src_start, rows = _aligned_rows(
+        data_aigefs[:, 0], base_timestamp, num_hours
+    )
+    src = data_aigefs[src_start : src_start + rows, :]
+    out = merged[dest_start : dest_start + rows]
+    out[:, 0] = src[:, 0]
+    out[:, GEFS["prob"]] = src[:, AIGEFS["prob"]]
+    out[:, GEFS["accum"]] = src[:, AIGEFS["accum"]]
+    out[:, GEFS["error"]] = src[:, AIGEFS["error"]]
+    _copy_member_mask_columns(out, src, GEFS, AIGEFS)
     return merged
 
 
 def _merge_aifs_as_ecmwf(
-    data_aifs: np.ndarray, start_idx: int, num_hours: int
+    data_aifs: np.ndarray, base_timestamp: float, num_hours: int
 ) -> np.ndarray:
     merged = np.full((num_hours, max(ECMWF.values()) + 1), MISSING_DATA)
-    end_idx = min(len(data_aifs), num_hours + start_idx)
-    src = data_aifs[start_idx:end_idx, :]
-    rows = end_idx - start_idx
-    merged[:rows, 0] = src[:, 0]
-    merged[:rows, ECMWF["pressure"]] = src[:, ECMWF_AIFS["pressure"]]
-    merged[:rows, ECMWF["temp"]] = src[:, ECMWF_AIFS["temp"]]
-    merged[:rows, ECMWF["dew"]] = src[:, ECMWF_AIFS["dew"]]
-    merged[:rows, ECMWF["wind_u"]] = src[:, ECMWF_AIFS["wind_u"]]
-    merged[:rows, ECMWF["wind_v"]] = src[:, ECMWF_AIFS["wind_v"]]
-    merged[:rows, ECMWF["ptype"]] = src[:, ECMWF_AIFS["ptype"]]
-    merged[:rows, ECMWF["cloud"]] = src[:, ECMWF_AIFS["cloud"]]
-    merged[:rows, ECMWF["prob"]] = src[:, ECMWF_AIFS["prob"]]
-    merged[:rows, ECMWF["accum_mean"]] = src[:, ECMWF_AIFS["accum_mean"]]
-    merged[:rows, ECMWF["accum_stddev"]] = src[:, ECMWF_AIFS["accum_stddev"]]
-    merged[:rows, ECMWF["accum"]] = src[:, ECMWF_AIFS["accum_mean"]]
-    merged[:rows, ECMWF["intensity"]] = src[:, ECMWF_AIFS["accum_mean"]]
+    dest_start, src_start, rows = _aligned_rows(
+        data_aifs[:, 0], base_timestamp, num_hours
+    )
+    src = data_aifs[src_start : src_start + rows, :]
+    out = merged[dest_start : dest_start + rows]
+    out[:, 0] = src[:, 0]
+    out[:, ECMWF["pressure"]] = src[:, ECMWF_AIFS["pressure"]]
+    out[:, ECMWF["temp"]] = src[:, ECMWF_AIFS["temp"]]
+    out[:, ECMWF["dew"]] = src[:, ECMWF_AIFS["dew"]]
+    out[:, ECMWF["wind_u"]] = src[:, ECMWF_AIFS["wind_u"]]
+    out[:, ECMWF["wind_v"]] = src[:, ECMWF_AIFS["wind_v"]]
+    out[:, ECMWF["ptype"]] = src[:, ECMWF_AIFS["ptype"]]
+    out[:, ECMWF["cloud"]] = src[:, ECMWF_AIFS["cloud"]]
+    out[:, ECMWF["prob"]] = src[:, ECMWF_AIFS["prob"]]
+    out[:, ECMWF["accum_mean"]] = src[:, ECMWF_AIFS["accum_mean"]]
+    out[:, ECMWF["accum_stddev"]] = src[:, ECMWF_AIFS["accum_stddev"]]
+    out[:, ECMWF["accum"]] = src[:, ECMWF_AIFS["accum_mean"]]
+    out[:, ECMWF["intensity"]] = src[:, ECMWF_AIFS["accum_mean"]]
+    _copy_member_mask_columns(out, src, ECMWF, ECMWF_AIFS)
+    # The AIFS store has no humidity column, unlike the IFS store it stands in for.
+    # Temperatures are already in Celsius here (convert_data_to_celsius runs first).
+    out[:, ECMWF["humidity"]] = (
+        relative_humidity_from_dewpoint_c(
+            src[:, ECMWF_AIFS["temp"]], src[:, ECMWF_AIFS["dew"]]
+        )
+        * 100.0
+    )
     return merged
+
+
+def _used_flag_names(key, source_list, *, time_machine, rrfs_grid):
+    """The flags.sources names a selection key stands for."""
+    if key == "hrrr":
+        # Both HRRR stores are merged into one hourly array (forecast only)
+        return ("hrrr",) if time_machine else ("hrrr_0-18", "hrrr_18-48")
+    if key == "rrfssubh" and "rrfssubh" not in source_list:
+        # The minutely RRFS fields were interpolated from the hourly store
+        key = "rrfs"
+    if key == "rrfs":
+        return (f"{rrfs_grid}_0-18", f"{rrfs_grid}_18-83")
+    return (key,)
+
+
+def select_used_sources(
+    metadata: SourceMetadata,
+    used_hours: np.ndarray,
+    *,
+    minutely_used: set[str],
+    current_used: set[str],
+    daily_used: set[str],
+    ai_blends: dict | None,
+    ex_currently: bool,
+    ex_minutely: bool,
+    ex_hourly: bool,
+    ex_daily: bool,
+    day_night: bool,
+    time_machine: bool,
+    base_time_offset: int,
+    output_hours: int,
+    rrfs_grid: str | None,
+) -> list[str]:
+    """Pick the sources that supplied at least one returned value (#554).
+
+    ``metadata.source_list`` is every source read for the request; version 2
+    flags show only those whose values reached a returned block:
+    - hourly: the source of each value in the returned hours (``used_hours``);
+    - daily / day_night: every hour, as each feeds a day's aggregate, plus the
+      ensembles whose member share became a day's probability (``daily_used``);
+    - minutely, and currently (whose precipitation is the first minute's):
+      the minutely selections (``minutely_used``);
+    - currently: its own per-field selections (``current_used``);
+    - ETOPO1, for the elevation every response carries.
+
+    Args:
+        metadata: The request's source metadata. Its ``used_sources`` and
+            ``used_source_times`` are set from its ``source_list`` (keeping
+            that order) and ``source_times``.
+        used_hours: (hours, USED_SOURCE_KEYS) bool mask of the source each
+            hourly value came from (the hourly block, plus air quality).
+        minutely_used, current_used, daily_used: The selection keys the
+            minutely, currently and daily member-share selections took.
+        ai_blends: ``{key: (ai_name, ai_hours, base_hours)}`` under
+            include=aimodels, where an AI model was merged into the array of
+            the conventional model ``key``: the hours where each of the two
+            supplied values, so each is listed only if it supplied a counted
+            hour. Minutely and currently selections count as the current hour
+            and the next.
+        ex_currently, ex_minutely, ex_hourly, ex_daily: The blocks excluded.
+        day_night: Whether the day_night block is returned.
+        time_machine: Whether this is a time machine request.
+        base_time_offset: The current hour's row (forecast requests).
+        output_hours: The hourly rows returned (48, or 168 with extend=hourly).
+        rrfs_grid: The RRFS grid read ("rrfs" or "rrfs_na"), if any.
+
+    Returns:
+        The used sources (also set on ``metadata``).
+    """
+    hourly_start = 0 if time_machine else base_time_offset
+    current_rows = slice(hourly_start, hourly_start + 2)
+    counted = np.zeros_like(used_hours)
+    if not ex_daily or day_night:
+        counted[:] = used_hours
+        for key in daily_used:
+            counted[:, USED_SOURCE_COLUMN[key]] = True
+    elif not ex_hourly:
+        hourly_rows = slice(hourly_start, hourly_start + output_hours)
+        counted[hourly_rows] = used_hours[hourly_rows]
+    selections = []
+    if not ex_currently or not ex_minutely:
+        selections.append(minutely_used)
+    if not ex_currently:
+        selections.append(current_used)
+    for keys in selections:
+        for key in keys:
+            counted[current_rows, USED_SOURCE_COLUMN[key]] = True
+
+    ai_blends = ai_blends or {}
+    used_names = set()
+    for column in np.flatnonzero(counted.any(axis=0)):
+        key = USED_SOURCE_KEYS[column]
+        blend = ai_blends.get(key)
+        if blend is not None:
+            ai_name, ai_hours, base_hours = blend
+            hours = counted[:, column]
+            if (hours & ai_hours).any():
+                used_names.add(ai_name)
+            if not (hours & base_hours).any():
+                continue
+        used_names.update(
+            _used_flag_names(
+                key,
+                metadata.source_list,
+                time_machine=time_machine,
+                rrfs_grid=rrfs_grid,
+            )
+        )
+
+    # Every response carries the elevation
+    used_names.add("ETOPO1")
+
+    metadata.used_sources = [
+        source for source in metadata.source_list if source in used_names
+    ]
+    metadata.used_source_times = {
+        time_key: run_time
+        for time_key, run_time in metadata.source_times.items()
+        if _SOURCE_TIME_KEYS.get(time_key, time_key) in used_names
+    }
+    return metadata.used_sources
+
+
+def next_update_time(metadata: SourceMetadata, now_timestamp: float) -> int | None:
+    """When the forecast should next refresh: version 2 ``flags.nextUpdate`` (#668).
+
+    The earliest expected publish of a new run among the sources used in the
+    response (``metadata.used_sources``), from each one's run time and its
+    ``PUBLISH_SCHEDULE_HOURS`` entry. A run that is overdue (a late ingest, or a
+    cycle that never came) rolls forward by whole cycles to the next scheduled
+    publish, so the value is never in the past. Sources without a schedule
+    (ETOPO1, ERA5) or without a run time are skipped.
+
+    Args:
+        metadata: The request's source metadata, after ``select_used_sources``.
+        now_timestamp: The request's current time, unix seconds (UTC).
+
+    Returns:
+        The expected publish time in unix seconds, or None if no used source
+        has a schedule.
+    """
+    next_update = None
+    for source in metadata.used_sources or ():
+        schedule = PUBLISH_SCHEDULE_HOURS.get(source)
+        run_time = metadata.source_run_times.get(source)
+        if schedule is None or run_time is None:
+            continue
+        interval_hours, delay_hours = schedule
+        interval_seconds = interval_hours * 3600
+        expected = run_time + (interval_hours + delay_hours) * 3600
+        if expected <= now_timestamp:
+            missed_cycles = (
+                math.floor((now_timestamp - expected) / interval_seconds) + 1
+            )
+            expected += missed_cycles * interval_seconds
+        if next_update is None or expected < next_update:
+            next_update = expected
+    return None if next_update is None else int(next_update)
 
 
 def add_etopo_source(
@@ -308,43 +617,74 @@ def add_etopo_source(
     }
 
 
-def _merge_hrrr_blocks(
-    data_hrrrh: np.ndarray,
-    data_h2: np.ndarray,
-    hrrr_start_idx: int,
-    h2_start_idx: int,
-    num_hours: int,
-) -> np.ndarray:
-    merged = np.full((num_hours, data_h2.shape[1]), MISSING_DATA)
-    common_cols = min(data_hrrrh.shape[1], data_h2.shape[1])
-    hrrr_rows = len(data_hrrrh) - hrrr_start_idx
-    h2_rows = len(data_h2) - h2_start_idx
-    total_rows = min(hrrr_rows + h2_rows, num_hours)
-    merged[0:total_rows, 0:common_cols] = np.concatenate(
-        (
-            data_hrrrh[hrrr_start_idx:, 0:common_cols],
-            data_h2[h2_start_idx:, 0:common_cols],
-        ),
-        axis=0,
-    )[0:total_rows, :]
-    return merged
-
-
 def _merge_simple_source(
     data: np.ndarray,
-    start_idx: int,
+    base_timestamp: float,
     num_hours: int,
     target_columns: int,
     *,
     source_columns: int | None = None,
 ) -> np.ndarray:
     merged = np.full((num_hours, target_columns), MISSING_DATA)
-    end_idx = min(len(data), num_hours + start_idx)
-    copy_columns = source_columns or target_columns
-    merged[0 : (end_idx - start_idx), 0:copy_columns] = data[
-        start_idx:end_idx, 0:copy_columns
+    dest_start, src_start, rows = _aligned_rows(data[:, 0], base_timestamp, num_hours)
+    # A store can be wider than the API's column map while an older API serves a
+    # newer store (columns are only ever appended); the extra columns are ignored
+    copy_columns = min(source_columns or target_columns, target_columns)
+    merged[dest_start : dest_start + rows, 0:copy_columns] = data[
+        src_start : src_start + rows, 0:copy_columns
     ]
     return merged
+
+
+def _merge_hrrr_blocks(
+    data_hrrrh: np.ndarray,
+    data_h2: np.ndarray,
+    base_timestamp: float,
+    num_hours: int,
+) -> np.ndarray:
+    # The HRRR 18-48 h store continues where the hourly 0-18 h store ends.
+    h2_start_idx = nearest_index(data_h2[:, 0], data_hrrrh[-1, 0]) + 1
+    common_cols = min(data_hrrrh.shape[1], data_h2.shape[1])
+    hrrr_combined = np.concatenate(
+        (data_hrrrh[:, 0:common_cols], data_h2[h2_start_idx:, 0:common_cols]),
+        axis=0,
+    )
+    return _merge_simple_source(
+        hrrr_combined,
+        base_timestamp,
+        num_hours,
+        data_h2.shape[1],
+        source_columns=common_cols,
+    )
+
+
+def _merge_rrfs_blocks(
+    data_rrfs: np.ndarray | None,
+    data_rrfs_6h: np.ndarray | None,
+    base_timestamp: float,
+    num_hours: int,
+) -> np.ndarray:
+    """Join the RRFS hourly (1-18 h) and 6-hourly (18-83 h) stores.
+
+    The two come from different runs (the 6-hourly store only updates at 00,
+    06, 12 and 18z), so the hourly rows are kept and the 6-hourly store
+    continues from the first time after them. Either store may be missing on
+    its own (the AWS bucket drops cycles); the other is then used alone.
+    """
+    if data_rrfs is None:
+        rrfs_combined = data_rrfs_6h
+    elif data_rrfs_6h is None:
+        rrfs_combined = data_rrfs
+    else:
+        last_hourly_time = np.nanmax(data_rrfs[:, 0])
+        later_rows = data_rrfs_6h[:, 0] > last_hourly_time
+        rrfs_combined = np.concatenate(
+            (data_rrfs[np.isfinite(data_rrfs[:, 0])], data_rrfs_6h[later_rows]),
+            axis=0,
+        )
+    return _merge_simple_source(
+        rrfs_combined, base_timestamp, num_hours, max(RRFS.values()) + 1
+    )
 
 
 def _merge_urma_source(
@@ -396,6 +736,10 @@ def merge_hourly_models(
     loc_tag: str,
     data_urma: np.ndarray | None = None,
     urma_min_timestamp: float | None = None,
+    data_rrfs: np.ndarray | None = None,
+    data_rrfs_6h: np.ndarray | None = None,
+    rrfs_grid: str | None = None,
+    data_cfs: np.ndarray | None = None,
 ) -> MergeResult:
     hrrr_merged = None
     nbm_merged = None
@@ -411,13 +755,26 @@ def merge_hourly_models(
     aigefs_merged = None
     aifs_merged = None
     urma_merged = None
+    rrfs_merged = None
+    cfs_merged = None
+
+    if rrfs_grid is not None and (data_rrfs is not None or data_rrfs_6h is not None):
+        rrfs_merged = _merge_rrfs_blocks(
+            data_rrfs, data_rrfs_6h, base_day_utc_grib, num_hours
+        )
+        if not np.isfinite(rrfs_merged[:, 0]).any():
+            rrfs_merged = None
+            metadata.drop(f"{rrfs_grid}_0-18")
+            metadata.drop(f"{rrfs_grid}_18-83")
+            metadata.drop("rrfssubh", time_key="rrfs_subh")
+            logger.warning("RRFS data not available for the requested time range.")
 
     if isinstance(data_urma, np.ndarray) and urma_min_timestamp is not None:
         urma_merged, latest_urma_time = _merge_urma_source(
             data_urma, base_day_utc_grib, num_hours, urma_min_timestamp
         )
         if urma_merged is not None:
-            metadata.add("urma", time_value=_format_run_time(latest_urma_time))
+            metadata.add("urma", run_time=_rounded_run_time(latest_urma_time))
 
     try:
         if (
@@ -425,27 +782,23 @@ def merge_hourly_models(
             and isinstance(data_hrrrh, np.ndarray)
             and isinstance(data_h2, np.ndarray)
         ):
-            hrrr_start_idx = nearest_index(data_hrrrh[:, 0], base_day_utc_grib)
-            h2_start_idx = nearest_index(data_h2[:, 0], data_hrrrh[-1, 0]) + 1
-
-            if (h2_start_idx < 1) or (hrrr_start_idx < 2):
+            hrrr_merged = _merge_hrrr_blocks(
+                data_hrrrh, data_h2, base_day_utc_grib, num_hours
+            )
+            if not np.isfinite(hrrr_merged[:, 0]).any():
+                hrrr_merged = None
                 metadata.drop("hrrr_18-48")
                 metadata.drop("hrrr_0-18")
                 logger.error("HRRR data not available for the requested time range.")
-            else:
-                hrrr_merged = _merge_hrrr_blocks(
-                    data_hrrrh, data_h2, hrrr_start_idx, h2_start_idx, num_hours
-                )
 
         if "nbm" in metadata.source_list and isinstance(data_nbm, np.ndarray):
-            nbm_start_idx = nearest_index(data_nbm[:, 0], base_day_utc_grib)
-            if nbm_start_idx < 1:
+            nbm_merged = _merge_simple_source(
+                data_nbm, base_day_utc_grib, num_hours, data_nbm.shape[1]
+            )
+            if not np.isfinite(nbm_merged[:, 0]).any():
+                nbm_merged = None
                 metadata.drop("nbm")
                 logger.error("NBM data not available for the requested time range.")
-            else:
-                nbm_merged = _merge_simple_source(
-                    data_nbm, nbm_start_idx, num_hours, data_nbm.shape[1]
-                )
 
     except Exception:
         logger.exception(
@@ -457,117 +810,95 @@ def merge_hourly_models(
         metadata.drop("hrrrsubh", time_key="hrrr_subh")
 
     if "dwd_mosmix" in metadata.source_list and isinstance(data_dwd_mosmix, np.ndarray):
-        dwd_start_idx = nearest_index(data_dwd_mosmix[:, 0], base_day_utc_grib)
-
-        # Check if we have valid data at the start index
-        if dwd_start_idx >= len(data_dwd_mosmix):
-            logger.warning(
-                f"DWD MOSMIX start index ({dwd_start_idx}) exceeds data length ({len(data_dwd_mosmix)}) {loc_tag}"
-            )
-            metadata.drop("dwd_mosmix")
-        elif dwd_start_idx < 0:
-            logger.warning(
-                f"DWD MOSMIX start index is negative ({dwd_start_idx}) {loc_tag}"
-            )
-            metadata.drop("dwd_mosmix")
-        else:
-            # Check if the data at start_idx is actually at or after the base_day_utc_grib
-            data_time = data_dwd_mosmix[dwd_start_idx, 0]
-            time_diff_hours = (data_time - base_day_utc_grib) / 3600
-
-            logger.debug(
-                f"DWD MOSMIX merge: start_idx={dwd_start_idx}, "
-                f"base_day_utc={base_day_utc_grib}, data_time={data_time}, "
-                f"diff={time_diff_hours:.1f}h {loc_tag}"
-            )
-
-            # If the data starts significantly after the base day, we need to account for the offset
-            # Use timestamp-based alignment instead of index-based copying
-            dwd_mosmix_merged = np.full(
-                (num_hours, max(DWD_MOSMIX.values()) + 1), MISSING_DATA
-            )
-
-            dwd_mosmix_merged = _merge_simple_source(
-                data_dwd_mosmix, dwd_start_idx, num_hours, max(DWD_MOSMIX.values()) + 1
-            )
+        dwd_mosmix_merged = _merge_simple_source(
+            data_dwd_mosmix,
+            base_day_utc_grib,
+            num_hours,
+            max(DWD_MOSMIX.values()) + 1,
+        )
 
     if "gfs" in metadata.source_list and isinstance(data_gfs, np.ndarray):
-        gfs_start_idx = nearest_index(data_gfs[:, 0], base_day_utc_grib)
         gfs_merged = _merge_simple_source(
             data_gfs,
-            gfs_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(GFS.values()) + 1,
             source_columns=data_gfs.shape[1],
         )
 
     if "ecmwf_ifs" in metadata.source_list and isinstance(data_ecmwf, np.ndarray):
-        ecmwf_start_idx = nearest_index(data_ecmwf[:, 0], base_day_utc_grib)
         ecmwf_merged = _merge_simple_source(
             data_ecmwf,
-            ecmwf_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(ECMWF.values()) + 1,
             source_columns=data_ecmwf.shape[1],
         )
 
     if "gefs" in metadata.source_list and isinstance(data_gefs, np.ndarray):
-        gefs_start_idx = nearest_index(data_gefs[:, 0], base_day_utc_grib)
         gefs_merged = _merge_simple_source(
-            data_gefs, gefs_start_idx, num_hours, data_gefs.shape[1]
+            data_gefs,
+            base_day_utc_grib,
+            num_hours,
+            max(GEFS.values()) + 1,
+            source_columns=data_gefs.shape[1],
         )
 
     if "hrdps" in metadata.source_list and isinstance(data_hrdps, np.ndarray):
-        hrdps_start_idx = nearest_index(data_hrdps[:, 0], base_day_utc_grib)
         hrdps_merged = _merge_simple_source(
             data_hrdps,
-            hrdps_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(HRDPS.values()) + 1,
             source_columns=data_hrdps.shape[1],
         )
 
     if "gdps" in metadata.source_list and isinstance(data_gdps, np.ndarray):
-        gdps_start_idx = nearest_index(data_gdps[:, 0], base_day_utc_grib)
         gdps_merged = _merge_simple_source(
             data_gdps,
-            gdps_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(GDPS.values()) + 1,
             source_columns=data_gdps.shape[1],
         )
 
     if "geps" in metadata.source_list and isinstance(data_geps, np.ndarray):
-        geps_start_idx = nearest_index(data_geps[:, 0], base_day_utc_grib)
         geps_merged = _merge_simple_source(
             data_geps,
-            geps_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(GEPS.values()) + 1,
             source_columns=data_geps.shape[1],
         )
 
     if "reps" in metadata.source_list and isinstance(data_reps, np.ndarray):
-        reps_start_idx = nearest_index(data_reps[:, 0], base_day_utc_grib)
         reps_merged = _merge_simple_source(
             data_reps,
-            reps_start_idx,
+            base_day_utc_grib,
             num_hours,
             max(REPS.values()) + 1,
             source_columns=data_reps.shape[1],
         )
 
     if "aigfs" in metadata.source_list and isinstance(data_aigfs, np.ndarray):
-        aigfs_start_idx = nearest_index(data_aigfs[:, 0], base_day_utc_grib)
-        aigfs_merged = _merge_aigfs_as_gfs(data_aigfs, aigfs_start_idx, num_hours)
+        aigfs_merged = _merge_aigfs_as_gfs(data_aigfs, base_day_utc_grib, num_hours)
 
     if "aigefs" in metadata.source_list and isinstance(data_aigefs, np.ndarray):
-        aigefs_start_idx = nearest_index(data_aigefs[:, 0], base_day_utc_grib)
-        aigefs_merged = _merge_aigefs_as_gefs(data_aigefs, aigefs_start_idx, num_hours)
+        aigefs_merged = _merge_aigefs_as_gefs(data_aigefs, base_day_utc_grib, num_hours)
 
     if "ecmwf_aifs" in metadata.source_list and isinstance(data_aifs, np.ndarray):
-        aifs_start_idx = nearest_index(data_aifs[:, 0], base_day_utc_grib)
-        aifs_merged = _merge_aifs_as_ecmwf(data_aifs, aifs_start_idx, num_hours)
+        aifs_merged = _merge_aifs_as_ecmwf(data_aifs, base_day_utc_grib, num_hours)
+
+    # CFS holds only the requested day's window (zarr_read_window), so its rows
+    # align like any forecast-only store's
+    if "cfs" in metadata.source_list and isinstance(data_cfs, np.ndarray):
+        cfs_merged = _merge_simple_source(
+            data_cfs,
+            base_day_utc_grib,
+            num_hours,
+            max(CFS.values()) + 1,
+            source_columns=data_cfs.shape[1],
+        )
 
     return MergeResult(
         hrrr=hrrr_merged,
@@ -585,4 +916,6 @@ def merge_hourly_models(
         aifs=aifs_merged,
         metadata=metadata,
         urma=urma_merged,
+        rrfs=rrfs_merged,
+        cfs=cfs_merged,
     )

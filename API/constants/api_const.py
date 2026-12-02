@@ -120,7 +120,7 @@ PRECIP_ACCUM_NOISE_THRESHOLD = (
 
 # API versioning and ingest version constants
 # Version scheme is: Major.Minor.Patch using semantic versioning
-API_VERSION = "V2.10.4"
+API_VERSION = "V3.0.0"
 
 # Generic API constants
 MAX_S3_RETRIES = 5
@@ -128,10 +128,16 @@ S3_BASE_DELAY = 1
 
 # Temperature thresholds
 TEMPERATURE_UNITS_THRESH = {"c": 0, "f": 32}
-TEMP_THRESHOLD_RAIN_C = 1
+# Rain a model forecasts at or below this 2 m temperature (C) is freezing rain
 TEMP_THRESHOLD_SNOW_C = -1
 # Temperature threshold for WMO code validation - well above freezing to account for observation errors
 TEMP_THRESHOLD_WMO_FROZEN_C = 5.0
+# 2 m wet-bulb temperature at which rain and snow are about equally likely at
+# the surface (Ding et al. 2014; Sims & Liu 2015). Types precipitation that has
+# no model type (CFS, and untyped hours, minutes and radar echoes; see
+# api_utils.wet_bulb_snow_mask): wet-bulb includes the evaporative cooling
+# that lets snow reach the ground above 0 C in dry air.
+WET_BULB_RAIN_SNOW_THRESHOLD_C = 1.0
 
 # Zarr read retry constants
 MAX_ZARR_READ_RETRIES = 4
@@ -151,6 +157,20 @@ TIME_MACHINE_CONST = {
     "very_negative_threshold": -100000,
     "max_days": 8,
 }
+
+# Future-dated requests (#689) return the forecast for the requested local day.
+# The longest stores, GFS and GEFS, reach 240 h past their run, and the newest run
+# can be up to ~22 h old when it is read (cycle every 6 h, the 240 h lead posts
+# ~5 h after the cycle, plus a delayed or skipped cycle). The whole requested day
+# must end inside that store, so the next local midnight after the requested time
+# must be within 240 - 22 = 218 h of now: the rest of today and roughly the next
+# eight days, about 9 days ahead.
+FUTURE_FORECAST_MAX_HOURS = 218
+# Past that, a future day is served from CFS (ingest/CFS_Local_Ingest.py) up to
+# the last hour of its store (the ingest caps it at 6 months). The ingest runs
+# once a day, so a run older than three days means it has stopped; the horizon
+# then falls back to FUTURE_FORECAST_MAX_HOURS.
+CFS_MAX_RUN_AGE_HOURS = 72
 
 # Filename constants
 FILENAME_TIMESTAMP_SLICE_LENGTH = 12

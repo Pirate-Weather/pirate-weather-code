@@ -9,6 +9,7 @@ Example:
 """
 
 import argparse
+import json
 import os
 import sys
 from datetime import UTC, datetime
@@ -21,22 +22,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from API.constants.api_const import (  # noqa: E402
-    PRECIP_TYPES,
-    TEMP_THRESHOLD_RAIN_C,
-    TEMP_THRESHOLD_SNOW_C,
-)
+from API.api_utils import wet_bulb_snow_mask  # noqa: E402
+from API.constants.api_const import PRECIP_TYPES  # noqa: E402
 from API.constants.shared_const import KELVIN_TO_CELSIUS  # noqa: E402
 from API.utils.precip import dbz_to_rate  # noqa: E402
 
-DEFAULT_DOWNLOAD_DIR = "/mnt/nvme/data/Prod/SubH/v30"
+DEFAULT_DOWNLOAD_DIR = "/mnt/nvme/data/Prod/SubH/v32"
 DEFAULT_X_INDEX = 907
 DEFAULT_Y_INDEX = 545
 SUBH_INTERVAL_SECONDS = 15 * 60
 REFLECTIVITY_VARIABLE = "REFD_1000maboveground"
 
+# Axis 0 of the store (SubH_Local_Ingest zarr_vars); the valid times are the
+# array's "time" attribute, not a variable.
 VARIABLES = (
-    "time",
     "GUST_surface",
     "PRES_surface",
     "TMP_2maboveground",
@@ -61,9 +60,14 @@ def default_download_dir() -> Path:
 
 
 def find_zarr_store(download_dir: Path) -> Path:
-    if download_dir.name.endswith(".zarr"):
+    """Return the store to open: a ``.zarr`` store path itself, else the version
+    named by ``SubH.current.json`` (``API.ingest_utils.publish_store``)."""
+    if (download_dir / "zarr.json").exists():
         return download_dir
-    return download_dir / "SubH.zarr"
+    if download_dir.name.endswith(".zarr"):
+        download_dir = download_dir.parent
+    with open(download_dir / "SubH.current.json") as fh:
+        return download_dir / json.load(fh)["store"]
 
 
 def format_value(value: np.float32 | np.float64) -> str:
@@ -91,12 +95,14 @@ def derive_precip_types(array, x_index: int, y_index: int, dbz_values: np.ndarra
         "CFRZR_surface",
         "CRAIN_surface",
     )
+    # As the API's _process_component_ptype: CICEP (ice pellets) is sleet and
+    # CFRZR (freezing rain) is ice
     type_labels = np.array(
         [
             PRECIP_TYPES["none"],
             PRECIP_TYPES["snow"],
-            PRECIP_TYPES["ice"],
             PRECIP_TYPES["sleet"],
+            PRECIP_TYPES["ice"],
             PRECIP_TYPES["rain"],
         ]
     )
@@ -116,14 +122,14 @@ def derive_precip_types(array, x_index: int, y_index: int, dbz_values: np.ndarra
         read_point_variable(array, "TMP_2maboveground", x_index, y_index)
         - KELVIN_TO_CELSIUS
     )
+    dewpoints_c = (
+        read_point_variable(array, "DPT_2maboveground", x_index, y_index)
+        - KELVIN_TO_CELSIUS
+    )
     precip_types[missing_type] = np.where(
-        temperatures_c[missing_type] >= TEMP_THRESHOLD_RAIN_C,
+        wet_bulb_snow_mask(temperatures_c[missing_type], dewpoints_c[missing_type]),
+        PRECIP_TYPES["snow"],
         PRECIP_TYPES["rain"],
-        np.where(
-            temperatures_c[missing_type] <= TEMP_THRESHOLD_SNOW_C,
-            PRECIP_TYPES["snow"],
-            PRECIP_TYPES["sleet"],
-        ),
     )
     return precip_types
 
@@ -137,12 +143,12 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         default=default_download_dir(),
-        help="directory containing SubH.zarr, or the SubH.zarr path itself",
+        help="directory holding SubH.current.json, or a SubH store path itself",
     )
     parser.add_argument(
         "--variable",
         required=True,
-        choices=VARIABLES[1:],
+        choices=VARIABLES,
         help="weather variable to print",
     )
     parser.add_argument("--x", type=int, default=DEFAULT_X_INDEX, help="x grid index")
@@ -159,8 +165,10 @@ def main() -> int:
     array = zarr.open(zarr.storage.LocalStore(store_path), mode="r")
     if array.ndim != 4:
         raise SystemExit(f"Expected a 4D SubH array, found shape {array.shape}")
-    if array.shape[0] != len(VARIABLES):
-        raise SystemExit(f"Expected {len(VARIABLES)} variables, found {array.shape[0]}")
+    if tuple(array.attrs.get("variables", ())) != VARIABLES:
+        raise SystemExit(
+            f"Expected variables {VARIABLES}, found {array.attrs.get('variables')}"
+        )
 
     _, _, y_size, x_size = array.shape
     if not 0 <= args.x < x_size or not 0 <= args.y < y_size:
@@ -169,7 +177,7 @@ def main() -> int:
             f"x=0..{x_size - 1}, y=0..{y_size - 1}"
         )
 
-    times = read_point_variable(array, "time", args.x, args.y)
+    times = np.asarray(array.attrs["time"], dtype=np.float64)
     values = read_point_variable(array, args.variable, args.x, args.y)
 
     rates = None

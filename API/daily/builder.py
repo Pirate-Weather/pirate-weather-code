@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
-from API.api_utils import _safe_int, select_daily_precip_type
+from API.api_utils import _safe_int, select_daily_precip_type, zero_small_values
 from API.constants.api_const import (
     PRECIP_IDX,
+    PRECIP_PROB_NOISE_THRESHOLD,
     PRECIP_TYPE_DISPLAY,
     PRECIP_TYPES,
     ROUNDING_RULES,
@@ -23,7 +23,7 @@ from API.legacy.daily import (
     pick_day_icon_and_summary,
     select_hour_window,
 )
-from API.PirateDailyText import calculate_day_text
+from API.PirateDailyText import HourColumns, calculate_day_text
 
 
 @dataclass
@@ -36,16 +36,61 @@ class DailySection:
 
 
 def _get_night_window_end(
-    day_array_4am_grib: np.ndarray, idx: int, start_time: int
+    day_array_6am_grib: np.ndarray, idx: int, start_time: int
 ) -> int:
-    """Return the closing 4am boundary for a night window.
+    """Return the closing 6am boundary for a night window.
 
     Test fixtures may only provide `daily_days` boundaries rather than the
-    next-day 4am marker required by the legacy night summary window.
+    next-day 6am marker required by the night summary window.
     """
-    if idx + 1 < len(day_array_4am_grib):
-        return int(day_array_4am_grib[idx + 1])
-    return start_time + (11 * 3600)
+    if idx + 1 < len(day_array_6am_grib):
+        return int(day_array_6am_grib[idx + 1])
+    return start_time + (12 * 3600)
+
+
+def _circular_mean_by_day(directions, day_index, daily_days):
+    """Mean direction in degrees (0 to 360) per day, from unit vectors.
+
+    An arithmetic mean of 350 and 10 degrees would report 180: due south for
+    winds on either side of north. Hours whose index is outside the forecast days
+    are ignored, and a NaN hour makes its day NaN, as in the other daily means.
+    bincount handles every day in one pass, which is about 6x cheaper per request
+    than a call per day inside _aggregate_stats.
+    """
+    in_range = (day_index >= 0) & (day_index < daily_days)
+    days = day_index[in_range].astype(int)
+    radians = np.radians(directions[in_range])
+    sin_sum = np.bincount(days, weights=np.sin(radians), minlength=daily_days)
+    cos_sum = np.bincount(days, weights=np.cos(radians), minlength=daily_days)
+    return np.mod(np.degrees(np.arctan2(sin_sum, cos_sum)), 360.0)
+
+
+def _most_common_precip_type(hour_types, day_of_row, daily_days):
+    """Each day's most common precipitation type, in one pass over the hours.
+
+    A day takes its most common wet type even when dry hours outnumber it, ties
+    going to the type seen first; only a day with no wet hours is dry. Hours
+    without a type count as dry.
+    """
+    codes = np.where(np.isnan(hour_types), 0, hour_types).astype(np.intp)
+    n_codes = int(codes.max()) + 1
+    if n_codes == 1:
+        return np.zeros(daily_days)
+
+    counts = np.bincount(
+        day_of_row * n_codes + codes, minlength=daily_days * n_codes
+    ).reshape(daily_days, n_codes)
+    # Later assignments win, so walking the hours backwards leaves each type's
+    # first hour. These must be index arrays: numpy flips a negative-stride view.
+    backwards = np.arange(codes.size - 1, -1, -1)
+    first_hour = np.zeros((daily_days, n_codes), dtype=np.intp)
+    first_hour[day_of_row[backwards], codes[backwards]] = backwards
+
+    # Most hours wins; a difference of one hour outweighs any first-seen offset.
+    score = counts * (codes.size + 1) - first_hour
+    score[counts == 0] = np.iinfo(np.intp).min
+    score[:, 0] = np.iinfo(np.intp).min
+    return score.argmax(axis=1).astype(float)
 
 
 def _aggregate_stats(
@@ -63,6 +108,10 @@ def _aggregate_stats(
     """
     Aggregate statistics for daily data.
 
+    The hours are stacked into a (day, hour, variable) array and reduced along
+    the hour axis, which replaced about ten numpy calls per day per window. The
+    forecast hours ascend, so each day's hours are one run in ``index_array``.
+
     Args:
         InterPhour: Hourly interpolated data.
         index_array: Array of indices mapping hours to days.
@@ -71,49 +120,68 @@ def _aggregate_stats(
         calc_sum: Whether to calculate the sum.
         calc_max: Whether to calculate the maximum.
         calc_min: Whether to calculate the minimum.
-        calc_argmax: Whether to calculate the index of the maximum.
-        calc_argmin: Whether to calculate the index of the minimum.
+        calc_argmax: Whether to calculate the time of the maximum.
+        calc_argmin: Whether to calculate the time of the minimum.
         calc_precip: Whether to calculate precipitation type.
 
     Returns:
-        Tuple containing lists of aggregated statistics:
-        (mean, sum, max, min, argmax, argmin, precip_type)
+        Tuple of (day, variable) arrays, None where not requested:
+        (mean, sum, max, min, argmax, argmin), then the (day,) precip type.
     """
-    res_mean = []
-    res_sum = []
-    res_max = []
-    res_min = []
-    res_argmax = []
-    res_argmin = []
-    res_precip = np.zeros(daily_days)
+    in_window = (index_array >= 0) & (index_array < daily_days)
+    day_of_row = index_array[in_window]
+    rows = InterPhour[in_window]
 
-    masks = [index_array == day_index for day_index in range(daily_days)]
-    for mIDX, mask in enumerate(masks):
-        filtered_data = InterPhour[mask]
+    hours_per_day = np.bincount(day_of_row, minlength=daily_days)
+    if hours_per_day.min() == 0:
+        raise ValueError(f"A forecast day has no hours: {hours_per_day.tolist()}")
+    max_hours = int(hours_per_day.max())
+    first_row = np.cumsum(hours_per_day) - hours_per_day
 
-        if calc_mean:
-            res_mean.append(np.mean(filtered_data, axis=0))
-        if calc_sum:
-            res_sum.append(np.sum(filtered_data, axis=0))
+    # Windows differ in length around DST changes. Shorter ones are padded at the
+    # end with -0.0, the one value that leaves any sum unchanged, bit for bit.
+    is_padded = hours_per_day.min() != max_hours
+    if is_padded:
+        stacked = np.full((daily_days, max_hours, InterPhour.shape[1]), -0.0)
+        stacked[day_of_row, np.arange(day_of_row.size) - first_row[day_of_row]] = rows
+        padding = np.arange(max_hours) >= hours_per_day[:, np.newaxis]
+    else:
+        stacked = rows.reshape(daily_days, max_hours, InterPhour.shape[1])
+
+    res_mean = res_sum = res_max = res_min = res_argmax = res_argmin = None
+
+    # Reducing across rows adds one hour at a time, unlike np.sum along a single
+    # column (pairwise), so the sums match the hourly order to the last bit.
+    if calc_mean or calc_sum:
+        res_sum = np.add.reduce(stacked, axis=1)
+    if calc_mean:
+        res_mean = res_sum / hours_per_day[:, np.newaxis]
+
+    hour_times = rows[:, DATA_HOURLY["time"]]
+    first_row = first_row[:, np.newaxis]
+
+    # A padded hour must never win. NaN still propagates through max and min, and
+    # argmax/argmin still stop at a day's first NaN.
+    if calc_max or calc_argmax:
+        if is_padded:
+            stacked[padding] = -np.inf
         if calc_max:
-            res_max.append(np.max(filtered_data, axis=0))
-        if calc_min:
-            res_min.append(np.min(filtered_data, axis=0))
+            res_max = np.maximum.reduce(stacked, axis=1)
         if calc_argmax:
-            maxTime = np.argmax(filtered_data, axis=0)
-            res_argmax.append(filtered_data[maxTime, 0])
+            res_argmax = hour_times[first_row + stacked.argmax(axis=1)]
+    if calc_min or calc_argmin:
+        if is_padded:
+            stacked[padding] = np.inf
+        if calc_min:
+            res_min = np.minimum.reduce(stacked, axis=1)
         if calc_argmin:
-            minTime = np.argmin(filtered_data, axis=0)
-            res_argmin.append(filtered_data[minTime, 0])
-        if calc_precip:
-            dailyTypeCount = Counter(filtered_data[:, 1]).most_common(2)
-            if dailyTypeCount[0][0] == 0:
-                if len(dailyTypeCount) == 2:
-                    res_precip[mIDX] = dailyTypeCount[1][0]
-                else:
-                    res_precip[mIDX] = dailyTypeCount[0][0]
-            else:
-                res_precip[mIDX] = dailyTypeCount[0][0]
+            res_argmin = hour_times[first_row + stacked.argmin(axis=1)]
+
+    res_precip = (
+        _most_common_precip_type(rows[:, DATA_HOURLY["type"]], day_of_row, daily_days)
+        if calc_precip
+        else None
+    )
 
     return (
         res_mean,
@@ -126,57 +194,145 @@ def _aggregate_stats(
     )
 
 
-def _calculate_precip_chance(
-    InterPdaySum,
-    interp_half_day_sum,
-    interp_half_night_sum,
-    maxPchanceDay,
-    max_precip_chance_day,
-    max_precip_chance_night,
-    prepAccumUnit,
-    logger,
-    loc_tag,
+def _member_precip_share(
+    precip_member_masks,
+    index_arrays,
+    daily_days,
+    first_forecast_row,
+    *,
+    with_sources=False,
 ):
-    """
-    Calculate precipitation chance for day and night periods.
+    """Share of ensemble members with precipitation at any hour of each window.
 
-    Args:
-        InterPdaySum: Daily sum of precipitation.
-        interp_half_day_sum: Half-day sum of precipitation.
-        interp_half_night_sum: Half-night sum of precipitation.
-        maxPchanceDay: Maximum precipitation chance for the day.
-        max_precip_chance_day: Maximum precipitation chance for the half-day.
-        max_precip_chance_night: Maximum precipitation chance for the half-night.
-        prepAccumUnit: Precipitation accumulation unit.
-        logger: Logger instance.
-        loc_tag: Location tag for logging.
+    The maximum of the hourly probabilities understates a day's chance of rain
+    when the members disagree on timing (hourly 10/10/10/0/10/40/10 % can be
+    most members wet at some hour; measured +12 points on GEFS over 24 h), so the
+    ingests store per-hour member bitmask words (shared_const) and the words are
+    ORed over the window's hours and popcounted here.
 
-    Returns:
-        Tuple containing updated precipitation chances:
-        (maxPchanceDay, max_precip_chance_day, max_precip_chance_night)
+    Per day, the first source in priority order whose words cover every hour of
+    the window is used; failing that, the source covering the most hours (a
+    share over part of the window is still a valid lower bound). Sources are
+    never combined, as their member counts differ. Hours before
+    ``first_forecast_row`` (today's elapsed hours) are left out, as the hourly
+    probability zeroes them.
+
+    ``index_arrays`` holds one day index per window (midnight, 6am, ...); all
+    windows are reduced in one pass, since numpy call overhead, not the few
+    hundred rows, sets the cost. Returns a (window, day) array, NaN where no
+    source covers a day; with ``with_sources``, also the (window, day) index
+    into ``precip_member_masks`` of the source each share came from (-1: none).
     """
+    windows = len(index_arrays)
+    rows = np.arange(index_arrays[0].size)
+    # Each window's days get their own slots, so one reduction covers them all
+    in_window = []
+    day_of_row = []
+    for window, index_array in enumerate(index_arrays):
+        selected = (
+            (index_array >= 0)
+            & (index_array < daily_days)
+            & (rows >= first_forecast_row)
+        )
+        in_window.append(selected)
+        day_of_row.append(index_array[selected] + window * daily_days)
+    in_window = np.concatenate(in_window)
+    day_of_row = np.concatenate(day_of_row)
+    slots = windows * daily_days
+    if np.any(np.diff(day_of_row) < 0):
+        raise ValueError("Window day indices must be one ascending run per day")
+
+    # The hours ascend, so each slot's rows are one run; reduceat over the runs
+    # (a slot with no rows would otherwise be given its neighbour's first row)
+    hours_per_slot = np.bincount(day_of_row, minlength=slots)
+    has_rows = hours_per_slot > 0
+    run_starts = np.searchsorted(day_of_row, np.flatnonzero(has_rows))
+    best_share = np.full(slots, np.nan)
+    best_hours = np.zeros(slots)
+    best_source = np.full(slots, -1)
+    for source_index, (_, words, member_count) in enumerate(precip_member_masks):
+        words = np.tile(words, (windows, 1))[in_window]
+        covered = ~np.isnan(words).any(axis=1)
+        if not covered.any():
+            continue
+        # NaN (outside the model's range, or padding) must not reach the cast
+        bits = np.where(covered[:, np.newaxis], words, 0).astype(np.uint32)
+        slot_bits = np.bitwise_or.reduceat(bits, run_starts, axis=0)
+        covered_hours = np.bincount(day_of_row, weights=covered, minlength=slots)
+        share = np.full(slots, np.nan)
+        share[has_rows] = np.bitwise_count(slot_bits).sum(axis=1) / member_count
+        take = covered_hours > best_hours
+        best_share[take] = share[take]
+        best_hours[take] = covered_hours[take]
+        best_source[take] = source_index
+        if np.array_equal(best_hours, hours_per_slot):
+            break  # every slot fully covered; later sources cannot win
+    if with_sources:
+        return (
+            best_share.reshape(windows, daily_days),
+            best_source.reshape(windows, daily_days),
+        )
+    return best_share.reshape(windows, daily_days)
+
+
+def _raise_prob_to_member_share(max_arr, prob_column, share):
+    """Replace a window's maximum hourly probability by the member share where
+    that is higher. The share goes through the same noise threshold as the
+    hourly probability; a day no ensemble covers keeps the hourly maximum.
+    Returns the days whose probability now comes from the member share."""
+    share = zero_small_values(share.copy(), threshold=PRECIP_PROB_NOISE_THRESHOLD)
+    hourly_max = max_arr[:, prob_column]
+    raised = np.isfinite(share) & ~(share <= hourly_max)
+    max_arr[:, prob_column] = np.fmax(hourly_max, share)
+    return raised
+
+
+def _frozen_accum_by_type(InterPhour, index_array, daily_days):
+    """Each day's ice accumulation (mm) split by the hours' type, as (sleet,
+    freezing rain). A mixed hour's ice is sleet except its freezing-rain part
+    (mixed GEPS/REPS hours, ``mixed_freezing_rain``), as in the daily text summary."""
+    in_window = (index_array >= 0) & (index_array < daily_days)
+    days = index_array[in_window].astype(int)
+    rows = InterPhour[in_window]
+    hour_types = rows[:, DATA_HOURLY["type"]]
+    ice = np.nan_to_num(rows[:, DATA_HOURLY["ice"]])
+    is_mixed = hour_types == PRECIP_IDX["mixed"]
+    mixed_frzrain = np.where(
+        is_mixed, np.nan_to_num(rows[:, DATA_HOURLY["mixed_freezing_rain"]]), 0.0
+    )
+    is_sleet = (hour_types == PRECIP_IDX["sleet"]) | is_mixed
+    is_frzrain = hour_types == PRECIP_IDX["ice"]
+    sleet = np.bincount(
+        days, weights=np.where(is_sleet, ice, 0.0) - mixed_frzrain, minlength=daily_days
+    )
+    frzrain = np.bincount(
+        days,
+        weights=np.where(is_frzrain, ice, 0.0) + mixed_frzrain,
+        minlength=daily_days,
+    )
+    return sleet, frzrain
+
+
+def _select_precip_type(
+    window_sum, most_common_type, InterPhour, index_array, daily_days, logger, loc_tag
+):
+    """A window's precipitation type from its accumulations, falling back to its
+    most common hourly type."""
     try:
-        maxPchanceDay = select_daily_precip_type(
-            InterPdaySum, DATA_DAY, maxPchanceDay, PRECIP_IDX, prepAccumUnit
+        sleet_accum, frzrain_accum = _frozen_accum_by_type(
+            InterPhour, index_array, daily_days
         )
-        max_precip_chance_day = select_daily_precip_type(
-            interp_half_day_sum,
+        return select_daily_precip_type(
+            window_sum,
             DATA_DAY,
-            max_precip_chance_day,
+            most_common_type,
             PRECIP_IDX,
-            prepAccumUnit,
-        )
-        max_precip_chance_night = select_daily_precip_type(
-            interp_half_night_sum,
-            DATA_DAY,
-            max_precip_chance_night,
-            PRECIP_IDX,
-            prepAccumUnit,
+            sleet_accum=sleet_accum,
+            frzrain_accum=frzrain_accum,
         )
     except Exception:
         logger.exception("select_daily_precip_type error %s", loc_tag)
-
-    return maxPchanceDay, max_precip_chance_day, max_precip_chance_night
+        return most_common_type
 
 
 def _conv_temp(arr, tempUnits):
@@ -200,12 +356,6 @@ def _build_display_data(
     InterPdayMin,
     InterPdayMax,
     InterPdaySum,
-    interp_half_day_mean,
-    interp_half_day_max,
-    interp_half_day_sum,
-    interp_half_night_mean,
-    interp_half_night_max,
-    interp_half_night_sum,
     tempUnits,
     windUnit,
     visUnits,
@@ -214,7 +364,7 @@ def _build_display_data(
     extraVars,
 ):
     """
-    Build display data for daily and half-day periods.
+    Build display data for the daily block.
 
     Args:
         InterPday: Daily mean data.
@@ -223,12 +373,6 @@ def _build_display_data(
         InterPdayMin: Daily minimum data.
         InterPdayMax: Daily maximum data.
         InterPdaySum: Daily sum data.
-        interp_half_day_mean: Half-day mean data.
-        interp_half_day_max: Half-day maximum data.
-        interp_half_day_sum: Half-day sum data.
-        interp_half_night_mean: Half-night mean data.
-        interp_half_night_max: Half-night maximum data.
-        interp_half_night_sum: Half-night sum data.
         tempUnits: Temperature unit.
         windUnit: Wind speed unit.
         visUnits: Visibility unit.
@@ -327,126 +471,9 @@ def _build_display_data(
         InterPdaySum[:, DATA_DAY["ice"]] * prepAccumUnit
     )
 
-    half_day_display_mean = interp_half_day_mean.copy()
-    half_day_display_mean[:, DATA_HOURLY["dew"]] = _conv_temp(
-        interp_half_day_mean[:, DATA_HOURLY["dew"]], tempUnits
-    )
-    half_day_display_mean[:, DATA_HOURLY["pressure"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["pressure"]] / 100
-    )
-    half_day_display_mean[:, DATA_HOURLY["wind"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["wind"]] * windUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["gust"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["gust"]] * windUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["vis"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["vis"]] * visUnits
-    )
-    half_day_display_mean[:, DATA_HOURLY["intensity"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["intensity"]] * prepIntensityUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["rain"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["rain"]] * prepIntensityUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["snow"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["snow"]] * prepIntensityUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["ice"]] = (
-        interp_half_day_mean[:, DATA_HOURLY["ice"]] * prepIntensityUnit
-    )
-    half_day_display_mean[:, DATA_HOURLY["vertical_velocity"]] = interp_half_day_mean[
-        :, DATA_HOURLY["vertical_velocity"]
-    ]
-
-    half_day_display_max = interp_half_day_max.copy()
-    half_day_display_max[:, DATA_HOURLY["intensity"]] = (
-        interp_half_day_max[:, DATA_HOURLY["intensity"]] * prepIntensityUnit
-    )
-    half_day_display_max[:, DATA_HOURLY["rain"]] = (
-        interp_half_day_max[:, DATA_HOURLY["rain"]] * prepIntensityUnit
-    )
-    half_day_display_max[:, DATA_HOURLY["snow"]] = (
-        interp_half_day_max[:, DATA_HOURLY["snow"]] * prepIntensityUnit
-    )
-    half_day_display_max[:, DATA_HOURLY["ice"]] = (
-        interp_half_day_max[:, DATA_HOURLY["ice"]] * prepIntensityUnit
-    )
-
-    half_day_display_sum = interp_half_day_sum.copy()
-    half_day_display_sum[:, DATA_HOURLY["rain"]] = (
-        interp_half_day_sum[:, DATA_HOURLY["rain"]] * prepAccumUnit
-    )
-    half_day_display_sum[:, DATA_HOURLY["snow"]] = (
-        interp_half_day_sum[:, DATA_HOURLY["snow"]] * prepAccumUnit
-    )
-    half_day_display_sum[:, DATA_HOURLY["ice"]] = (
-        interp_half_day_sum[:, DATA_HOURLY["ice"]] * prepAccumUnit
-    )
-
-    half_night_display_mean = interp_half_night_mean.copy()
-    half_night_display_mean[:, DATA_HOURLY["dew"]] = _conv_temp(
-        interp_half_night_mean[:, DATA_HOURLY["dew"]], tempUnits
-    )
-    half_night_display_mean[:, DATA_HOURLY["pressure"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["pressure"]] / 100
-    )
-    half_night_display_mean[:, DATA_HOURLY["wind"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["wind"]] * windUnit
-    )
-    half_night_display_mean[:, DATA_HOURLY["gust"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["gust"]] * windUnit
-    )
-    half_night_display_mean[:, DATA_HOURLY["vis"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["vis"]] * visUnits
-    )
-    half_night_display_mean[:, DATA_HOURLY["intensity"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["intensity"]] * prepIntensityUnit
-    )
-    half_night_display_mean[:, DATA_HOURLY["rain"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["rain"]] * prepIntensityUnit
-    )
-    half_night_display_mean[:, DATA_HOURLY["snow"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["snow"]] * prepIntensityUnit
-    )
-    half_night_display_mean[:, DATA_HOURLY["ice"]] = (
-        interp_half_night_mean[:, DATA_HOURLY["ice"]] * prepIntensityUnit
-    )
-
-    half_night_display_max = interp_half_night_max.copy()
-    half_night_display_max[:, DATA_HOURLY["intensity"]] = (
-        interp_half_night_max[:, DATA_HOURLY["intensity"]] * prepIntensityUnit
-    )
-    half_night_display_max[:, DATA_HOURLY["rain"]] = (
-        interp_half_night_max[:, DATA_HOURLY["rain"]] * prepIntensityUnit
-    )
-    half_night_display_max[:, DATA_HOURLY["snow"]] = (
-        interp_half_night_max[:, DATA_HOURLY["snow"]] * prepIntensityUnit
-    )
-    half_night_display_max[:, DATA_HOURLY["ice"]] = (
-        interp_half_night_max[:, DATA_HOURLY["ice"]] * prepIntensityUnit
-    )
-
-    half_night_display_sum = interp_half_night_sum.copy()
-    half_night_display_sum[:, DATA_HOURLY["rain"]] = (
-        interp_half_night_sum[:, DATA_HOURLY["rain"]] * prepAccumUnit
-    )
-    half_night_display_sum[:, DATA_HOURLY["snow"]] = (
-        interp_half_night_sum[:, DATA_HOURLY["snow"]] * prepAccumUnit
-    )
-    half_night_display_sum[:, DATA_HOURLY["ice"]] = (
-        interp_half_night_sum[:, DATA_HOURLY["ice"]] * prepAccumUnit
-    )
-
     if "stationPressure" in extraVars:
         daily_display_mean[:, DATA_DAY["station_pressure"]] = (
             InterPday[:, DATA_DAY["station_pressure"]] / 100
-        )
-        half_day_display_mean[:, DATA_HOURLY["station_pressure"]] = (
-            interp_half_day_mean[:, DATA_HOURLY["station_pressure"]] / 100
-        )
-        half_night_display_mean[:, DATA_HOURLY["station_pressure"]] = (
-            interp_half_night_mean[:, DATA_HOURLY["station_pressure"]] / 100
         )
 
     return (
@@ -456,13 +483,61 @@ def _build_display_data(
         daily_display_min,
         daily_display_max,
         daily_display_sum,
-        half_day_display_mean,
-        half_day_display_max,
-        half_day_display_sum,
-        half_night_display_mean,
-        half_night_display_max,
-        half_night_display_sum,
     )
+
+
+def _build_half_display_data(
+    half_mean,
+    half_max,
+    half_sum,
+    tempUnits,
+    windUnit,
+    visUnits,
+    prepIntensityUnit,
+    prepAccumUnit,
+    extraVars,
+):
+    """Display data for one half-day window (the 6am to 6pm or 6pm to 6am half)."""
+    display_mean = half_mean.copy()
+    display_mean[:, DATA_HOURLY["dew"]] = _conv_temp(
+        half_mean[:, DATA_HOURLY["dew"]], tempUnits
+    )
+    display_mean[:, DATA_HOURLY["pressure"]] = (
+        half_mean[:, DATA_HOURLY["pressure"]] / 100
+    )
+    display_mean[:, DATA_HOURLY["wind"]] = half_mean[:, DATA_HOURLY["wind"]] * windUnit
+    display_mean[:, DATA_HOURLY["gust"]] = half_mean[:, DATA_HOURLY["gust"]] * windUnit
+    display_mean[:, DATA_HOURLY["vis"]] = half_mean[:, DATA_HOURLY["vis"]] * visUnits
+
+    display_max = half_max.copy()
+    display_sum = half_sum.copy()
+    for column in ("intensity", "rain", "snow", "ice"):
+        display_mean[:, DATA_HOURLY[column]] = (
+            half_mean[:, DATA_HOURLY[column]] * prepIntensityUnit
+        )
+        display_max[:, DATA_HOURLY[column]] = (
+            half_max[:, DATA_HOURLY[column]] * prepIntensityUnit
+        )
+    for column in ("rain", "snow", "ice"):
+        display_sum[:, DATA_HOURLY[column]] = (
+            half_sum[:, DATA_HOURLY[column]] * prepAccumUnit
+        )
+
+    if "stationPressure" in extraVars:
+        display_mean[:, DATA_HOURLY["station_pressure"]] = (
+            half_mean[:, DATA_HOURLY["station_pressure"]] / 100
+        )
+
+    return display_mean, display_max, display_sum
+
+
+def _round_columns_by_decimals(arr, rounding_map):
+    """Round columns in place, one np.round call per distinct decimal count."""
+    cols_by_dec = {}
+    for idx_field, decimals in rounding_map.items():
+        cols_by_dec.setdefault(decimals, []).append(idx_field)
+    for decimals, cols in cols_by_dec.items():
+        arr[:, cols] = np.round(arr[:, cols], decimals)
 
 
 def _apply_rounding(
@@ -472,15 +547,9 @@ def _apply_rounding(
     daily_display_min,
     daily_display_max,
     daily_display_sum,
-    half_day_display_mean,
-    half_day_display_max,
-    half_day_display_sum,
-    half_night_display_mean,
-    half_night_display_max,
-    half_night_display_sum,
 ):
     """
-    Apply rounding rules to display data.
+    Apply rounding rules to the daily block's display data.
 
     Args:
         daily_display_mean: Daily mean display data.
@@ -489,12 +558,6 @@ def _apply_rounding(
         daily_display_min: Daily minimum display data.
         daily_display_max: Daily maximum display data.
         daily_display_sum: Daily sum display data.
-        half_day_display_mean: Half-day mean display data.
-        half_day_display_max: Half-day maximum display data.
-        half_day_display_sum: Half-day sum display data.
-        half_night_display_mean: Half-night mean display data.
-        half_night_display_max: Half-night maximum display data.
-        half_night_display_sum: Half-night sum display data.
     """
     daily_mean_rounding_map = {
         DATA_DAY["dew"]: ROUNDING_RULES.get("dewPoint", 2),
@@ -519,42 +582,19 @@ def _apply_rounding(
         DATA_DAY["moon_phase"]: ROUNDING_RULES.get("moonPhase", 2),
     }
 
-    for idx_field, decimals in daily_mean_rounding_map.items():
-        if decimals == 0:
-            daily_display_mean[:, idx_field] = np.round(
-                daily_display_mean[:, idx_field]
-            )
-        else:
-            daily_display_mean[:, idx_field] = np.round(
-                daily_display_mean[:, idx_field], decimals
-            )
+    _round_columns_by_decimals(daily_display_mean, daily_mean_rounding_map)
 
     temp_dec = ROUNDING_RULES.get("temperature", 2)
     app_dec = ROUNDING_RULES.get("apparentTemperature", 2)
-    daily_display_high[:, DATA_DAY["temp"]] = np.round(
-        daily_display_high[:, DATA_DAY["temp"]], temp_dec
-    )
-    daily_display_low[:, DATA_DAY["temp"]] = np.round(
-        daily_display_low[:, DATA_DAY["temp"]], temp_dec
-    )
-    daily_display_min[:, DATA_DAY["temp"]] = np.round(
-        daily_display_min[:, DATA_DAY["temp"]], temp_dec
-    )
-    daily_display_max[:, DATA_DAY["temp"]] = np.round(
-        daily_display_max[:, DATA_DAY["temp"]], temp_dec
-    )
-    daily_display_high[:, DATA_DAY["apparent"]] = np.round(
-        daily_display_high[:, DATA_DAY["apparent"]], app_dec
-    )
-    daily_display_low[:, DATA_DAY["apparent"]] = np.round(
-        daily_display_low[:, DATA_DAY["apparent"]], app_dec
-    )
-    daily_display_min[:, DATA_DAY["apparent"]] = np.round(
-        daily_display_min[:, DATA_DAY["apparent"]], app_dec
-    )
-    daily_display_max[:, DATA_DAY["apparent"]] = np.round(
-        daily_display_max[:, DATA_DAY["apparent"]], app_dec
-    )
+    for temp_arr in (
+        daily_display_high,
+        daily_display_low,
+        daily_display_min,
+        daily_display_max,
+    ):
+        _round_columns_by_decimals(
+            temp_arr, {DATA_DAY["temp"]: temp_dec, DATA_DAY["apparent"]: app_dec}
+        )
     daily_display_max[:, DATA_DAY["k_index"]] = np.round(
         daily_display_max[:, DATA_DAY["k_index"]], 0
     )
@@ -568,6 +608,7 @@ def _apply_rounding(
         daily_display_min[:, DATA_DAY["vertical_velocity"]], 2
     )
 
+    max_cols_by_dec = {}
     for idx_field in (
         DATA_DAY["intensity"],
         DATA_DAY["rain_intensity"],
@@ -585,16 +626,19 @@ def _apply_rounding(
                 daily_display_max[:, idx_field]
             ).astype(int)
         else:
-            daily_display_max[:, idx_field] = np.round(
-                daily_display_max[:, idx_field], dec
-            )
+            max_cols_by_dec.setdefault(dec, []).append(idx_field)
+    for dec, cols in max_cols_by_dec.items():
+        daily_display_max[:, cols] = np.round(daily_display_max[:, cols], dec)
 
     accum_dec = ROUNDING_RULES.get("precipAccumulation", 2)
-    for idx_field in (DATA_DAY["rain"], DATA_DAY["snow"], DATA_DAY["ice"]):
-        daily_display_sum[:, idx_field] = np.round(
-            daily_display_sum[:, idx_field], accum_dec
-        )
+    daily_accum_cols = [DATA_DAY["rain"], DATA_DAY["snow"], DATA_DAY["ice"]]
+    daily_display_sum[:, daily_accum_cols] = np.round(
+        daily_display_sum[:, daily_accum_cols], accum_dec
+    )
 
+
+def _apply_half_rounding(display_mean, display_max, display_sum):
+    """Apply rounding rules to one half-day window's display data."""
     half_rounding_map = {
         DATA_HOURLY["dew"]: ROUNDING_RULES.get("dewPoint", 2),
         DATA_HOURLY["pressure"]: ROUNDING_RULES.get("pressure", 2),
@@ -624,35 +668,12 @@ def _apply_rounding(
         DATA_HOURLY["k_index"]: ROUNDING_RULES.get("kIndex", 0),
     }
 
-    def _apply_rounding_to(arr, rounding_map):
-        for idx_field, decimals in rounding_map.items():
-            if decimals == 0:
-                arr[:, idx_field] = np.round(arr[:, idx_field])
-            else:
-                arr[:, idx_field] = np.round(arr[:, idx_field], decimals)
+    _round_columns_by_decimals(display_mean, half_rounding_map)
+    _round_columns_by_decimals(display_max, half_rounding_map)
 
-    _apply_rounding_to(half_day_display_mean, half_rounding_map)
-    _apply_rounding_to(half_day_display_max, half_rounding_map)
-    _apply_rounding_to(half_night_display_mean, half_rounding_map)
-    _apply_rounding_to(half_night_display_max, half_rounding_map)
-
-    half_day_display_sum[:, DATA_HOURLY["rain"]] = np.round(
-        half_day_display_sum[:, DATA_HOURLY["rain"]], accum_dec
-    )
-    half_day_display_sum[:, DATA_HOURLY["snow"]] = np.round(
-        half_day_display_sum[:, DATA_HOURLY["snow"]], accum_dec
-    )
-    half_day_display_sum[:, DATA_HOURLY["ice"]] = np.round(
-        half_day_display_sum[:, DATA_HOURLY["ice"]], accum_dec
-    )
-    half_night_display_sum[:, DATA_HOURLY["rain"]] = np.round(
-        half_night_display_sum[:, DATA_HOURLY["rain"]], accum_dec
-    )
-    half_night_display_sum[:, DATA_HOURLY["snow"]] = np.round(
-        half_night_display_sum[:, DATA_HOURLY["snow"]], accum_dec
-    )
-    half_night_display_sum[:, DATA_HOURLY["ice"]] = np.round(
-        half_night_display_sum[:, DATA_HOURLY["ice"]], accum_dec
+    half_accum_cols = [DATA_HOURLY["rain"], DATA_HOURLY["snow"], DATA_HOURLY["ice"]]
+    display_sum[:, half_accum_cols] = np.round(
+        display_sum[:, half_accum_cols], ROUNDING_RULES.get("precipAccumulation", 2)
     )
 
 
@@ -752,9 +773,9 @@ def build_daily_section(
     *,
     InterPhour: np.ndarray,
     hourlyDayIndex: np.ndarray,
-    hourlyDay4amIndex: np.ndarray,
-    hourlyDay4pmIndex: np.ndarray,
-    hourlyNight4amIndex: np.ndarray,
+    hourlyDay6amIndex: np.ndarray,
+    hourlyHalfDayIndex: np.ndarray,
+    hourlyHalfNightIndex: np.ndarray,
     hourlyHighIndex: np.ndarray,
     hourlyLowIndex: np.ndarray,
     daily_days: int,
@@ -775,8 +796,8 @@ def build_daily_section(
     timeMachine: bool,
     tmExtra: bool,
     day_array_grib: np.ndarray,
-    day_array_4am_grib: np.ndarray,
-    day_array_5pm_grib: np.ndarray,
+    day_array_6am_grib: np.ndarray,
+    day_array_6pm_grib: np.ndarray,
     InterSday: np.ndarray,
     hourList_si: list,
     pTypeMap: np.ndarray,
@@ -786,6 +807,12 @@ def build_daily_section(
     log_timing: Callable[[str], None] | None = None,
     aq_inputs=None,
     inc_airqualitydetails: int = 0,
+    include_day_night: bool = True,
+    hour_columns: HourColumns | None = None,
+    current_hour_time: int | None = None,
+    precip_member_masks=None,
+    used_sources: set | None = None,
+    singleDay: bool = False,
 ) -> DailySection:
     """
     Build all daily- and half-day-level objects.
@@ -797,9 +824,9 @@ def build_daily_section(
     Args:
         InterPhour: Hourly interpolated data.
         hourlyDayIndex: Indices for daily aggregation.
-        hourlyDay4amIndex: Indices for 4am-to-4am aggregation.
-        hourlyDay4pmIndex: Indices for day aggregation.
-        hourlyNight4amIndex: Indices for night aggregation.
+        hourlyDay6amIndex: Indices for 6am-to-6am aggregation (daily icon and precipitation type).
+        hourlyHalfDayIndex: Indices for the 6am-to-6pm day half.
+        hourlyHalfNightIndex: Indices for the 6pm-to-6am night half.
         hourlyHighIndex: Indices for daily high calculation.
         hourlyLowIndex: Indices for daily low calculation.
         daily_days: Number of days.
@@ -820,8 +847,8 @@ def build_daily_section(
         timeMachine: Whether this is a time machine request.
         tmExtra: Extra time machine parameters.
         day_array_grib: Daily GRIB array.
-        day_array_4am_grib: Daily 4am GRIB array.
-        day_array_5pm_grib: Daily 5pm GRIB array.
+        day_array_6am_grib: Daily 6am GRIB array (daily summary and day half start).
+        day_array_6pm_grib: Daily 6pm GRIB array (night half start).
         InterSday: Daily source data.
         hourList_si: Hourly list for SI units.
         pTypeMap: Precipitation type map.
@@ -829,6 +856,20 @@ def build_daily_section(
         logger: Logger instance.
         loc_tag: Location tag.
         log_timing: Optional timing logger.
+        include_day_night: Build the day/night (half-day) items; when False
+            ``day_night_list`` is empty.
+        current_hour_time: Unix time of the current hour, where today's summary
+            starts. None (Time Machine, future dates) keeps the whole window.
+        hour_columns: The forecast's HourColumns (the same hours as
+            ``hourList_si``), built once per request; built here from
+            ``hourList_si`` when not given.
+        precip_member_masks: The ensembles' per-hour member bitmask words in
+            priority order (``prepare_data_inputs``), for the daily
+            precipitation probability; None or empty keeps the hourly maximum.
+        used_sources: Set the ensembles whose member share became a returned
+            probability are added to (flags.sources), or None.
+        singleDay: A Time Machine or future-date request: each day's summary
+            text and icon cover the local day, midnight to midnight.
 
     Returns:
         DailySection object containing the daily forecast.
@@ -837,12 +878,12 @@ def build_daily_section(
         log_timing("Daily start")
 
     (
-        mean_results,
-        sum_results,
-        max_results,
-        min_results,
-        argmax_results,
-        argmin_results,
+        InterPday,
+        InterPdaySum,
+        InterPdayMax,
+        InterPdayMin,
+        InterPdayMaxTime,
+        InterPdayMinTime,
         _,
     ) = _aggregate_stats(
         InterPhour,
@@ -857,52 +898,16 @@ def build_daily_section(
     )
 
     (
-        mean_4am_results,
-        sum_4am_results,
-        max_4am_results,
+        InterPday6am,
+        InterPdaySum6am,
+        InterPdayMax6am,
         _,
         _,
         _,
         maxPchanceDay,
     ) = _aggregate_stats(
         InterPhour,
-        hourlyDay4amIndex,
-        daily_days,
-        calc_mean=True,
-        calc_sum=True,
-        calc_max=True,
-        calc_precip=True,
-    )
-
-    (
-        mean_day_results,
-        sum_day_results,
-        max_day_results,
-        _,
-        _,
-        _,
-        max_precip_chance_day,
-    ) = _aggregate_stats(
-        InterPhour,
-        hourlyDay4pmIndex,
-        daily_days,
-        calc_mean=True,
-        calc_sum=True,
-        calc_max=True,
-        calc_precip=True,
-    )
-
-    (
-        mean_night_results,
-        sum_night_results,
-        max_night_results,
-        _,
-        _,
-        _,
-        max_precip_chance_night,
-    ) = _aggregate_stats(
-        InterPhour,
-        hourlyNight4amIndex,
+        hourlyDay6amIndex,
         daily_days,
         calc_mean=True,
         calc_sum=True,
@@ -913,9 +918,9 @@ def build_daily_section(
     (
         _,
         _,
-        high_results,
+        InterPdayHigh,
         _,
-        arghigh_results,
+        InterPdayHighTime,
         _,
         _,
     ) = _aggregate_stats(
@@ -930,9 +935,9 @@ def build_daily_section(
         _,
         _,
         _,
-        low_results,
+        InterPdayLow,
         _,
-        arglow_results,
+        InterPdayLowTime,
         _,
     ) = _aggregate_stats(
         InterPhour,
@@ -942,54 +947,139 @@ def build_daily_section(
         calc_argmin=True,
     )
 
-    InterPday = np.array(mean_results)
-    InterPdaySum = np.array(sum_results)
-    InterPdayMax = np.array(max_results)
-    InterPdayMin = np.array(min_results)
-    InterPdayMaxTime = np.array(argmax_results)
-    InterPdayMinTime = np.array(argmin_results)
-    InterPdayHigh = np.array(high_results)
-    InterPdayLow = np.array(low_results)
-    InterPdayHighTime = np.array(arghigh_results)
-    InterPdayLowTime = np.array(arglow_results)
-    InterPday4am = np.array(mean_4am_results)
-    InterPdaySum4am = np.array(sum_4am_results)
-    InterPdayMax4am = np.array(max_4am_results)
-    interp_half_day_sum = np.array(sum_day_results)
-    interp_half_day_mean = np.array(mean_day_results)
-    interp_half_day_max = np.array(max_day_results)
-    interp_half_night_sum = np.array(sum_night_results)
-    interp_half_night_mean = np.array(mean_night_results)
-    interp_half_night_max = np.array(max_night_results)
+    # Bearings wrap at north, so _aggregate_stats' plain means don't apply to them
+    hourly_bearing = InterPhour[:, DATA_HOURLY["bearing"]]
+    InterPday[:, DATA_DAY["bearing"]] = _circular_mean_by_day(
+        hourly_bearing, hourlyDayIndex, daily_days
+    )
+    InterPday6am[:, DATA_HOURLY["bearing"]] = _circular_mean_by_day(
+        hourly_bearing, hourlyDay6amIndex, daily_days
+    )
 
-    maxPchanceDay, max_precip_chance_day, max_precip_chance_night = (
-        _calculate_precip_chance(
-            InterPdaySum,
-            interp_half_day_sum,
-            interp_half_night_sum,
-            maxPchanceDay,
-            max_precip_chance_day,
-            max_precip_chance_night,
-            prepAccumUnit,
-            logger,
-            loc_tag,
+    # Daily probability of precipitation from the ensemble members, for the
+    # midnight day (precipProbability) and the 6am-6am day (icon and summary);
+    # today's elapsed hours (before the current hour) are left out
+    first_forecast_row = (
+        0
+        if current_hour_time is None
+        else int(np.searchsorted(InterPhour[:, DATA_HOURLY["time"]], current_hour_time))
+    )
+    if precip_member_masks:
+        windows = [hourlyDayIndex, hourlyDay6amIndex]
+        if include_day_night:
+            windows += [hourlyHalfDayIndex, hourlyHalfNightIndex]
+        member_share, member_source = _member_precip_share(
+            precip_member_masks,
+            windows,
+            daily_days,
+            first_forecast_row,
+            with_sources=True,
         )
+        raised = [
+            _raise_prob_to_member_share(
+                InterPdayMax, DATA_DAY["prob"], member_share[0]
+            ),
+            _raise_prob_to_member_share(
+                InterPdayMax6am, DATA_DAY["prob"], member_share[1]
+            ),
+        ]
+
+    maxPchanceDay = _select_precip_type(
+        InterPdaySum,
+        maxPchanceDay,
+        InterPhour,
+        hourlyDayIndex,
+        daily_days,
+        logger,
+        loc_tag,
     )
 
     day_night_list = []
-    max_precip_chance_day = np.array(max_precip_chance_day).astype(int)
-    precip_type_half_day = pTypeMap[max_precip_chance_day]
-    precip_text_half_day = pTextMap[max_precip_chance_day]
-    max_precip_chance_night = np.array(max_precip_chance_night).astype(int)
-    precip_type_half_night = pTypeMap[max_precip_chance_night]
-    precip_text_half_night = pTextMap[max_precip_chance_night]
+
+    # The half-day windows only feed the day_night block, which most requests
+    # don't return; together they cost about a quarter of the aggregation.
+    if include_day_night:
+        half_windows = []
+        for half, half_index in enumerate((hourlyHalfDayIndex, hourlyHalfNightIndex)):
+            half_mean, half_sum, half_max, _, _, _, half_type = _aggregate_stats(
+                InterPhour,
+                half_index,
+                daily_days,
+                calc_mean=True,
+                calc_sum=True,
+                calc_max=True,
+                calc_precip=True,
+            )
+            half_mean[:, DATA_HOURLY["bearing"]] = _circular_mean_by_day(
+                hourly_bearing, half_index, daily_days
+            )
+            if precip_member_masks:
+                raised.append(
+                    _raise_prob_to_member_share(
+                        half_max, DATA_HOURLY["prob"], member_share[2 + half]
+                    )
+                )
+            half_type = _select_precip_type(
+                half_sum,
+                half_type,
+                InterPhour,
+                half_index,
+                daily_days,
+                logger,
+                loc_tag,
+            )
+            display_mean, display_max, display_sum = _build_half_display_data(
+                half_mean,
+                half_max,
+                half_sum,
+                tempUnits,
+                windUnit,
+                visUnits,
+                prepIntensityUnit,
+                prepAccumUnit,
+                extraVars,
+            )
+            _apply_half_rounding(display_mean, display_max, display_sum)
+            half_type = half_type.astype(int)
+            half_windows.append(
+                (
+                    half_mean,
+                    half_sum,
+                    half_max,
+                    display_mean,
+                    display_max,
+                    display_sum,
+                    pTypeMap[half_type],
+                    pTextMap[half_type],
+                )
+            )
+        (
+            interp_half_day_mean,
+            interp_half_day_sum,
+            interp_half_day_max,
+            half_day_display_mean,
+            half_day_display_max,
+            half_day_display_sum,
+            precip_type_half_day,
+            precip_text_half_day,
+        ) = half_windows[0]
+        (
+            interp_half_night_mean,
+            interp_half_night_sum,
+            interp_half_night_max,
+            half_night_display_mean,
+            half_night_display_max,
+            half_night_display_sum,
+            precip_type_half_night,
+            precip_text_half_night,
+        ) = half_windows[1]
 
     dayList = []
     dayList_si = []
     dayIconList = []
     dayTextList = []
 
-    maxPchanceDay = np.array(maxPchanceDay).astype(int)
+    maxPchanceDay = maxPchanceDay.astype(int)
     PTypeDay = pTypeMap[maxPchanceDay]
     PTextDay = pTextMap[maxPchanceDay]
 
@@ -1003,12 +1093,6 @@ def build_daily_section(
         daily_display_min,
         daily_display_max,
         daily_display_sum,
-        half_day_display_mean,
-        half_day_display_max,
-        half_day_display_sum,
-        half_night_display_mean,
-        half_night_display_max,
-        half_night_display_sum,
     ) = _build_display_data(
         InterPday,
         InterPdayHigh,
@@ -1016,12 +1100,6 @@ def build_daily_section(
         InterPdayMin,
         InterPdayMax,
         InterPdaySum,
-        interp_half_day_mean,
-        interp_half_day_max,
-        interp_half_day_sum,
-        interp_half_night_mean,
-        interp_half_night_max,
-        interp_half_night_sum,
         tempUnits,
         windUnit,
         visUnits,
@@ -1037,128 +1115,139 @@ def build_daily_section(
         daily_display_min,
         daily_display_max,
         daily_display_sum,
-        half_day_display_mean,
-        half_day_display_max,
-        half_day_display_sum,
-        half_night_display_mean,
-        half_night_display_max,
-        half_night_display_sum,
     )
 
+    # The summary windows are slices of the forecast's hour columns. Without
+    # summary text no window is summarised, so the columns aren't built and
+    # the windows are list slices found by bisection on the sorted times.
+    if hour_columns is None and summaryText:
+        hour_columns = HourColumns.from_hours(hourList_si)
+    if hour_columns is not None:
+        window_source = hour_columns
+        hour_times_si = None
+    else:
+        window_source = hourList_si
+        hour_times_si = [hour["time"] for hour in hourList_si]
+
     for idx in range(daily_days):
-        day_icon, day_text = pick_day_icon_and_summary(
-            max_arr=interp_half_day_max,
-            mean_arr=interp_half_day_mean,
-            sum_arr=interp_half_day_sum,
-            precip_type_arr=precip_type_half_day,
-            precip_text_arr=precip_text_half_day,
-            idx=idx,
-            is_night=is_all_night,
-            mode="hourly",
-            prep_accum_unit=prepAccumUnit,
-            vis_units=visUnits,
-            wind_unit=windUnit,
-        )
-
-        day_item = _build_half_day_item(
-            idx,
-            day_array_4am_grib[idx],
-            day_icon,
-            day_text,
-            precip_type_half_day[idx],
-            daily_display_high[idx, DATA_DAY["temp"]],
-            daily_display_high[idx, DATA_DAY["apparent"]],
-            half_day_display_mean,
-            half_day_display_max,
-            half_day_display_sum,
-            interp_half_day_mean,
-            extraVars,
-        )
-
-        if idx < 8:
-            day_text, day_icon = apply_legacy_half_day_text(
-                summary_text=summaryText,
-                translation=translation,
-                hour_list_slice=select_hour_window(
-                    hourList_si,
-                    start_time=int(day_array_4am_grib[idx]),
-                    end_time=int(day_array_5pm_grib[idx]),
-                ),
-                is_day=not is_all_night,
-                tz_name=tz_name,
-                icon_set=icon,
-                unit_system=unitSystem,
-                fallback_text=day_item["summary"],
-                fallback_icon=day_item["icon"],
-                logger=logger,
-                loc_tag=loc_tag,
-                phase="DAY HALF DAY",
+        # The half-day text costs as much as the daily text; skip it when the
+        # day_night block isn't returned.
+        if include_day_night:
+            day_icon, day_text = pick_day_icon_and_summary(
+                max_arr=interp_half_day_max,
+                mean_arr=interp_half_day_mean,
+                sum_arr=interp_half_day_sum,
+                precip_type_arr=precip_type_half_day,
+                precip_text_arr=precip_text_half_day,
+                idx=idx,
+                is_night=is_all_night,
+                mode="hourly",
+                prep_accum_unit=prepAccumUnit,
+                vis_units=visUnits,
+                wind_unit=windUnit,
             )
-            day_item["summary"] = day_text
-            day_item["icon"] = day_icon
 
-        day_night_list.append(day_item)
+            day_item = _build_half_day_item(
+                idx,
+                day_array_6am_grib[idx],
+                day_icon,
+                day_text,
+                precip_type_half_day[idx],
+                daily_display_high[idx, DATA_DAY["temp"]],
+                daily_display_high[idx, DATA_DAY["apparent"]],
+                half_day_display_mean,
+                half_day_display_max,
+                half_day_display_sum,
+                interp_half_day_mean,
+                extraVars,
+            )
 
-        day_icon, day_text = pick_day_icon_and_summary(
-            max_arr=interp_half_night_max,
-            mean_arr=interp_half_night_mean,
-            sum_arr=interp_half_night_sum,
-            precip_type_arr=precip_type_half_night,
-            precip_text_arr=precip_text_half_night,
-            idx=idx,
-            is_night=not is_all_day,
-            mode="hourly",
-            prep_accum_unit=prepAccumUnit,
-            vis_units=visUnits,
-            wind_unit=windUnit,
-        )
-
-        day_item = _build_half_day_item(
-            idx,
-            day_array_5pm_grib[idx],
-            day_icon,
-            day_text,
-            precip_type_half_night[idx],
-            daily_display_low[idx, DATA_DAY["temp"]],
-            daily_display_low[idx, DATA_DAY["apparent"]],
-            half_night_display_mean,
-            half_night_display_max,
-            half_night_display_sum,
-            interp_half_night_mean,
-            extraVars,
-        )
-
-        if idx < 8:
-            night_start_time = int(day_array_5pm_grib[idx])
-            day_text, day_icon = apply_legacy_half_day_text(
-                summary_text=summaryText,
-                translation=translation,
-                hour_list_slice=select_hour_window(
-                    hourList_si,
-                    start_time=night_start_time,
-                    end_time=_get_night_window_end(
-                        day_array_4am_grib, idx, night_start_time
+            if idx < 8:
+                day_text, day_icon = apply_legacy_half_day_text(
+                    summary_text=summaryText,
+                    translation=translation,
+                    hour_list_slice=select_hour_window(
+                        window_source,
+                        start_time=int(day_array_6am_grib[idx]),
+                        end_time=int(day_array_6pm_grib[idx]),
+                        hour_times=hour_times_si,
                     ),
-                ),
-                is_day=is_all_day,
-                tz_name=tz_name,
-                icon_set=icon,
-                unit_system=unitSystem,
-                fallback_text=day_item["summary"],
-                fallback_icon=day_item["icon"],
-                logger=logger,
-                loc_tag=loc_tag,
-                phase="NIGHT HALF DAY",
-            )
-            day_item["summary"] = day_text
-            day_item["icon"] = day_icon
+                    is_day=not is_all_night,
+                    tz_name=tz_name,
+                    icon_set=icon,
+                    unit_system=unitSystem,
+                    fallback_text=day_item["summary"],
+                    fallback_icon=day_item["icon"],
+                    logger=logger,
+                    loc_tag=loc_tag,
+                    phase="DAY HALF DAY",
+                )
+                day_item["summary"] = day_text
+                day_item["icon"] = day_icon
 
-        day_night_list.append(day_item)
+            day_night_list.append(day_item)
+
+            day_icon, day_text = pick_day_icon_and_summary(
+                max_arr=interp_half_night_max,
+                mean_arr=interp_half_night_mean,
+                sum_arr=interp_half_night_sum,
+                precip_type_arr=precip_type_half_night,
+                precip_text_arr=precip_text_half_night,
+                idx=idx,
+                is_night=not is_all_day,
+                mode="hourly",
+                prep_accum_unit=prepAccumUnit,
+                vis_units=visUnits,
+                wind_unit=windUnit,
+            )
+
+            day_item = _build_half_day_item(
+                idx,
+                day_array_6pm_grib[idx],
+                day_icon,
+                day_text,
+                precip_type_half_night[idx],
+                daily_display_low[idx, DATA_DAY["temp"]],
+                daily_display_low[idx, DATA_DAY["apparent"]],
+                half_night_display_mean,
+                half_night_display_max,
+                half_night_display_sum,
+                interp_half_night_mean,
+                extraVars,
+            )
+
+            if idx < 8:
+                night_start_time = int(day_array_6pm_grib[idx])
+                day_text, day_icon = apply_legacy_half_day_text(
+                    summary_text=summaryText,
+                    translation=translation,
+                    hour_list_slice=select_hour_window(
+                        window_source,
+                        start_time=night_start_time,
+                        end_time=_get_night_window_end(
+                            day_array_6am_grib, idx, night_start_time
+                        ),
+                        hour_times=hour_times_si,
+                    ),
+                    is_day=is_all_day,
+                    tz_name=tz_name,
+                    icon_set=icon,
+                    unit_system=unitSystem,
+                    fallback_text=day_item["summary"],
+                    fallback_icon=day_item["icon"],
+                    logger=logger,
+                    loc_tag=loc_tag,
+                    phase="NIGHT HALF DAY",
+                )
+                day_item["summary"] = day_text
+                day_item["icon"] = day_icon
+
+            day_night_list.append(day_item)
 
         dayIcon, dayText = pick_day_icon_and_summary(
-            max_arr=InterPdayMax4am,
-            mean_arr=InterPday4am,
-            sum_arr=InterPdaySum4am,
+            max_arr=InterPdayMax6am,
+            mean_arr=InterPday6am,
+            sum_arr=InterPdaySum6am,
             precip_type_arr=PTypeDay,
             precip_text_arr=PTextDay,
             idx=idx,
@@ -1344,16 +1433,44 @@ def build_daily_section(
                 idx, DATA_DAY["station_pressure"]
             ]
 
+        day_summary_text = None
         try:
             if idx < 8 and summaryText:
+                # The daily summary describes 6am to 6am the next day. Today's
+                # describes what is left of that: past hours have no precipitation
+                # (zeroed in the hourly block), which would misdescribe the day.
+                text_start = int(day_array_6am_grib[idx])
+                text_end = int(day_array_6am_grib[idx + 1])
+                if singleDay:
+                    # A requested date describes that local day, midnight to
+                    # midnight, as its statistics do (#711): from 6am the
+                    # summary left out its 00:00-06:00 hours, and the grid
+                    # ends an hour after the last day's midnight. The end is
+                    # exclusive, so the next day's 00:00 row is not included.
+                    text_start = int(day_array_grib[idx])
+                    text_end = int(day_array_grib[idx + 1])
+                partial_day = (
+                    idx == 0
+                    and current_hour_time is not None
+                    and current_hour_time > text_start
+                )
+                if partial_day:
+                    text_start = int(current_hour_time)
                 dayIcon, dayText = calculate_day_text(
-                    hourList_si[((idx) * 24) + 4 : ((idx + 1) * 24) + 4],
+                    select_hour_window(
+                        window_source,
+                        start_time=text_start,
+                        end_time=text_end,
+                        hour_times=hour_times_si,
+                    ),
                     not is_all_night,
                     str(tz_name),
                     "day",
                     icon,
                     unitSystem,
+                    partial_day=partial_day,
                 )
+                day_summary_text = dayText
 
                 dayObject["summary"] = translation.translate(["sentence", dayText])
                 dayObject["icon"] = dayIcon
@@ -1391,11 +1508,20 @@ def build_daily_section(
                 idx, DATA_DAY["convective_inhibition"]
             ],
             "kIndexMax": InterPdayMax[idx, DATA_DAY["k_index"]],
+            # The untranslated summary, for the weekly summary's conditions
+            "summaryText": day_summary_text,
         }
         dayList_si.append(dayObject_si)
 
         dayTextList.append(dayObject["summary"])
         dayIconList.append(dayIcon)
+
+    # The ensembles whose member share replaced a day's hourly maximum supplied
+    # that returned probability
+    if used_sources is not None and precip_member_masks:
+        for window, window_raised in enumerate(raised):
+            for source_index in np.unique(member_source[window][window_raised]):
+                used_sources.add(precip_member_masks[source_index][0])
 
     return DailySection(
         day_list=dayList,
