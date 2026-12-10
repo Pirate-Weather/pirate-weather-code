@@ -242,11 +242,9 @@ def calculate_precip_text(
         raise ValueError(f"Unknown precipitation summary type: {type}")
 
     # Most hours are dry: without any accumulation or intensity there is no
-    # precipitation text or icon, except that a "mixed" type is always
-    # described as mixed precipitation
+    # precipitation text or icon
     if (
-        precipType != PRECIP_TYPES["mixed"]
-        and rainAccum == 0
+        rainAccum == 0
         and snowAccum == 0
         and sleetAccum == 0
         and eff_rain_intensity == 0
@@ -296,6 +294,16 @@ def calculate_precip_text(
                 eff_ice_intensity,
                 precip_intensity_icon_threshold,
             )
+            # A mixed hour can hold any of the types, so it is judged on the
+            # combined liquid equivalent and the strongest per-type intensity
+            or matches_precip(
+                precipType,
+                ("mixed",),
+                total_prep,
+                precip_icon_threshold,
+                max(eff_rain_intensity, eff_snow_intensity, eff_ice_intensity),
+                precip_intensity_icon_threshold,
+            )
         )
     )
 
@@ -342,7 +350,12 @@ def calculate_precip_text(
     day_night = "day" if isDayTime else "night"
 
     if (num_types > 2 and total_prep > 0) or precipType == PRECIP_TYPES["mixed"]:
-        c_text = "mixed-precipitation"
+        c_text = possible_precip + "mixed-precipitation"
+        # There is no possible-mixed icon; possible mixed precipitation uses
+        # the possible sleet icon, as definite mixed precipitation uses the
+        # sleet icon in the Dark Sky set
+        if is_pirate_icon and is_possible_precip:
+            c_icon = "possible-sleet-" + day_night
     elif precipType in PRECIP_LEVEL_TEXT:
         if precipType == PRECIP_TYPES["rain"]:
             accum = rainAccum
