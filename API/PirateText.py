@@ -114,6 +114,7 @@ def calculate_text(
         pop,
         icon,
         "both",
+        isDayTime=isDayTime,
         # provide per-type intensities when available (mm/h)
         eff_rain_intensity=hourObject.get("rainIntensity"),
         eff_snow_intensity=hourObject.get("snowIntensity"),

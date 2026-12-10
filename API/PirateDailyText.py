@@ -879,9 +879,13 @@ def _aggregate_periods(window, zone, mode, min_pop):
         # max()/min() from the initial value: a NaN hour never replaces the
         # current value, as in the running max of the per-hour loop
         data["max_wind_speed"] = max([0.0, *pick(cols.wind)])
-        data["min_visibility"] = min([float("inf"), *pick(cols.vis)])
         fog_rows = [row for row in rows if cols.foggy[row]]
         data["num_hours_fog"] = len(fog_rows)
+        # Classify fog/mist/haze from the foggy hours only, as the temperature
+        # and dew point are: a rainy hour's low visibility isn't fog
+        data["min_visibility"] = min(
+            [float("inf"), *[cols.vis[row] for row in fog_rows]]
+        )
         data["max_smoke"] = max([0.0, *[cols.smoke[row] for row in fog_rows]])
         # NaN wind never counts
         data["num_hours_wind"] = sum(value >= light_wind for value in pick(cols.wind))
