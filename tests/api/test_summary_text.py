@@ -428,6 +428,30 @@ def test_possible_precipitation_day_keeps_other_conditions(
     assert calculate_day_text(hours, True, "UTC", "day") == expected
 
 
+def test_rain_visibility_does_not_make_mist_fog():
+    """Fog, mist or haze is classified from the foggy hours only. A rainy
+    hour's 500 m visibility paired with a mist hour's 1 degree spread used to
+    turn "rain and mist" into "rain and fog", though no hour was foggy.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, cloudCover=0.4, windSpeed=1.0)
+    for hour in hours[:3]:
+        hour.update(
+            precipType="rain",
+            rainIntensity=2.0,
+            liquidAccumulation=2.0,
+            precipProbability=0.9,
+            visibility=500,
+            dewPoint=10.0,
+        )
+    for hour in hours[3:6]:
+        hour.update(visibility=4000, dewPoint=21.0)
+
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == [
+        "sentence",
+        ["during", ["and", "light-rain", "mist"], "morning"],
+    ]
+
+
 @pytest.mark.parametrize(
     ("cloud_cover", "expected"),
     [
