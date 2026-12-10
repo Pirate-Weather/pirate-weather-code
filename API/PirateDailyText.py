@@ -75,7 +75,7 @@ EVENING_START = 18
 MAX_HOURS = 25
 MAX_HALF_DAY_HOURS = 13
 
-# Fog is only reported when any precipitation is too light to reduce
+# Fog is only reported when any likely precipitation is too light to reduce
 # visibility itself (mm/h, snow using a 10:1 ratio).
 FOG_MAX_LIQUID_INTENSITY = 0.02
 FOG_MAX_SNOW_INTENSITY = 0.2
@@ -356,6 +356,7 @@ def calculate_period_summary_text(
     for_night=False,
     time_phrase=None,
     partial_day=False,
+    vis_text="fog",
 ):
     """
     Calculates the textual summary for a specific condition (precip, cloud, wind, vis)
@@ -383,6 +384,7 @@ def calculate_period_summary_text(
     - time_phrase (list, optional): Use this time phrase instead of the one
       for period_indices (e.g. ["during", P] for precipitation tapering off).
     - partial_day (bool): The window is what is left of today (see _get_time_phrase).
+    - vis_text (str): The visibility condition to combine ("fog", "haze", ...).
 
     Returns:
     - tuple: A tuple containing:
@@ -403,7 +405,7 @@ def calculate_period_summary_text(
             ]
         if vis_periods and period_indices == vis_periods:
             vis_condition_combined = True
-            condition_text = ["and", condition_text, "fog"]
+            condition_text = ["and", condition_text, vis_text]
     elif (
         condition_type == "wind"
         and overall_cloud_idx
@@ -444,10 +446,6 @@ def _new_period_data():
         "sleet_accum": 0.0,
         "frzrain_accum": 0.0,
         "max_pop": 0.0,
-        # Over all hours, for the fog check
-        "max_rain_intensity": 0.0,
-        "max_snow_intensity": 0.0,
-        "max_ice_intensity": 0.0,
         # Over the hours counted as precipitation, for the precipitation text
         "precip_rain_intensity": 0.0,
         "precip_snow_intensity": 0.0,
@@ -672,12 +670,19 @@ class HourColumns:
             (liquid + ice >= HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM)
             | (snow >= HOURLY_SNOW_ACCUM_ICON_THRESHOLD_MM)
         ).tolist()
-        # Fog needs the precipitation to be too light to reduce visibility itself
+        # Fog needs the precipitation to be too light to reduce visibility
+        # itself. Unlikely precipitation (below PRECIP_PROB_THRESHOLD) doesn't
+        # count: its intensity is a small ensemble tail, not rain that is
+        # lowering the visibility, and counting it hid all-day haze behind
+        # possible showers.
+        precip_likely = pop >= PRECIP_PROB_THRESHOLD
+        too_wet_for_fog = precip_likely & (
+            (rain_intensity > FOG_MAX_LIQUID_INTENSITY)
+            | (snow_intensity > FOG_MAX_SNOW_INTENSITY)
+            | (ice_intensity > FOG_MAX_LIQUID_INTENSITY)
+        )
         self.foggy = (
-            _vis_icon_hours(vis, temp, dew, wind, smoke)
-            & (rain_intensity <= FOG_MAX_LIQUID_INTENSITY)
-            & (snow_intensity <= FOG_MAX_SNOW_INTENSITY)
-            & (ice_intensity <= FOG_MAX_LIQUID_INTENSITY)
+            _vis_icon_hours(vis, temp, dew, wind, smoke) & ~too_wet_for_fog
         ).tolist()
         # Temperature-dew point spread, for the foggiest hour
         self.spread = np.abs(temp - dew).tolist()
@@ -874,12 +879,13 @@ def _aggregate_periods(window, zone, mode, min_pop):
         # max()/min() from the initial value: a NaN hour never replaces the
         # current value, as in the running max of the per-hour loop
         data["max_wind_speed"] = max([0.0, *pick(cols.wind)])
-        data["max_rain_intensity"] = max([0.0, *pick(cols.rain_intensity)])
-        data["max_snow_intensity"] = max([0.0, *pick(cols.snow_intensity)])
-        data["max_ice_intensity"] = max([0.0, *pick(cols.ice_intensity)])
-        data["min_visibility"] = min([float("inf"), *pick(cols.vis)])
         fog_rows = [row for row in rows if cols.foggy[row]]
         data["num_hours_fog"] = len(fog_rows)
+        # Classify fog/mist/haze from the foggy hours only, as the temperature
+        # and dew point are: a rainy hour's low visibility isn't fog
+        data["min_visibility"] = min(
+            [float("inf"), *[cols.vis[row] for row in fog_rows]]
+        )
         data["max_smoke"] = max([0.0, *[cols.smoke[row] for row in fog_rows]])
         # NaN wind never counts
         data["num_hours_wind"] = sum(value >= light_wind for value in pick(cols.wind))
@@ -1537,12 +1543,11 @@ def calculate_day_text(
         )
         if p_data["num_hours_wind"] >= significant_hours:
             wind_periods.append(i)
-        # Fog needs calm, dry hours
+        # Fog needs calm hours; the hours that count as foggy are already the
+        # ones without likely precipitation (see HourColumns.foggy), so rain
+        # elsewhere in the period doesn't hide it
         if (
-            p_data["max_rain_intensity"] < FOG_MAX_LIQUID_INTENSITY
-            and p_data["max_snow_intensity"] < FOG_MAX_SNOW_INTENSITY
-            and p_data["max_ice_intensity"] < FOG_MAX_LIQUID_INTENSITY
-            and p_data["max_wind_speed"] < WIND_THRESHOLDS["light"]
+            p_data["max_wind_speed"] < WIND_THRESHOLDS["light"]
             and p_data["num_hours_fog"] >= significant_hours
         ):
             vis_periods.append(i)
@@ -1782,10 +1787,31 @@ def calculate_day_text(
                 if thunderstorm_icon:
                     precip_icon = thunderstorm_icon
 
+    # Fog, mist, haze or smoke text and icon. Fog periods are already calm,
+    # so ignore wind from the rest of the window.
+    vis_text, vis_icon = (
+        calculate_vis_text(
+            overall_min_visibility,
+            overall_temp_at_min_spread,
+            overall_dewpoint_at_min_spread,
+            0,
+            overall_max_smoke,
+            icon_set,
+            "both",
+        )
+        if has_vis
+        else (None, None)
+    )
+    wind_icon = (
+        calculate_wind_text(overall_max_wind, icon_set, "icon") if has_wind else None
+    )
+
     # --- 5. Time phrase summary for each condition ---
     num_periods = len(period_stats)
     period_summary_text = functools.partial(
-        calculate_period_summary_text, partial_day=partial_day
+        calculate_period_summary_text,
+        partial_day=partial_day,
+        vis_text=vis_text or "fog",
     )
 
     # 5a. How the precipitation falls. Precipitation reaching every period
@@ -1976,15 +2002,7 @@ def calculate_day_text(
     if has_vis:
         vis_only_summary, _, _ = period_summary_text(
             vis_periods,
-            calculate_vis_text(
-                overall_min_visibility,
-                overall_temp_at_min_spread,
-                overall_dewpoint_at_min_spread,
-                0,
-                overall_max_smoke,
-                icon_set,
-                "summary",
-            ),
+            vis_text,
             "vis",
             all_period_names,
             [],
@@ -2033,17 +2051,7 @@ def calculate_day_text(
                 "all_day": len(vis_periods) == num_periods,
                 "start_idx": vis_periods[0],
                 "text": vis_only_summary,
-                # Fog periods are already calm, so ignore wind from the rest of
-                # the window, as the fog text does
-                "icon": calculate_vis_text(
-                    overall_min_visibility,
-                    overall_temp_at_min_spread,
-                    overall_dewpoint_at_min_spread,
-                    0,
-                    overall_max_smoke,
-                    icon_set,
-                    "icon",
-                ),
+                "icon": vis_icon,
             }
         )
 
@@ -2055,7 +2063,7 @@ def calculate_day_text(
                 "all_day": len(wind_periods) == num_periods,
                 "start_idx": wind_periods[0],
                 "text": wind_only_summary,
-                "icon": calculate_wind_text(overall_max_wind, icon_set, "icon"),
+                "icon": wind_icon,
             }
         )
 
@@ -2140,7 +2148,13 @@ def calculate_day_text(
             final_constructed_summary,
         ]
 
-    # Ensure an icon is always returned, defaulting to overall average cloud cover if none set.
+    # Possible precipitation has no icon in the Dark Sky set. Before falling
+    # back to the cloud cover, use the icon of fog/haze/smoke or wind in the
+    # window, even when it was joined into the precipitation text ("possible
+    # light rain and haze") or wasn't one of the two summaries shown: a hazy
+    # day with possible showers shouldn't get a partly-cloudy icon.
+    if current_c_icon is None:
+        current_c_icon = vis_icon or wind_icon
     if current_c_icon is None:
         current_c_icon = calculate_sky_icon(
             overall_avg_cloud_cover, is_day_time, icon_set

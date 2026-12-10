@@ -376,6 +376,83 @@ def test_daily_precipitation_follows_chance(wet_hours, amounts, pops, expected):
 
 
 @pytest.mark.parametrize(
+    ("conditions", "wet_hours", "rain_intensity", "expected"),
+    [
+        pytest.param(
+            {"windSpeed": 12.0},
+            [2, 8, 14, 20],
+            1.0,
+            (
+                "wind",
+                [
+                    "sentence",
+                    ["for-day", ["and", "possible-light-rain", "medium-wind"]],
+                ],
+            ),
+            id="windy",
+        ),
+        # All-day haze with a low chance of drizzle every hour (seen over
+        # Delhi): the unlikely drizzle must not hide the haze.
+        pytest.param(
+            {"windSpeed": 1.0, "visibility": 4000, "dewPoint": 10.0},
+            list(range(24)),
+            0.05,
+            (
+                "fog",
+                [
+                    "sentence",
+                    ["for-day", ["and", "possible-very-light-rain", "haze"]],
+                ],
+            ),
+            id="hazy",
+        ),
+    ],
+)
+def test_possible_precipitation_day_keeps_other_conditions(
+    conditions, wet_hours, rain_intensity, expected
+):
+    """A day of only possible rain used to get the cloud icon (the Dark Sky
+    set has no "possible" precipitation icons) even when wind or haze was in
+    the summary, and any unlikely drizzle in a period stopped its haze being
+    reported at all. The other condition must be described and give the icon.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, cloudCover=0.4, **conditions)
+    for hour_idx in wet_hours:
+        hours[hour_idx].update(
+            precipType="rain",
+            rainIntensity=rain_intensity,
+            liquidAccumulation=rain_intensity,
+            precipProbability=0.15,
+        )
+
+    assert calculate_day_text(hours, True, "UTC", "day") == expected
+
+
+def test_rain_visibility_does_not_make_mist_fog():
+    """Fog, mist or haze is classified from the foggy hours only. A rainy
+    hour's 500 m visibility paired with a mist hour's 1 degree spread used to
+    turn "rain and mist" into "rain and fog", though no hour was foggy.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, cloudCover=0.4, windSpeed=1.0)
+    for hour in hours[:3]:
+        hour.update(
+            precipType="rain",
+            rainIntensity=2.0,
+            liquidAccumulation=2.0,
+            precipProbability=0.9,
+            visibility=500,
+            dewPoint=10.0,
+        )
+    for hour in hours[3:6]:
+        hour.update(visibility=4000, dewPoint=21.0)
+
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == [
+        "sentence",
+        ["during", ["and", "light-rain", "mist"], "morning"],
+    ]
+
+
+@pytest.mark.parametrize(
     ("cloud_cover", "expected"),
     [
         # HRRR/HRDPS-style two-hour dip must not turn an overcast day into
