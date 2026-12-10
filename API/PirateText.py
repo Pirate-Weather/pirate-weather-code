@@ -1,5 +1,5 @@
 # %% Script to contain the functions that can be used to generate the text summary of the forecast data for Pirate Weather
-import numpy as np
+import math
 
 from API.constants.shared_const import MISSING_DATA
 from API.constants.text_const import (
@@ -20,6 +20,7 @@ def calculate_text(
     isDayTime,
     type,
     icon="darksky",
+    lightning_nearby=False,
 ):
     """
     Calculates the textual summary and icon for an hourly forecast period.
@@ -39,6 +40,9 @@ def calculate_text(
     - isDayTime (bool): Whether it's currently daytime
     - type (str): The type of summary being generated ("current", "hour", "hourly")
     - icon (str): Which icon set to use - "darksky" or "pirate" (default: "darksky")
+    - lightning_nearby (bool): A recent satellite lightning strike is close to the
+        point (current summaries only). Precipitation then reads as a thunderstorm
+        whatever the stability indices say.
 
     Returns:
     - tuple: A tuple containing:
@@ -92,7 +96,7 @@ def calculate_text(
     kIndex = hourObject.get("kIndex", None)
 
     # If we missing or incomplete data then return clear icon/text instead of calculating
-    if all(np.isnan(v) for v in (temp, wind, vis, cloudCover, humidity, dewPoint)):
+    if all(math.isnan(v) for v in (temp, wind, vis, cloudCover, humidity, dewPoint)):
         return "unavailable", "none"
 
     # Extract liquidAccumulation, snowAccum, sleetAccum from hourObject
@@ -110,33 +114,58 @@ def calculate_text(
         pop,
         icon,
         "both",
+        isDayTime=isDayTime,
         # provide per-type intensities when available (mm/h)
         eff_rain_intensity=hourObject.get("rainIntensity"),
         eff_snow_intensity=hourObject.get("snowIntensity"),
         eff_ice_intensity=hourObject.get("iceIntensity"),
     )
 
+    # Current conditions describe what is happening now, so they carry no
+    # "possible" hedge. Current summaries fix the chance of precipitation at 1,
+    # so "possible" here only marks an intensity below the icon threshold
+    # (0.02 mm/h liquid, 0.2 mm/h snow): mostly nowcast noise, reported as no
+    # precipitation, as the legacy current summary does. Nearby observed
+    # lightning still turns it into a thunderstorm below.
+    precip_detected = precipText is not None or precipIcon is not None
+    if (
+        type == "current"
+        and precipText is not None
+        and precipText.startswith("possible-")
+    ):
+        precipText = precipIcon = None
+
     windText, windIcon = calculate_wind_text(wind, icon, "both")
     visText, visIcon = calculate_vis_text(
         vis, temp, dewPoint, wind, smoke, icon, "both"
     )
-    thuText, thuIcon = calculate_thunderstorm_text(
-        cape,
-        mode="both",
-        pop=pop,
-        icon=icon,
-        is_day=isDayTime,
-        lifted_index=liftedIndex,
-        cin=cin,
-        vertical_velocity=verticalVelocity,
-        k_index=kIndex,
-        dewpoint=dewPoint,
-        temperature=temp,
-    )
+    # Thunderstorms only ever replace precipitation text or its icon, so a dry
+    # hour (most of them) skips the stability scoring
+    thuText = thuIcon = None
+    lightning_override = False
+    if precipText is not None or precipIcon is not None:
+        thuText, thuIcon = calculate_thunderstorm_text(
+            cape,
+            mode="both",
+            pop=pop,
+            icon=icon,
+            is_day=isDayTime,
+            lifted_index=liftedIndex,
+            cin=cin,
+            vertical_velocity=verticalVelocity,
+            k_index=kIndex,
+            dewpoint=dewPoint,
+            temperature=temp,
+        )
+    # Observed lightning overrides the stability score, including for
+    # precipitation too light to report on its own
+    if lightning_nearby and precip_detected:
+        thuText = thuIcon = "thunderstorm"
+        lightning_override = True
     skyText, skyIcon = calculate_sky_text(cloudCover, isDayTime, icon, "both")
 
     # If there is precipitation text use that and join with wind texts if they exist
-    if precipText is not None:
+    if precipText is not None or lightning_override:
         # If there are thunderstorms then use that text instead of the precipitation text unless it's a current summary and the thunderstorm text is just "possible thunderstorms"
         if thuText is not None and not (type == "current" and "possible" in thuText):
             c_text = thuText
@@ -156,8 +185,9 @@ def calculate_text(
     else:
         c_text = skyText
 
-    # If precipitation icon use that unless there are thunderstorms occurring
-    if precipIcon is not None:
+    # If precipitation icon use that unless there are thunderstorms occurring.
+    # Very light rain has text but no icon; observed lightning still shows its icon
+    if precipIcon is not None or lightning_override:
         if thuIcon is not None:
             c_icon = thuIcon
         else:

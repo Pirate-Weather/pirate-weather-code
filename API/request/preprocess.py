@@ -2,30 +2,40 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import math
 import os
 import re
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import reverse_geocode
 from fastapi import HTTPException, Request
-from pytz import timezone, utc
 from timezonefinder import TimezoneFinder
 
-from API.constants.api_const import COORDINATE_CONST, TIME_MACHINE_CONST
+from API.constants.api_const import (
+    COORDINATE_CONST,
+    FUTURE_FORECAST_MAX_HOURS,
+    TIME_MACHINE_CONST,
+)
 from API.constants.shared_const import KELVIN_TO_CELSIUS
 from API.constants.unit_const import country_units
 from API.hourly.builder import initialize_time_grids
-from API.io.zarr_reader import WeatherParallel
+from API.io.store_reader import ModelStore, WeatherParallel
+from API.request.grid_indexing import cfs_last_time
 from API.utils.geo import get_offset
 from API.utils.offline_geocode import geocode_city_country
 from API.utils.timing import TimingTracker
 
+SECONDS_PER_HOUR = 3600
 RELATIVE_TIME_UNITS = {"s": 1, "h": 3600, "d": 86400}
+
+# reverse_geocode builds its city KD-tree on the first lookup (~0.4 s). Build it
+# when the worker starts so requests can call it directly: a lookup then takes
+# ~20 us, less than handing it to a thread (~120 us).
+reverse_geocode.get((0.0, 0.0))
 
 
 def parse_request_time(
@@ -103,11 +113,12 @@ class InitialRequestContext:
     now_time: datetime.datetime
     utc_time: datetime.datetime
     time_machine: bool
+    future_day: bool
     stage: str
     loc_tag: str
     timing_tracker: TimingTracker
     tz_offset: float
-    tz_name: timezone
+    tz_name: ZoneInfo
     tz_req: str
     loc_name: dict[str, str]
     icon: str
@@ -137,12 +148,16 @@ class InitialRequestContext:
     ex_aifs: int
     ex_raqdps: int
     ex_silam: int
+    ex_rdaqa: int
+    ex_librewxr: int
     ex_hrdps: int
     ex_gdps: int
     ex_geps: int
     ex_reps: int
+    ex_cfs: int
     inc_day_night: int
     inc_aimodels: int
+    inc_rrfs: int
     inc_airqualitydetails: int
     summary_text: bool
     unit_system: str
@@ -156,7 +171,7 @@ class InitialRequestContext:
     elev_unit: float
     read_wmo_alerts: bool
     weather: WeatherParallel
-    pytz_tz: timezone
+    local_tz: ZoneInfo
     base_time: datetime.datetime
     base_hour: datetime.datetime
     base_day: datetime.datetime
@@ -246,7 +261,7 @@ def _validate_time(
         logger: Logger instance.
 
     Returns:
-        Tuple containing UTC time and time machine flag.
+        Tuple containing UTC time, the time machine flag and the future day flag.
 
     Raises:
         HTTPException: If time specification is invalid or out of allowed range.
@@ -263,6 +278,7 @@ def _validate_time(
         )
 
     time_machine = False
+    future_day = False
     if (now_time - utc_time) > datetime.timedelta(hours=25):
         if (
             ("localhost" in str(request.url))
@@ -280,9 +296,9 @@ def _validate_time(
         if (utc_time - now_time) < datetime.timedelta(hours=1):
             utc_time = now_time
         else:
-            raise HTTPException(
-                status_code=400, detail="Requested Time is in the Future"
-            )
+            # As Dark Sky did, a future time returns the forecast for that local
+            # day. The horizon is checked once the local day is known.
+            future_day = True
     elif (now_time - utc_time) < datetime.timedelta(
         hours=TIME_MACHINE_CONST["threshold_hours"]
     ) and "timemachine" in str(request.url):
@@ -291,7 +307,7 @@ def _validate_time(
             logger.debug("Near term timemachine request")
             logger.debug(now_time - utc_time)
 
-    return utc_time, time_machine
+    return utc_time, time_machine, future_day
 
 
 def _setup_units(units: str | None, loc_name: dict[str, str]):
@@ -422,6 +438,7 @@ def _parse_parameters(
     now_time: datetime.datetime,
     utc_time: datetime.datetime,
     time_machine: bool,
+    future_day: bool,
     tm_extra: bool,
 ):
     exclude_params = exclude or ""
@@ -442,8 +459,9 @@ def _parse_parameters(
     ex_alerts = int("alerts" in exclude_params)
     ex_nbm = int("nbm" in exclude_params)
     ex_hrrr = int("hrrr" in exclude_params)
-    ex_gefs = int("gefs" in exclude_params)
-    ex_gfs = int("gfs" in exclude_params)
+    # Whole tokens: "aigefs" and "aigfs" contain these names but are other models
+    ex_gefs = int("gefs" in excluded)
+    ex_gfs = int("gfs" in excluded)
     ex_urma = int("urma" in excluded)
     ex_rtma_ru = int("rtma_ru" in exclude_params)
     ex_ecmwf = int("ecmwf_ifs" in exclude_params)
@@ -453,14 +471,20 @@ def _parse_parameters(
     ex_aifs = int("ecmwf_aifs" in exclude_params)
     ex_raqdps = int("raqdps" in exclude_params)
     ex_silam = int("silam" in exclude_params)
+    ex_rdaqa = int("rdaqa" in exclude_params)
+    ex_librewxr = int("librewxr" in exclude_params)
     exclude_cmc = bool({"cmc", "cmcmodels"} & excluded)
     ex_hrdps = int(exclude_cmc or "hrdps" in excluded)
     ex_gdps = int(exclude_cmc or "gdps" in excluded)
     ex_geps = int(exclude_cmc or "geps" in excluded)
     ex_reps = int(exclude_cmc or "reps" in excluded)
+    ex_cfs = int("cfs" in excluded)
     summary_text = "summary" not in exclude_params
     inc_day_night = int("day_night_forecast" in include_params)
     inc_aimodels = int("aimodels" in included)
+    # include=rrfs reads RRFS (NOAA's planned HRRR replacement) and puts it
+    # first in every element's priority order; without it RRFS is never read.
+    inc_rrfs = int("rrfs" in included)
     inc_airqualitydetails = int("airqualitydetails" in include_params)
 
     if inc_aimodels:
@@ -473,18 +497,31 @@ def _parse_parameters(
         ex_nbm = 1
         ex_alerts = 1
         ex_hrrr = 1
+        inc_rrfs = 0
         ex_gefs = 1
         ex_rtma_ru = 1
         ex_ecmwf = 1
         ex_dwd_mosmix = 1
+        ex_librewxr = 1
 
-    read_wmo_alerts = not (time_machine or ex_alerts == 1)
+    read_wmo_alerts = not (time_machine or future_day or ex_alerts == 1)
 
     if time_machine and not tm_extra:
         ex_minutely = 1
     if time_machine:
         ex_alerts = 1
+        # RRFS stores keep no history
+        inc_rrfs = 0
         ex_dwd_mosmix = 1
+        ex_librewxr = 1
+    if future_day:
+        # A future day has no minute-by-minute nowcast, and alerts are for now.
+        # RTMA-RU (an analysis) and LibreWXR (a radar nowcast) describe the
+        # present, not the requested time.
+        ex_minutely = 1
+        ex_alerts = 1
+        ex_rtma_ru = 1
+        ex_librewxr = 1
 
     return (
         exclude_params,
@@ -518,26 +555,34 @@ def _parse_parameters(
         ex_geps,
         ex_reps,
         ex_urma,
+        ex_librewxr,
+        inc_rrfs,
+        ex_cfs,
+        ex_rdaqa,
     )
 
 
 def _setup_time_grids(
-    time_machine: bool,
+    single_day: bool,
     extend_flag: int,
     base_time: datetime.datetime,
     base_day: datetime.datetime,
-    pytz_tz: timezone,
+    local_tz: ZoneInfo,
     timemachine_days: int = 1,
     timemachine_output_hours: int = 24,
 ):
-    if time_machine:
+    if single_day:
         daily_days = timemachine_days
         daily_day_hours = 1
         output_hours = timemachine_output_hours
         output_days = min(timemachine_days, TIME_MACHINE_CONST["max_days"])
     else:
         daily_days = 8
-        daily_day_hours = 5
+        # Hours past the end of the last day: the last 6am-6am daily summary
+        # and 6pm-6am night run until 6am on the following day, plus one hour
+        # for when the clocks fall back during the forecast (the grid is a
+        # fixed number of UTC hours).
+        daily_day_hours = 7
         output_hours = 168 if extend_flag else 48
         output_days = 8
 
@@ -555,7 +600,7 @@ def _setup_time_grids(
         base_day=base_day,
         daily_days=daily_days,
         daily_day_hours=daily_day_hours,
-        timezone_localizer=pytz_tz,
+        local_tz=local_tz,
     )
 
     return (
@@ -593,6 +638,7 @@ async def prepare_initial_request(
     force_now: str | bool | None,
     logger: logging.Logger,
     start_time: datetime.datetime,
+    cfs_store: ModelStore | None = None,
 ) -> InitialRequestContext:
     """
     Run the initial request parsing and time grid setup.
@@ -619,6 +665,8 @@ async def prepare_initial_request(
         force_now: Forced current time.
         logger: Logger instance.
         start_time: Request start time.
+        cfs_store: The loaded CFS store, which sets how far ahead a future
+            day can be (only its in-memory times are used).
 
     Returns:
         InitialRequestContext object containing processed request data.
@@ -643,7 +691,7 @@ async def prepare_initial_request(
         prefix=f"{loc_tag} ",
     )
 
-    utc_time, time_machine = _validate_time(
+    utc_time, time_machine, future_day = _validate_time(
         request,
         location_req,
         now_time,
@@ -674,8 +722,8 @@ async def prepare_initial_request(
 
     tz_offset_loc = {"lat": lat, "lng": az_lon, "utc_time": utc_time, "tf": tf}
     tz_offset, tz_name = get_offset(**tz_offset_loc)
-    tz_req = tf.timezone_at(lat=lat, lng=az_lon)
-    loc_name = await asyncio.to_thread(reverse_geocode.get, (lat, az_lon))
+    tz_req = tz_name.key
+    loc_name = reverse_geocode.get((lat, az_lon))
     timemachine_days, timemachine_hours, timemachine_grid_days = (
         _parse_timemachine_range(request, time_machine)
     )
@@ -716,6 +764,10 @@ async def prepare_initial_request(
         ex_geps,
         ex_reps,
         ex_urma,
+        ex_librewxr,
+        inc_rrfs,
+        ex_cfs,
+        ex_rdaqa,
     ) = _parse_parameters(
         exclude,
         include,
@@ -723,6 +775,7 @@ async def prepare_initial_request(
         now_time,
         utc_time,
         time_machine,
+        future_day,
         tm_extra,
     )
 
@@ -771,30 +824,59 @@ async def prepare_initial_request(
     elev_unit = unit_config["elev_unit"]
 
     weather = WeatherParallel(loc_tag=loc_tag)
-    pytz_tz = timezone(tz_req)
+    local_tz = tz_name
 
-    base_time = utc.localize(
-        datetime.datetime(
-            year=utc_time.year,
-            month=utc_time.month,
-            day=utc_time.day,
-            hour=utc_time.hour,
-            minute=utc_time.minute,
-        )
-    ).astimezone(pytz_tz)
-    base_hour = pytz_tz.localize(
-        datetime.datetime(
-            year=base_time.year,
-            month=base_time.month,
-            day=base_time.day,
-            hour=base_time.hour,
-        )
+    base_time = datetime.datetime(
+        year=utc_time.year,
+        month=utc_time.month,
+        day=utc_time.day,
+        hour=utc_time.hour,
+        minute=utc_time.minute,
+        tzinfo=datetime.UTC,
+    ).astimezone(local_tz)
+    # replace keeps base_time's fold, so the first 01:30 of a fall-back day stays first.
+    base_hour = base_time.replace(minute=0, second=0, microsecond=0)
+    # Fold 0 is the start of the day in the two awkward cases, where clocks change at
+    # midnight: the first midnight where it happens twice (Havana), and where it never
+    # happens (Beirut), the reading of 00:00 at the old offset, when clocks jump to 01:00.
+    base_day = datetime.datetime(
+        year=base_time.year,
+        month=base_time.month,
+        day=base_time.day,
+        tzinfo=local_tz,
     )
-    base_day = base_time.replace(hour=0, minute=0, second=0, microsecond=0)
-    base_day_utc = base_day.astimezone(utc)
+    base_day_utc = base_day.astimezone(datetime.UTC)
+
+    if future_day:
+        # Adding a day to a local datetime keeps the wall clock, so this is the
+        # next local midnight on a 23 or 25 hour day too.
+        day_end_utc = (base_day + datetime.timedelta(days=1)).astimezone(datetime.UTC)
+        day_end_hours = (
+            day_end_utc.replace(tzinfo=None) - now_time
+        ).total_seconds() / SECONDS_PER_HOUR
+        # Past the GFS/GEFS horizon, a fresh CFS store serves the day up to its
+        # last stored hour; excluded, missing or stale, the horizon stays at
+        # FUTURE_FORECAST_MAX_HOURS. Time Machine never gets here.
+        horizon_hours = FUTURE_FORECAST_MAX_HOURS
+        cfs_end = None if ex_cfs else cfs_last_time(cfs_store, now_time)
+        if cfs_end is not None:
+            now_ts = now_time.replace(tzinfo=datetime.UTC).timestamp()
+            horizon_hours = max(
+                horizon_hours, int((cfs_end - now_ts) // SECONDS_PER_HOUR)
+            )
+        if day_end_hours > horizon_hours:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Requested Time is beyond the forecast horizon. The requested "
+                    f"local day must end within {horizon_hours} hours "
+                    f"(about {round(horizon_hours / 24)} days) of now."
+                ),
+            )
+
     base_day_utc_grib = (
         (
-            np.datetime64(base_day.astimezone(utc).replace(tzinfo=None))
+            np.datetime64(base_day.astimezone(datetime.UTC).replace(tzinfo=None))
             - np.datetime64(datetime.datetime(1970, 1, 1, 0, 0, 0))
         )
         .astype("timedelta64[s]")
@@ -815,17 +897,26 @@ async def prepare_initial_request(
         hour_array,
         day_array_grib,
     ) = _setup_time_grids(
-        time_machine,
+        # Time Machine and future requests both return one local day (Dark Sky's
+        # shape): hourly from local midnight to the next, one daily point.
+        time_machine or future_day,
         extend_flag,
         base_time,
         base_day,
-        pytz_tz,
+        local_tz,
         timemachine_grid_days,
         timemachine_hours,
     )
 
-    if time_machine:
+    if time_machine or future_day:
         output_days = timemachine_days
+        # A requested range of days covers their local hours, 23 or 25 on a DST
+        # change day; an explicit hours parameter (Time Machine only) stays that
+        # many hours.
+        if not time_machine or request.query_params.get("hours") is None:
+            output_hours = int(
+                (day_array_grib[output_days] - day_array_grib[0]) // SECONDS_PER_HOUR
+            )
 
     num_hours = len(hour_array)
 
@@ -837,6 +928,7 @@ async def prepare_initial_request(
         now_time=now_time,
         utc_time=utc_time,
         time_machine=time_machine,
+        future_day=future_day,
         stage=stage,
         loc_tag=loc_tag,
         timing_tracker=timing_tracker,
@@ -871,12 +963,16 @@ async def prepare_initial_request(
         ex_aifs=ex_aifs,
         ex_raqdps=ex_raqdps,
         ex_silam=ex_silam,
+        ex_rdaqa=ex_rdaqa,
         ex_hrdps=ex_hrdps,
         ex_gdps=ex_gdps,
         ex_geps=ex_geps,
         ex_reps=ex_reps,
+        ex_cfs=ex_cfs,
+        ex_librewxr=ex_librewxr,
         inc_day_night=inc_day_night,
         inc_aimodels=inc_aimodels,
+        inc_rrfs=inc_rrfs,
         inc_airqualitydetails=inc_airqualitydetails,
         summary_text=summary_text,
         unit_system=unit_system,
@@ -890,7 +986,7 @@ async def prepare_initial_request(
         elev_unit=elev_unit,
         read_wmo_alerts=read_wmo_alerts,
         weather=weather,
-        pytz_tz=pytz_tz,
+        local_tz=local_tz,
         base_time=base_time,
         base_hour=base_hour,
         base_day=base_day,
