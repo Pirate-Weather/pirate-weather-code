@@ -109,6 +109,28 @@ def test_minutely_stop_and_return_times():
     ]
 
 
+def test_minutely_snow_uses_snow_intensity():
+    """Snow levels are thresholds in mm/h of snow. A regression compared the
+    liquid-equivalent precipIntensity (~0.4 mm/h) against them, so ~4 mm/h of
+    snow was summarised as flurries instead of light snow.
+    """
+    minutes = [
+        {
+            "time": BASE_TIME + 60 * i,
+            "precipIntensity": 0.4,
+            "precipType": "snow",
+            "rainIntensity": 0.0,
+            "snowIntensity": 4.0,
+            "sleetIntensity": 0.0,
+        }
+        for i in range(61)
+    ]
+
+    text, _ = calculate_minutely_text(minutes, "snow", "darksky")
+
+    assert text == ["for-hour", "light-snow"]
+
+
 def test_minutely_summary_falls_back_when_text_fails():
     """If minutely text generation fails, the summary must fall back to the most
     common precipitation text instead of raising and failing the request.
