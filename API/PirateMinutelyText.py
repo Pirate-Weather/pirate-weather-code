@@ -127,9 +127,19 @@ def calculate_minutely_text(minuteArr, currentIcon, icon):
     if not precip_minutes:
         return ["for-hour", "no-precipitation"], currentIcon
 
-    # Peak intensity (mm/h) for each type with precipitation
+    # Peak intensity (mm/h) for each type with precipitation. precipIntensity
+    # is the liquid equivalent, but snow is judged against
+    # SNOW_INTENSITY_THRESHOLDS (mm/h of snow), so snow uses snowIntensity.
+    # Using the liquid value made snow ~10x too weak (light snow read as flurries).
     max_intensity = {
-        precip_type: max(minuteArr[idx]["precipIntensity"] for idx in minutes)
+        precip_type: max(
+            minuteArr[idx][
+                "snowIntensity"
+                if precip_type == PRECIP_TYPES["snow"]
+                else "precipIntensity"
+            ]
+            for idx in minutes
+        )
         for precip_type, minutes in type_minutes.items()
         if minutes
     }
