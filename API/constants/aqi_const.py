@@ -1,6 +1,6 @@
 """Air Quality Index (AQI) constants and calculation helpers.
 
-Supports three AQI systems:
+Supports these AQI systems:
   - US EPA AQI  (unit_system="us")
   - Canadian AQHI (unit_system="ca")
   - EU CAQI     (unit_system="si")
@@ -24,12 +24,12 @@ References:
     - EU CAQI: https://www.airqualitynow.eu/about_indices_definition.php
     - UK DAQI: https://aqihub.info/indices/uk
     - Hong Kong AQHI: https://www.aqhi.gov.hk/en.html
-    - Ireland AQIH: https://aqihub.info/indices/ireland
-    - Israel AQI: https://aqihub.info/indices/israel
-    - Indonesia ISPU: https://aqihub.info/indices/indonesia
+    - Ireland AQIH: https://www.epa.ie/environment-and-you/air/faqs/
+    - Israel AQI: https://air.sviva.gov.il/Pagesfiles/%D7%94%D7%97%D7%99%D7%A9%D7%95%D7%91%20%D7%A9%D7%9C%20%D7%9E%D7%93%D7%93%20%D7%96%D7%99%D7%94%D7%95%D7%9D%20%D7%94%D7%90%D7%95%D7%95%D7%99%D7%A8%20AQI%20%D7%9C%D7%90%D7%AA%D7%A8%20%D7%94%D7%97%D7%93%D7%A9.pdf
+    - Indonesia ISPU: https://peraturan.bpk.go.id/Read/156214/Permen%20LHK%20Nomor%2014%20Tahun%202020.pdf
     - China AQI: https://aqihub.info/indices/china
-    - Malaysia API: https://aqihub.info/indices/malaysia
-    - Vietnam VN_AQI: https://aqihub.info/indices/vietnam
+    - Malaysia API: https://eqms.doe.gov.my/Documents/APIMS/API_Calculation.pdf
+    - Vietnam VN_AQI: https://cem.gov.vn/storage/news_file_attach/QD%201459%20TCMT%20ngay%2012.11.2019%20AQI.pdf
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from numpy.lib.stride_tricks import as_strided
 
 # ---------------------------------------------------------------------------
 # EPA averaging helpers
@@ -46,9 +47,37 @@ import numpy as np
 #   - EPA AQI Technical Assistance Document (Sept 2018)
 # ---------------------------------------------------------------------------
 
+# NowCast averages over the latest 12 hours
+NOWCAST_HOURS = 12
+# Hours before the requested series that the AQI's averages can look back on: the
+# longest averaging window is 24 h.
+AQ_LEAD_IN_HOURS = 24
+# Oldest RDAQA analysis hour (hours before now) that currently reports instead
+# of the forecast. MSC posts each preliminary analysis ~40 min after its hour
+# and the ingest runs at :50, so the newest is normally 50-110 min old; 3 h
+# also covers one late or missing hour. Older, currently falls back to RAQDPS.
+RDAQA_CURRENT_MAX_AGE_HOURS = 3
+_NOWCAST_POWERS = np.arange(NOWCAST_HOURS)
+
+
+def _trailing_windows(padded: np.ndarray, window: int) -> np.ndarray:
+    """Read-only view of shape (..., n - window + 1, window) along the last axis.
+
+    The same as sliding_window_view without its Python-level argument handling;
+    the AQI takes several windows per request.
+    """
+    *lead, n_hours = padded.shape
+    strides = padded.strides
+    return as_strided(
+        padded,
+        shape=(*lead, n_hours - window + 1, window),
+        strides=(*strides[:-1], strides[-1], strides[-1]),
+        writeable=False,
+    )
+
 
 def nowcast_pm(conc: np.ndarray) -> np.ndarray:
-    """Apply EPA NowCast algorithm to an hourly PM2.5 or PM10 concentration array.
+    """Apply EPA NowCast algorithm to hourly PM2.5 or PM10 concentrations.
 
     NowCast is a weighted average over up to 12 previous hours.  The weight factor
     is derived from the ratio of minimum to maximum concentration in the window.
@@ -57,52 +86,43 @@ def nowcast_pm(conc: np.ndarray) -> np.ndarray:
     otherwise the output for that hour is NaN.
 
     Args:
-        conc: 1-D array of hourly concentrations (µg/m³), chronological order
-              (index 0 = earliest hour, last index = most-recent hour).
+        conc: 1-D array of hourly concentrations (µg/m³), or a 2-D array of
+              shape (n_series, n_hours) so several pollutants are computed in
+              one pass (the per-call numpy overhead dominates on short arrays).
+              Chronological order (last index = most-recent hour).
               NaN indicates missing/invalid data.
 
     Returns:
-        1-D float64 array of the same length as *conc*.
+        float64 array of the same shape as *conc*.
     """
-    n = len(conc)
-    out = np.full(n, np.nan, dtype=np.float64)
+    conc = np.asarray(conc, dtype=np.float64)
+    if conc.shape[-1] == 0:
+        return np.full(conc.shape, np.nan, dtype=np.float64)
 
-    for i in range(n):
-        # Build window of up to 12 hours, newest first
-        start = max(0, i - 11)
-        window = conc[start : i + 1][::-1]  # newest = index 0
+    # One row per hour holding its window of up to 12 hours, newest first.
+    # Hours before the start of the array are padded with NaN, which the
+    # algorithm treats the same as a missing hour.
+    pad_shape = (*conc.shape[:-1], NOWCAST_HOURS - 1)
+    padded = np.concatenate((np.full(pad_shape, np.nan), conc), axis=-1)
+    windows = _trailing_windows(padded, NOWCAST_HOURS)[..., ::-1]
+    # A value equals itself unless it is NaN: one ufunc call instead of two
+    valid = np.equal(windows, windows)
 
-        # Validity check: at least 2 of the 3 most-recent hours must be valid
-        recent_valid = np.sum(~np.isnan(window[:3]))
-        if recent_valid < 2:
-            continue
+    # Validity check: at least 2 of the 3 most-recent hours must be valid
+    has_recent = valid[..., :3].sum(axis=-1) >= 2
 
-        valid_mask = ~np.isnan(window)
-        if not np.any(valid_mask):
-            continue
+    # Weight factor from the min/max of the valid hours, bounded at [0.5, 1.0]
+    max_c = np.where(valid, windows, -np.inf).max(axis=-1)
+    min_c = np.where(valid, windows, np.inf).min(axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = np.where(max_c == 0.0, 1.0, np.maximum(min_c / max_c, 0.5))
+        # Hour j back gets weight w**j; missing hours get no weight
+        weights = np.where(valid, w[..., np.newaxis] ** _NOWCAST_POWERS, 0.0)
+        total_weight = weights.sum(axis=-1)
+        weighted_sum = (weights * np.where(valid, windows, 0.0)).sum(axis=-1)
+        out = weighted_sum / total_weight
 
-        valid_conc = window[valid_mask]
-        max_c = float(np.max(valid_conc))
-        min_c = float(np.min(valid_conc))
-
-        # Weight factor: bounded at [0.5, 1.0]
-        if max_c == 0.0:
-            w = 1.0
-        else:
-            w = max(min_c / max_c, 0.5)
-
-        total_weight = 0.0
-        weighted_sum = 0.0
-        for j, c in enumerate(window):
-            if not math.isnan(c):
-                wi = w**j
-                total_weight += wi
-                weighted_sum += wi * float(c)
-
-        if total_weight > 0.0:
-            out[i] = weighted_sum / total_weight
-
-    return out
+    return np.where(has_recent & (total_weight > 0.0), out, np.nan)
 
 
 def rolling_mean(conc: np.ndarray, window: int) -> np.ndarray:
@@ -112,28 +132,33 @@ def rolling_mean(conc: np.ndarray, window: int) -> np.ndarray:
     output for that hour is NaN.
 
     Args:
-        conc:   1-D array of hourly concentrations, chronological order.
+        conc:   1-D array of hourly concentrations, chronological order, or a
+                2-D array of shape (n_series, n_hours) of series sharing the
+                same window, computed in one pass.
         window: Number of hours to include (e.g., 8 for O3/CO, 24 for PM10).
 
     Returns:
-        1-D float64 array of the same length as *conc*.
+        float64 array of the same shape as *conc*.
     """
-    n = len(conc)
-    out = np.full(n, np.nan, dtype=np.float64)
+    conc = np.asarray(conc, dtype=np.float64)
+    if conc.shape[-1] == 0:
+        return np.full(conc.shape, np.nan, dtype=np.float64)
 
-    for i in range(n):
-        start = max(0, i - window + 1)
-        segment = conc[start : i + 1]
-        valid = segment[~np.isnan(segment)]
-        if len(valid) > 0:
-            out[i] = float(np.mean(valid))
-
-    return out
+    # One row per hour holding its window; hours before the start of the
+    # array are padded with NaN and so ignored like any missing hour.
+    pad_shape = (*conc.shape[:-1], window - 1)
+    padded = np.concatenate((np.full(pad_shape, np.nan), conc), axis=-1)
+    windows = _trailing_windows(padded, window)
+    valid = np.equal(windows, windows)
+    counts = valid.sum(axis=-1)
+    sums = np.where(valid, windows, 0.0).sum(axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(counts > 0, sums / counts, np.nan)
 
 
 # ---------------------------------------------------------------------------
-# EPA AQI breakpoints (concentrations in µg/m³)
-# The model stores O3, NO2, SO2, CO in ppb; convert before lookup.
+# EPA AQI breakpoints (PM in µg/m³; O3, NO2, SO2 and CO in ppb)
+# The gases are looked up in the model-native ppb, with no conversion.
 # ---------------------------------------------------------------------------
 
 # PM2.5 (Fine Particulate Matter, µg/m³)
@@ -146,7 +171,7 @@ PM25_AQI = [0, 50, 100, 150, 200, 300, 500]
 PM10_BP = [0, 54, 154, 254, 354, 424, 504, 604]
 PM10_AQI = [0, 50, 100, 150, 200, 300, 400, 500]
 
-# O3 (Ozone, µg/m³) — EPA breakpoints converted to µg/m³ (1 ppm O3 ≈ 1996 µg/m³ @ 25°C)
+# O3 (Ozone, ppb) — EPA breakpoints (EPA publishes them in ppm)
 # Breakpoints for 8-hour average ozone concentrations
 O3_8H_BP = [0, 54, 70, 85, 105, 200]
 O3_8H_AQI = [0, 50, 100, 150, 200, 300]
@@ -161,21 +186,21 @@ NO2_AQI = [0, 50, 100, 150, 200, 300, 400, 500]
 
 # SO2 (Sulfur Dioxide, ppb) — EPA breakpoints
 # Breakpoints for 1-hour average SO2 concentrations
-# EPA SO2 Breakpoints
 SO2_BP = [0, 35, 75, 185, 304]
 SO2_AQI = [0, 50, 100, 150, 200]
 
 SO2_24H_BP = [305, 604, 804, 1004]
 SO2_24H_AQI = [201, 300, 400, 500]
 
-# CO (Carbon Monoxide, ppb) — EPA breakpoints
+# CO (Carbon Monoxide, ppb) — EPA breakpoints (EPA publishes them in ppm)
 # Breakpoints for 8-hour average CO concentrations
 CO_BP = [0, 4400, 9400, 12400, 15400, 30400, 40400, 50400]
 CO_AQI = [0, 50, 100, 150, 200, 300, 400, 500]
 
 # ---------------------------------------------------------------------------
 # Unit conversion factors (ppb → µg/m³ at 25 °C, 1 atm)
-# Used to bring model-native ppb values to µg/m³ before EPA breakpoint lookup.
+# Used to bring model-native ppb values to µg/m³ for the indices whose gas
+# tables are in µg/m³ (the EPA tables are in ppb and need no conversion).
 # ---------------------------------------------------------------------------
 PPB_O3_TO_UG_M3 = 1.996  # 1 ppb O3  ≈ 1.996 µg/m³
 PPB_NO2_TO_UG_M3 = 1.88  # 1 ppb NO2 ≈ 1.88  µg/m³
@@ -206,26 +231,29 @@ DAQI_INDEX = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]  # DAQI 1–10
 
 # ---------------------------------------------------------------------------
 # Ireland AQIH breakpoints (µg/m³ for all species)
-# Reference: https://aqihub.info/indices/ireland
+# Reference: https://www.epa.ie/environment-and-you/air/faqs/
 # ---------------------------------------------------------------------------
-# The Irish AQIH uses the same breakpoints as the UK DAQI, but the SO2 breakpoints are slightly different. The AQIH SO2 breakpoints are:
+# The Irish AQIH breakpoints are similar to the UK DAQI breakpoints except for SO2 and some of the PM2.5, NO2 and O3 breakpoints.
 AQIH_SO2_BP = [0, 30, 60, 90, 120, 150, 180, 237, 296, 355]  # µg/m³
+AQIH_PM25_BP = [0, 12, 24, 36, 42, 47, 54, 59, 65, 71]
+AQIH_O3_BP = [0, 34, 66, 100, 121, 141, 160, 188, 214, 240]  # µg/m³
+AQIH_NO2_BP = [0, 67, 134, 201, 268, 335, 401, 468, 535, 601]  # µg/m³
 
 # ---------------------------------------------------------------------------
-# Israel AQI breakpoints (µg/m³ for all species except CO, which is in mg/m³)
-# Reference: https://aqihub.info/indices/israel
+# Israel AQI breakpoints (µg/m³ for all PM species, ppb for gases)
+# Reference: https://air.sviva.gov.il/Pagesfiles/%D7%94%D7%97%D7%99%D7%A9%D7%95%D7%91%20%D7%A9%D7%9C%20%D7%9E%D7%93%D7%93%20%D7%96%D7%99%D7%94%D7%95%D7%9D%20%D7%94%D7%90%D7%95%D7%95%D7%99%D7%A8%20AQI%20%D7%9C%D7%90%D7%AA%D7%A8%20%D7%94%D7%97%D7%93%D7%A9.pdf
 # ---------------------------------------------------------------------------
 IAQI_PM25_BP = [0, 18.5, 37, 84, 130, 165, 200]
 IAQI_PM10_BP = [0, 65, 129, 215, 300, 355, 430]
-IAQI_O3_BP = [0, 35, 70, 97, 117, 155, 188]  # µg/m³
-IAQI_NO2_BP = [0, 53, 105, 160, 213, 260, 316]  # µg/m³
-IAQI_SO2_BP = [0, 67, 133, 163, 191, 253, 303]  # µg/m³
-IAQI_CO_BP = [0, 26, 51, 78, 104, 130, 156]  # mg/m³
+IAQI_O3_BP = [0, 35, 70, 97, 117, 155, 188]  # ppb
+IAQI_NO2_BP = [0, 53, 105, 160, 213, 260, 316]  # ppb
+IAQI_SO2_BP = [0, 67, 133, 163, 191, 253, 303]  # ppb
+IAQI_CO_BP = [0, 26, 51, 78, 104, 130, 156]  # ppm
 IAQI_INDEX = [0, 50, 100, 200, 300, 400, 500]  # Israel 0–500
 
 # ---------------------------------------------------------------------------
 # Indonesia ISPU breakpoints (µg/m³ for all species)
-# Reference: https://aqihub.info/indices/indonesia
+# Reference: https://peraturan.bpk.go.id/Read/156214/Permen%20LHK%20Nomor%2014%20Tahun%202020.pdf
 # ---------------------------------------------------------------------------
 ISPU_PM25_BP = [0, 15.5, 55.4, 150.4, 250.4, 500]
 ISPU_PM10_BP = [0, 50, 150, 350, 420, 500]
@@ -254,28 +282,47 @@ CHINA_CO_24H_BP = [0.0, 2.0, 4.0, 14.0, 24.0, 36.0, 48.0, 60.0]
 
 # ---------------------------------------------------------------------------
 # Malaysia API breakpoints (µg/m³ for PM and ppb for gases)
-# Reference: https://aqihub.info/indices/malaysia
+# Reference: DOE, "Pengiraan Indeks Pencemar Udara (IPU) / Air Pollutant Index
+# (API) Calculation" (https://eqms.doe.gov.my/Documents/APIMS/API_Calculation.pdf).
+# DOE's sub-indices are the US EPA tables from before EPA's 2015 ozone and 2024
+# PM2.5 revisions (8-hour O3 59/75/95/115/374 ppb is EPA's 2008 table), so they
+# differ from the current EPA tables above. The one DOE change is PM2.5's
+# "Moderate" top: 50.4 µg/m³ where EPA's 2012 table had 35.4. DOE gives the gases
+# in ppm; stored here in ppb. Averaging periods: PM2.5 and PM10
+# 24 h, O3 8 h and 1 h, CO 8 h, SO2 and NO2 1 h; the API is the largest
+# sub-index. (aqihub.info's Malaysia table does not match this document.)
 # ---------------------------------------------------------------------------
-API_PM25_BP = [0, 103, 153, 203, 253, 508]
-API_PM10_BP = [0, 190, 240, 290, 340, 682]
-API_O3_BP = [0, 80, 134, 187, 240, 482]
-API_NO2_BP = [0, 106, 178, 249, 320, 642]
-API_SO2_BP = [0, 134, 172, 210, 249, 500]
-API_CO_BP = [0, 3000, 4000, 5000, 6000, 12000]
-API_INDEX = [0, 50, 100, 200, 300, 500]  # API 0–500
+API_INDEX = [0, 50, 100, 150, 200, 300, 400, 500]  # API 0–500
+API_PM25_BP = [0, 12.0, 50.4, 55.4, 150.4, 250.4, 350.4, 500.4]
+API_PM10_BP = [0, 54, 154, 254, 354, 424, 504, 604]
+API_NO2_BP = [0, 53, 100, 360, 649, 1249, 1649, 2049]
+API_SO2_BP = [0, 35, 75, 185, 304, 604, 804, 1004]
+API_CO_BP = [0, 4400, 9400, 12400, 15400, 30400, 40400, 50400]
+# The 8-hour O3 table ends at 374 ppb (API 300); the 1-hour table starts at
+# 125 ppb (API 101), and below that the 1-hour value gives no sub-index.
+API_O3_8H_BP = [0, 59, 75, 95, 115, 374]
+API_O3_8H_INDEX = [0, 50, 100, 150, 200, 300]
+API_O3_1H_BP = [125, 164, 204, 404, 504, 604]
+API_O3_1H_INDEX = [101, 150, 200, 300, 400, 500]
 
 # ---------------------------------------------------------------------------
 # Vietnam VN_AQI breakpoints (µg/m³ for all species)
-# Reference: https://aqihub.info/indices/vietnam
+# Reference: VEA Decision 1459/QD-TCMT (2019), Table 2
+# (https://cem.gov.vn/storage/news_file_attach/QD%201459%20TCMT%20ngay%2012.11.2019%20AQI.pdf).
+# Table 2 has eight index levels; aqihub.info's summary drops one, which shifts
+# every row by a level, so these follow the decision itself.
+# The 8-hour O3 table stops at 400 µg/m³ (AQI 300). Above that the decision
+# drops the 8-hour value and uses only the 1-hour one.
 # ---------------------------------------------------------------------------
-VNAQI_PM25_BP = [0, 25, 80, 150, 250, 350, 500]
-VNAQI_PM10_BP = [0, 50, 250, 350, 430, 500, 600]
-VNAQI_O3_1H_BP = [0, 160, 300, 400, 800, 1000, 1200]
-VNAQI_O3_8H_BP = [0, 100, 170, 210, 400, 400, 400]
-VNAQI_NO2_BP = [0, 100, 700, 1200, 2350, 3100, 3850]
-VNAQI_SO2_BP = [0, 125, 550, 800, 1600, 2100, 2630]
-VNAQI_CO_BP = [0, 10000, 45000, 60000, 90000, 120000, 150000]
-VNAQI_INDEX = [0, 50, 100, 150, 200, 300, 500]  # Vietnam 0–500
+VNAQI_INDEX = [0, 50, 100, 150, 200, 300, 400, 500]  # Vietnam 0–500
+VNAQI_PM25_BP = [0, 25, 50, 80, 150, 250, 350, 500]
+VNAQI_PM10_BP = [0, 50, 150, 250, 350, 420, 500, 600]
+VNAQI_O3_1H_BP = [0, 160, 200, 300, 400, 800, 1000, 1200]
+VNAQI_NO2_BP = [0, 100, 200, 700, 1200, 2350, 3100, 3850]
+VNAQI_SO2_BP = [0, 125, 350, 550, 800, 1600, 2100, 2630]
+VNAQI_CO_BP = [0, 10000, 30000, 45000, 60000, 90000, 120000, 150000]
+VNAQI_O3_8H_BP = [0, 100, 120, 170, 210, 400]
+VNAQI_O3_8H_INDEX = [0, 50, 100, 150, 200, 300]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -303,6 +350,55 @@ def _aqi_from_breakpoints(conc: float, bp: list, aqi_vals: list) -> float:
             )
     # Above top breakpoint → cap at maximum
     return float(aqi_vals[-1])
+
+
+# The breakpoint tables are constants, so each converts to arrays once.
+_BREAKPOINT_ARRAYS: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _breakpoint_arrays(bp: list, aqi_vals: list) -> tuple[np.ndarray, np.ndarray]:
+    key = (tuple(bp), tuple(aqi_vals))
+    arrays = _BREAKPOINT_ARRAYS.get(key)
+    if arrays is None:
+        arrays = (
+            np.asarray(bp, dtype=np.float64),
+            np.asarray(aqi_vals, dtype=np.float64),
+        )
+        _BREAKPOINT_ARRAYS[key] = arrays
+    return arrays
+
+
+def _aqi_from_breakpoints_array(
+    conc: np.ndarray, bp: list, aqi_vals: list
+) -> np.ndarray:
+    """``_aqi_from_breakpoints`` over an array, with the same result per value."""
+    bp_arr, vals = _breakpoint_arrays(bp, aqi_vals)
+    # The scalar version takes the first interval with bp[i] <= conc <= bp[i + 1];
+    # with sorted breakpoints that is the first i where bp[i + 1] >= conc.
+    i = np.minimum(np.searchsorted(bp_arr[1:], conc, side="left"), len(bp_arr) - 2)
+    bp_lo = bp_arr[i]
+    bp_hi = bp_arr[i + 1]
+    idx_lo = vals[i]
+    idx_hi = vals[i + 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (conc - bp_lo) / (bp_hi - bp_lo)
+        # np.round, like Python's round, rounds halves to even
+        interp = np.where(
+            bp_hi == bp_lo, idx_lo, np.round(idx_lo + ratio * (idx_hi - idx_lo))
+        )
+        # Outside the table (including below its first breakpoint) the scalar
+        # version caps at the maximum.
+        in_table = (conc >= bp_arr[0]) & (conc <= bp_arr[-1])
+        # NaN or negative: one comparison, since NaN >= 0 is False
+        missing = ~(conc >= 0)
+    out = np.where(in_table, interp, vals[-1])
+    out[missing] = np.nan
+    return out
+
+
+def _max_sub_index(*sub_indices: np.ndarray) -> np.ndarray:
+    """Per-hour maximum of the sub-indices, ignoring NaN (NaN when all are)."""
+    return np.fmax.reduce(np.vstack(sub_indices), axis=0)
 
 
 def _index_from_breakpoints(conc: float, bp: list, aqi_vals: list) -> float:
@@ -385,6 +481,45 @@ def compute_epa_aqi(
 
     valid = [v for v in sub_indices if not math.isnan(v)]
     return float(max(valid)) if valid else float("nan")
+
+
+def compute_epa_aqi_array(
+    pm25_ug: np.ndarray,
+    pm10_ug: np.ndarray,
+    o3_8h_ppb: np.ndarray,
+    o3_1h_ppb: np.ndarray,
+    no2_ppb: np.ndarray,
+    so2_ppb: np.ndarray,
+    so2_24h_ppb: np.ndarray,
+    co_ppb: np.ndarray,
+) -> np.ndarray:
+    """``compute_epa_aqi`` for every hour at once (same result per hour)."""
+    # 8-hour ozone, raised to the 1-hour sub-index when 8-hour AQI > 100
+    o3_sub = _aqi_from_breakpoints_array(o3_8h_ppb, O3_8H_BP, O3_8H_AQI)
+    o3_1h_sub = _aqi_from_breakpoints_array(o3_1h_ppb, O3_1H_BP, O3_1H_AQI)
+    with np.errstate(invalid="ignore"):
+        use_o3_1h = (o3_sub > 100) & (o3_1h_ppb >= O3_1H_BP[0]) & ~np.isnan(o3_1h_sub)
+    o3_sub = np.where(use_o3_1h, np.maximum(o3_sub, o3_1h_sub), o3_sub)
+
+    # SO2: 1-hour breakpoints, falling back to the 24-hour average above them
+    so2_sub = _aqi_from_breakpoints_array(so2_ppb, SO2_BP, SO2_AQI)
+    so2_24h_sub = _aqi_from_breakpoints_array(so2_24h_ppb, SO2_24H_BP, SO2_24H_AQI)
+    with np.errstate(invalid="ignore"):
+        use_24h = (
+            (np.isnan(so2_ppb) | (so2_ppb > SO2_BP[-1]))
+            & (so2_24h_ppb >= SO2_24H_BP[0])
+            & ~np.isnan(so2_24h_sub)
+        )
+    so2_sub = np.where(use_24h, np.fmax(so2_sub, so2_24h_sub), so2_sub)
+
+    return _max_sub_index(
+        _aqi_from_breakpoints_array(pm25_ug, PM25_BP, PM25_AQI),
+        _aqi_from_breakpoints_array(pm10_ug, PM10_BP, PM10_AQI),
+        o3_sub,
+        _aqi_from_breakpoints_array(no2_ppb, NO2_BP, NO2_AQI),
+        so2_sub,
+        _aqi_from_breakpoints_array(co_ppb, CO_BP, CO_AQI),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +670,27 @@ def compute_caqi(
     return float(max(valid)) if valid else float("nan")
 
 
+def compute_caqi_array(
+    pm25_ug: np.ndarray,
+    pm10_ug: np.ndarray,
+    o3_ppb: np.ndarray,
+    no2_ppb: np.ndarray,
+    so2_ppb: np.ndarray,
+) -> np.ndarray:
+    """``compute_caqi`` for every hour at once (same result per hour)."""
+    return _max_sub_index(
+        _aqi_from_breakpoints_array(pm25_ug, EAQI_PM25_BP, EAQI_INDEX),
+        _aqi_from_breakpoints_array(pm10_ug, EAQI_PM10_BP, EAQI_INDEX),
+        _aqi_from_breakpoints_array(o3_ppb * PPB_O3_TO_UG_M3, EAQI_O3_BP, EAQI_INDEX),
+        _aqi_from_breakpoints_array(
+            no2_ppb * PPB_NO2_TO_UG_M3, EAQI_NO2_BP, EAQI_INDEX
+        ),
+        _aqi_from_breakpoints_array(
+            so2_ppb * PPB_SO2_TO_UG_M3, EAQI_SO2_BP, EAQI_INDEX
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # UK DAQI
 # ---------------------------------------------------------------------------
@@ -593,7 +749,7 @@ def compute_aqih(
     no2_ppb: float = float("nan"),
     so2_ppb: float = float("nan"),
 ) -> float:
-    """Compute Ireland AQIH as the maximum sub-index across available pollutants. AQIH uses the same breakpoints as the UK DAQI, but the SO2 breakpoints are slightly different.
+    """Compute Ireland AQIH as the maximum sub-index across available pollutants. AQIH breakpoints are mostly the same as DAQI but the SO2, PM2.5, NO2 and O3 breakpoints are different. The AQIH system is used in Ireland and is based on the DAQI system used in the UK.
 
     For the AQIH system the appropriate averaging periods are applied
     before the breakpoint lookup:
@@ -613,13 +769,13 @@ def compute_aqih(
 
     sub_indices = []
     if not math.isnan(o3_ug):
-        sub_indices.append(_index_from_breakpoints(o3_ug, DAQI_O3_BP, DAQI_INDEX))
+        sub_indices.append(_index_from_breakpoints(o3_ug, AQIH_O3_BP, DAQI_INDEX))
     if not math.isnan(pm25_ug):
-        sub_indices.append(_index_from_breakpoints(pm25_ug, DAQI_PM25_BP, DAQI_INDEX))
+        sub_indices.append(_index_from_breakpoints(pm25_ug, AQIH_PM25_BP, DAQI_INDEX))
     if not math.isnan(pm10_ug):
         sub_indices.append(_index_from_breakpoints(pm10_ug, DAQI_PM10_BP, DAQI_INDEX))
     if not math.isnan(no2_ug):
-        sub_indices.append(_index_from_breakpoints(no2_ug, DAQI_NO2_BP, DAQI_INDEX))
+        sub_indices.append(_index_from_breakpoints(no2_ug, AQIH_NO2_BP, DAQI_INDEX))
     if not math.isnan(so2_ug):
         sub_indices.append(_index_from_breakpoints(so2_ug, AQIH_SO2_BP, DAQI_INDEX))
 
@@ -645,27 +801,22 @@ def compute_iaqi(
     Returns the maximum sub-index across available pollutants.
     """
 
-    # Convert gases from ppb to µg/m³
-    o3_ug = o3_ppb * PPB_O3_TO_UG_M3 if not math.isnan(o3_ppb) else float("nan")
-    no2_ug = no2_ppb * PPB_NO2_TO_UG_M3 if not math.isnan(no2_ppb) else float("nan")
-    so2_ug = so2_ppb * PPB_SO2_TO_UG_M3 if not math.isnan(so2_ppb) else float("nan")
-    co_mg = (
-        (co_ppb * PPB_CO_TO_UG_M3) / 1000 if not math.isnan(co_ppb) else float("nan")
-    )
+    # Convert CO from ppb to ppm
+    co_ppm = co_ppb / 1000 if not math.isnan(co_ppb) else float("nan")
 
     sub_indices = []
     if not math.isnan(pm25_ug):
         sub_indices.append(_aqi_from_breakpoints(pm25_ug, IAQI_PM25_BP, IAQI_INDEX))
     if not math.isnan(pm10_ug):
         sub_indices.append(_aqi_from_breakpoints(pm10_ug, IAQI_PM10_BP, IAQI_INDEX))
-    if not math.isnan(o3_ug):
-        sub_indices.append(_aqi_from_breakpoints(o3_ug, IAQI_O3_BP, IAQI_INDEX))
-    if not math.isnan(no2_ug):
-        sub_indices.append(_aqi_from_breakpoints(no2_ug, IAQI_NO2_BP, IAQI_INDEX))
-    if not math.isnan(so2_ug):
-        sub_indices.append(_aqi_from_breakpoints(so2_ug, IAQI_SO2_BP, IAQI_INDEX))
-    if not math.isnan(co_mg):
-        sub_indices.append(_aqi_from_breakpoints(co_mg, IAQI_CO_BP, IAQI_INDEX))
+    if not math.isnan(o3_ppb):
+        sub_indices.append(_aqi_from_breakpoints(o3_ppb, IAQI_O3_BP, IAQI_INDEX))
+    if not math.isnan(no2_ppb):
+        sub_indices.append(_aqi_from_breakpoints(no2_ppb, IAQI_NO2_BP, IAQI_INDEX))
+    if not math.isnan(so2_ppb):
+        sub_indices.append(_aqi_from_breakpoints(so2_ppb, IAQI_SO2_BP, IAQI_INDEX))
+    if not math.isnan(co_ppm):
+        sub_indices.append(_aqi_from_breakpoints(co_ppm, IAQI_CO_BP, IAQI_INDEX))
 
     valid = [v for v in sub_indices if not math.isnan(v)]
     # Israel AQI is defined as 100 to -400 (100 is best, 400 is worst), so we subtract the maximum sub-index from 100 to get the final AQI value.
@@ -874,14 +1025,17 @@ def compute_china_aqi(
 def compute_api(
     pm25_ug: float = float("nan"),
     pm10_ug: float = float("nan"),
-    o3_ppb: float = float("nan"),
+    o3_8h_ppb: float = float("nan"),
+    o3_1h_ppb: float = float("nan"),
     no2_ppb: float = float("nan"),
     so2_ppb: float = float("nan"),
     co_ppb: float = float("nan"),
 ) -> float:
-    """Compute the Malaysian Air Quality Index (API).
+    """Compute the Malaysian Air Pollutant Index (API).
 
-    Returns the maximum sub-index across available pollutants.
+    Inputs are already averaged over DOE's periods (PM 24 h, O3 8 h and 1 h,
+    CO 8 h, SO2 and NO2 1 h). Returns the maximum sub-index across available
+    pollutants.
     """
 
     sub_indices = []
@@ -889,8 +1043,14 @@ def compute_api(
         sub_indices.append(_aqi_from_breakpoints(pm25_ug, API_PM25_BP, API_INDEX))
     if not math.isnan(pm10_ug):
         sub_indices.append(_aqi_from_breakpoints(pm10_ug, API_PM10_BP, API_INDEX))
-    if not math.isnan(o3_ppb):
-        sub_indices.append(_aqi_from_breakpoints(o3_ppb, API_O3_BP, API_INDEX))
+    if not math.isnan(o3_8h_ppb):
+        sub_indices.append(
+            _aqi_from_breakpoints(o3_8h_ppb, API_O3_8H_BP, API_O3_8H_INDEX)
+        )
+    if not math.isnan(o3_1h_ppb) and o3_1h_ppb >= API_O3_1H_BP[0]:
+        sub_indices.append(
+            _aqi_from_breakpoints(o3_1h_ppb, API_O3_1H_BP, API_O3_1H_INDEX)
+        )
     if not math.isnan(no2_ppb):
         sub_indices.append(_aqi_from_breakpoints(no2_ppb, API_NO2_BP, API_INDEX))
     if not math.isnan(so2_ppb):
@@ -931,27 +1091,19 @@ def compute_vn_aqi(
     co_ug = co_ppb * PPB_CO_TO_UG_M3 if not math.isnan(co_ppb) else float("nan")
 
     # Initialize all sub-indices to NaN
-    o3_sub = float("nan")
     sub_1h = float("nan")
     sub_8h = float("nan")
 
-    # 1. Calculate 8-hour sub-index (valid up to AQI 200)
-    if not math.isnan(o3_8h_ug):
-        # 8-hr table caps at 400 µg/m³ (AQI 200)
-        sub_8h = _aqi_from_breakpoints(o3_8h_ug, VNAQI_O3_8H_BP, VNAQI_INDEX)
+    # The 8-hour table ends at 400 µg/m³ (AQI 300). Decision 1459 does not use
+    # the 8-hour value above that, only the 1-hour one.
+    if not math.isnan(o3_8h_ug) and o3_8h_ug <= VNAQI_O3_8H_BP[-1]:
+        sub_8h = _aqi_from_breakpoints(o3_8h_ug, VNAQI_O3_8H_BP, VNAQI_O3_8H_INDEX)
 
-    # 2. Calculate 1-hour sub-index
     if not math.isnan(o3_1h_ug):
         sub_1h = _aqi_from_breakpoints(o3_1h_ug, VNAQI_O3_1H_BP, VNAQI_INDEX)
 
-    # 3. Handle threshold boundaries
-    # If 8-hour AQI is >= 201, force fallback to 1-hour
-    if sub_8h > 200:
-        o3_sub = sub_1h if not math.isnan(sub_1h) else 200.0
-    else:
-        # Return max of available sub-indices
-        o3_valid = [v for v in (sub_1h, sub_8h) if not math.isnan(v)]
-        o3_sub = max(o3_valid) if o3_valid else float("nan")
+    o3_valid = [v for v in (sub_1h, sub_8h) if not math.isnan(v)]
+    o3_sub = max(o3_valid) if o3_valid else float("nan")
 
     if not math.isnan(pm25_ug):
         sub_indices.append(_aqi_from_breakpoints(pm25_ug, VNAQI_PM25_BP, VNAQI_INDEX))
@@ -1019,7 +1171,7 @@ def compute_aqi_for_unit_system(
     elif system == "ISPU":
         return compute_ispu(pm25_ug, pm10_ug, o3_ppb, no2_ppb, so2_ppb, co_ppb)
     elif system == "API":
-        return compute_api(pm25_ug, pm10_ug, o3_ppb, no2_ppb, so2_ppb, co_ppb)
+        return compute_api(pm25_ug, pm10_ug, o3_ppb, o3_ppb, no2_ppb, so2_ppb, co_ppb)
     elif system == "IAQI":
         return compute_iaqi(pm25_ug, pm10_ug, o3_ppb, no2_ppb, so2_ppb, co_ppb)
     elif system == "CHINA_AQI":
@@ -1041,6 +1193,33 @@ def compute_aqi_for_unit_system(
         )
     else:  # EAQI
         return compute_caqi(pm25_ug, pm10_ug, o3_ppb, no2_ppb, so2_ppb)
+
+
+def compute_aqi_with_lead_in(
+    unit_system: str, lead_in: dict | None, **series: np.ndarray | None
+) -> np.ndarray:
+    """compute_aqi_array over the hours before ``series`` too, returning ``series``' AQI.
+
+    The averages only look backwards and stop at the start of the array, so without
+    the earlier hours the first hour of today would be a one-hour average.
+
+    Args:
+        unit_system: The unit system or AQI system to compute.
+        lead_in: The hours before the series for each pollutant (see
+            prepare_aq_inputs). Missing or empty uses only the series.
+        **series: pm25, pm10, o3, no2, so2, co, as for compute_aqi_array.
+    """
+    if not lead_in:
+        return compute_aqi_array(unit_system=unit_system, **series)
+
+    lead_hours = len(next(iter(lead_in.values())))
+    extended = {}
+    for pollutant, values in series.items():
+        if values is None:
+            extended[pollutant] = None
+        else:
+            extended[pollutant] = np.concatenate((lead_in[pollutant], values))
+    return compute_aqi_array(unit_system=unit_system, **extended)[lead_hours:]
 
 
 def compute_aqi_array(
@@ -1107,69 +1286,80 @@ def compute_aqi_array(
     # Override with system-specific averaging where applicable
     if system == "EPA":
         # Apply EPA-mandated averaging periods before the breakpoint lookup
-        pm25_calc = nowcast_pm(pm25_v)
-        pm10_calc = nowcast_pm(pm10_v)
-        o3_calc = rolling_mean(o3_v, window=8)
-        co_calc = rolling_mean(co_v, window=8)
+        # Series sharing an averaging window are stacked and computed in one pass.
+        pm25_calc, pm10_calc = nowcast_pm(np.stack((pm25_v, pm10_v)))
+        o3_calc, co_calc = rolling_mean(np.stack((o3_v, co_v)), window=8)
         so2_24h_calc = rolling_mean(so2_v, window=24)
         o3_1h_calc = o3_v
     elif system == "AQHI":
         # AQHI uses 3-hour rolling averages for PM2.5, O3, NO2
-        pm25_calc = rolling_mean(pm25_v, window=3)
-        o3_calc = rolling_mean(o3_v, window=3)
-        no2_calc = rolling_mean(no2_v, window=3)
+        pm25_calc, o3_calc, no2_calc = rolling_mean(
+            np.stack((pm25_v, o3_v, no2_v)), window=3
+        )
     elif system == "DAQI" or system == "AQIH":
         # DAQI and AQIH use 24-hour rolling averages for PM2.5 and PM10, 8-hour for O3
-        pm25_calc = rolling_mean(pm25_v, window=24)
-        pm10_calc = rolling_mean(pm10_v, window=24)
+        pm25_calc, pm10_calc = rolling_mean(np.stack((pm25_v, pm10_v)), window=24)
         o3_calc = rolling_mean(o3_v, window=8)
     elif system == "HK_AQHI":
         # Hong Kong AQHI uses 3-hour rolling averages for PM2.5, PM10, O3, NO2, SO2
-        pm25_calc = rolling_mean(pm25_v, window=3)
-        pm10_calc = rolling_mean(pm10_v, window=3)
-        o3_calc = rolling_mean(o3_v, window=3)
-        no2_calc = rolling_mean(no2_v, window=3)
-        so2_calc = rolling_mean(so2_v, window=3)
+        pm25_calc, pm10_calc, o3_calc, no2_calc, so2_calc = rolling_mean(
+            np.stack((pm25_v, pm10_v, o3_v, no2_v, so2_v)), window=3
+        )
     elif system == "IAQI":
         # Israel IAQA uses 24-hour rolling averages for PM2.5 and PM10, 8-hour for O3 and 1-hour for NO2, SO2, CO
-        pm25_calc = rolling_mean(pm25_v, window=24)
-        pm10_calc = rolling_mean(pm10_v, window=24)
+        pm25_calc, pm10_calc = rolling_mean(np.stack((pm25_v, pm10_v)), window=24)
         o3_calc = rolling_mean(o3_v, window=8)
     elif system == "ISPU":
         # Indonesia ISPU uses 24-hour rolling averages
         # PM2.5 is rounded to 1 decimal place, PM10, O3, NO2, SO2, CO are rounded to whole numbers
-        pm25_calc = np.round(rolling_mean(pm25_v, window=24), 1)
-        pm10_calc = np.round(rolling_mean(pm10_v, window=24), 0)
-        o3_calc = np.round(rolling_mean(o3_v, window=24), 0)
-        co_calc = np.round(rolling_mean(co_v, window=24), 0)
-        so2_calc = np.round(rolling_mean(so2_v, window=24), 0)
-        no2_calc = np.round(rolling_mean(no2_v, window=24), 0)
+        pm25_24h, pm10_24h, o3_24h, co_24h, so2_24h, no2_24h = rolling_mean(
+            np.stack((pm25_v, pm10_v, o3_v, co_v, so2_v, no2_v)), window=24
+        )
+        pm25_calc = np.round(pm25_24h, 1)
+        pm10_calc = np.round(pm10_24h, 0)
+        o3_calc = np.round(o3_24h, 0)
+        co_calc = np.round(co_24h, 0)
+        so2_calc = np.round(so2_24h, 0)
+        no2_calc = np.round(no2_24h, 0)
     elif system == "CHINA_AQI":
         # China AQI uses 24-hour rolling averages for PM2.5, PM10, NO2, SO2, CO and 8-hour rolling average for O3
-        pm25_calc = rolling_mean(pm25_v, window=24)
-        pm10_calc = rolling_mean(pm10_v, window=24)
+        pm25_calc, pm10_calc, no2_24_calc, so2_24_calc, co_24_calc = rolling_mean(
+            np.stack((pm25_v, pm10_v, no2_v, so2_v, co_v)), window=24
+        )
         o3_8h_calc = rolling_mean(o3_v, window=8)
-        no2_24_calc = rolling_mean(no2_v, window=24)
-        so2_24_calc = rolling_mean(so2_v, window=24)
-        co_24_calc = rolling_mean(co_v, window=24)
     elif system == "API":
-        # Malayia rounds everything to nearest whole number
-        pm25_calc = np.round(pm25_v, 0)
-        pm10_calc = np.round(pm10_v, 0)
-        o3_calc = np.round(o3_v, 0)
-        no2_calc = np.round(no2_v, 0)
-        so2_calc = np.round(so2_v, 0)
-        co_calc = np.round(co_v, 0)
+        # Malaysia DOE: PM2.5 and PM10 24-hour averages, O3 8-hour and 1-hour,
+        # CO 8-hour, SO2 and NO2 1-hour
+        pm25_calc, pm10_calc = rolling_mean(np.stack((pm25_v, pm10_v)), window=24)
+        o3_calc, co_calc = rolling_mean(np.stack((o3_v, co_v)), window=8)
+        o3_1h_calc = o3_v
     elif system == "VN_AQI":
         # Vietnam AQI uses nowcast for PM2.5, PM10, 8-hour for O3, and 1-hour for NO2, SO2, CO
         # For all pollutants, round to whole numbers
-        pm25_calc = np.round(nowcast_pm(pm25_v), 0)
-        pm10_calc = np.round(nowcast_pm(pm10_v), 0)
+        pm25_calc, pm10_calc = np.round(nowcast_pm(np.stack((pm25_v, pm10_v))), 0)
         o3_8h_calc = np.round(rolling_mean(o3_v, window=8), 0)
         o3_calc = np.round(o3_v, 0)
         no2_calc = np.round(no2_v, 0)
         so2_calc = np.round(so2_v, 0)
         co_calc = np.round(co_v, 0)
+
+    # The default systems (us, si) are computed for all hours at once; the
+    # per-hour loop below cost ~1 ms per request.
+    if system == "EPA":
+        return compute_epa_aqi_array(
+            pm25_calc,
+            pm10_calc,
+            o3_calc,
+            o3_1h_calc,
+            no2_calc,
+            so2_calc,
+            so2_24h_calc,
+            co_calc,
+        ).astype(np.float32)
+    if system == "CAQI":
+        return compute_caqi_array(
+            pm25_calc, pm10_calc, o3_calc, no2_calc, so2_calc
+        ).astype(np.float32)
 
     result = np.full(n, np.nan, dtype=np.float32)
     for i in range(n):
@@ -1196,6 +1386,16 @@ def compute_aqi_array(
                 no2_1h_ppb=float(no2_calc[i]),
                 so2_1h_ppb=float(so2_calc[i]),
                 co_1h_ppb=float(co_calc[i]),
+            )
+        elif system == "API":
+            result[i] = compute_api(
+                pm25_ug=float(pm25_calc[i]),
+                pm10_ug=float(pm10_calc[i]),
+                o3_8h_ppb=float(o3_calc[i]),
+                o3_1h_ppb=float(o3_1h_calc[i]),
+                no2_ppb=float(no2_calc[i]),
+                so2_ppb=float(so2_calc[i]),
+                co_ppb=float(co_calc[i]),
             )
         elif system == "VN_AQI":
             result[i] = compute_vn_aqi(

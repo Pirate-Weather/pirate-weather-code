@@ -5,10 +5,12 @@ from __future__ import annotations
 import numpy as np
 
 from API.api_utils import (
+    ensemble_vote_winner,
     fast_nearest_interp,
     map_canadian_precip_type_to_ptype,
     map_ensemble_precip_rates_to_ptype,
     map_wmo4677_to_ptype,
+    wet_bulb_snow_mask,
     zero_small_values,
 )
 from API.constants.api_const import (
@@ -16,8 +18,6 @@ from API.constants.api_const import (
     PRECIP_NOISE_THRESHOLD_MMH,
     PRECIP_TYPE_DISPLAY,
     PRECIP_TYPES,
-    TEMP_THRESHOLD_RAIN_C,
-    TEMP_THRESHOLD_SNOW_C,
 )
 from API.constants.forecast_const import DATA_MINUTELY
 from API.constants.model_const import (
@@ -30,13 +30,66 @@ from API.constants.model_const import (
     GFS,
     HRRR,
     HRRR_SUBH,
+    LIBREWXR,
     NBM,
     REPS,
+    RRFS,
+    RRFS_SUBH,
 )
 from API.constants.shared_const import MISSING_DATA
 from API.utils.geo import is_in_canada
 from API.utils.precip import dbz_to_rate
 from API.utils.source_priority import should_gfs_precede_dwd
+
+
+def _rows_with_time(model_data):
+    """
+    Return a model array whose time column np.interp can search.
+
+    The merged arrays cover the whole request window from local midnight, so
+    rows before a model's first lead (models without short-term history, such
+    as REPS) and after its last lead have NaN times, as does any row the reader
+    blanked because every variable was missing. np.interp and
+    fast_nearest_interp need increasing sample times: a NaN breaks their binary
+    search, and a minute that lies between two valid hours can come back NaN
+    (seen at minute 0 for REPS probability and error in Canada).
+
+    Rows outside the model's span are dropped: no data exists there, and the
+    interpolation's left/right fill already marks those minutes missing. A row
+    without a time inside the span keeps its NaN values and gets its time from
+    its neighbours, so missing data stays missing instead of being bridged.
+
+    A model with a single timed row is dropped too: on a future day (#689) a
+    store whose last hour is the day's local midnight leaves one row, which the
+    interpolations' ``[:, 0].squeeze()`` turns into a 0-d array that np.interp
+    rejects, and one hour can't be interpolated across the minutes anyway.
+
+    Returns:
+        The array with a finite, increasing time column, or None when fewer
+        than two rows have a time.
+    """
+    if model_data is None or len(model_data) == 0:
+        return model_data
+
+    times = model_data[:, 0]
+    has_time = np.isfinite(times)
+    if np.count_nonzero(has_time) < 2:
+        return None
+    if has_time.all():
+        return model_data
+
+    timed_rows = np.flatnonzero(has_time)
+    trimmed = model_data[timed_rows[0] : timed_rows[-1] + 1]
+    trimmed_has_time = has_time[timed_rows[0] : timed_rows[-1] + 1]
+    if not trimmed_has_time.all():
+        trimmed = trimmed.copy()
+        row_index = np.arange(len(trimmed))
+        trimmed[~trimmed_has_time, 0] = np.interp(
+            row_index[~trimmed_has_time],
+            row_index[trimmed_has_time],
+            trimmed[trimmed_has_time, 0],
+        )
+    return trimmed
 
 
 def _interp_cmc(minute_array_grib, model_data, categorical_columns=()):
@@ -176,6 +229,8 @@ def _interp_nbm(minute_array_grib, nbm_data):
         NBM["freezing_rain"],
         NBM["snow"],
         NBM["ice"],
+        NBM["temp"],
+        NBM["dew"],
     ]:
         nbmMinuteInterpolation[:, i] = np.interp(
             minute_array_grib,
@@ -240,6 +295,96 @@ def _interp_hrrr(minute_array_grib, hrrr_subh_data, hrrr_merged):
                 right=MISSING_DATA,
             )
     return hrrrSubHInterpolation
+
+
+def _interp_rrfs(minute_array_grib, rrfs_subh_data, rrfs_merged):
+    """
+    Interpolate RRFS (include=rrfs) to minutely intervals in the RRFS_SUBH layout.
+
+    The 15-minute store is used where it covers the hour; it only runs to 5 h
+    and exists for CONUS only, so otherwise (and on the 13 km North American
+    grid) the hourly RRFS fields fill the same columns. Columns the hourly
+    store does not have stay NaN so later sources fill them.
+
+    Returns:
+        Interpolated RRFS data, or None without any RRFS data.
+    """
+    if rrfs_subh_data is not None:
+        rrfsSubHInterpolation = np.full(
+            (len(minute_array_grib), len(rrfs_subh_data[0, :])), np.nan
+        )
+        for i in range(len(rrfs_subh_data[0, :]) - 1):
+            rrfsSubHInterpolation[:, i + 1] = np.interp(
+                minute_array_grib,
+                rrfs_subh_data[:, 0].squeeze(),
+                rrfs_subh_data[:, i + 1],
+                left=MISSING_DATA,
+                right=MISSING_DATA,
+            )
+        if not np.isnan(rrfsSubHInterpolation[1, 1]) or rrfs_merged is None:
+            return rrfsSubHInterpolation
+    elif rrfs_merged is None:
+        return None
+
+    rrfsSubHInterpolation = np.full(
+        (len(minute_array_grib), max(RRFS_SUBH.values()) + 1), np.nan
+    )
+    for key in [
+        "gust",
+        "pressure",
+        "temp",
+        "dew",
+        "wind_u",
+        "wind_v",
+        "intensity",
+        "snow",
+        "ice",
+        "freezing_rain",
+        "rain",
+        "refc",
+        "solar",
+        "vis",
+    ]:
+        rrfsSubHInterpolation[:, RRFS_SUBH[key]] = np.interp(
+            minute_array_grib,
+            rrfs_merged[:, 0].squeeze(),
+            rrfs_merged[:, RRFS[key]],
+            left=MISSING_DATA,
+            right=MISSING_DATA,
+        )
+    return rrfsSubHInterpolation
+
+
+def _interp_librewxr(minute_array_grib, librewxr_data):
+    """
+    Interpolate the LibreWXR radar composite to minutely intervals.
+
+    The store holds composite reflectivity at the latest radar frame and each
+    10-minute nowcast step. Minutes outside that span, and cells outside radar
+    coverage (NaN in the store), stay NaN so the model intensity is kept there.
+    """
+    if librewxr_data is None:
+        return None
+
+    librewxrMinuteInterpolation = np.full(
+        (len(minute_array_grib), librewxr_data.shape[1]), MISSING_DATA
+    )
+    librewxrMinuteInterpolation[:, 0] = minute_array_grib
+    # The reader blanks the time column of a step with no data, so only the
+    # steps with a reflectivity value define the interpolation; minutes
+    # before the first or after the last of them stay NaN.
+    valid = np.isfinite(librewxr_data[:, 0]) & np.isfinite(
+        librewxr_data[:, LIBREWXR["refc"]]
+    )
+    if np.any(valid):
+        librewxrMinuteInterpolation[:, LIBREWXR["refc"]] = np.interp(
+            minute_array_grib,
+            librewxr_data[valid, 0],
+            librewxr_data[valid, LIBREWXR["refc"]],
+            left=MISSING_DATA,
+            right=MISSING_DATA,
+        )
+    return librewxrMinuteInterpolation
 
 
 def _interp_era5(minute_array_grib, era5_data):
@@ -321,14 +466,15 @@ def _interp_dwd_mosmix(minute_array_grib, dwd_mosmix_data):
         right=MISSING_DATA,
     )
 
-    # Interpolate precipitation accumulation
-    dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["temp"]] = np.interp(
-        minute_array_grib,
-        dwd_mosmix_data[:, 0].squeeze(),
-        dwd_mosmix_data[:, DWD_MOSMIX["temp"]],
-        left=MISSING_DATA,
-        right=MISSING_DATA,
-    )
+    # Temperature and dew point, for the wet-bulb type of untyped precipitation
+    for i in [DWD_MOSMIX["temp"], DWD_MOSMIX["dew"]]:
+        dwd_mosmix_MinuteInterpolation[:, i] = np.interp(
+            minute_array_grib,
+            dwd_mosmix_data[:, 0].squeeze(),
+            dwd_mosmix_data[:, i],
+            left=MISSING_DATA,
+            right=MISSING_DATA,
+        )
 
     # Use nearest neighbor for precipitation type (categorical data)
     dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["ptype"]] = fast_nearest_interp(
@@ -352,6 +498,7 @@ def _calculate_prob(
     lat,
     lon,
     prioritize_ai_models=False,
+    used=None,
 ):
     """
     Calculate precipitation probability.
@@ -367,20 +514,29 @@ def _calculate_prob(
     Returns:
         Array of precipitation probabilities.
     """
+    # Sources that supplied the returned values (flags.sources)
+    if used is None:
+        used = set()
     InterPminute_prob = np.full(len(minute_array_grib), MISSING_DATA)
 
     if is_in_canada(lat, lon) and not prioritize_ai_models:
         if "reps" in source_list and repsMinuteInterpolation is not None:
+            used.add("reps")
             InterPminute_prob = repsMinuteInterpolation[:, REPS["prob"]]
         elif "geps" in source_list and gepsMinuteInterpolation is not None:
+            used.add("geps")
             InterPminute_prob = gepsMinuteInterpolation[:, GEPS["prob"]]
         elif "nbm" in source_list and nbmMinuteInterpolation is not None:
+            used.add("nbm")
             InterPminute_prob = nbmMinuteInterpolation[:, NBM["prob"]] * 0.01
         elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+            used.add("ecmwf_ifs")
             InterPminute_prob = ecmwfMinuteInterpolation[:, ECMWF["prob"]]
         elif "gefs" in source_list and gefsMinuteInterpolation is not None:
+            used.add("gefs")
             InterPminute_prob = gefsMinuteInterpolation[:, GEFS["prob"]]
         elif "era5" in source_list and era5_MinuteInterpolation is not None:
+            used.add("era5")
             InterPminute_prob = era5_MinuteInterpolation[:, ERA5["prob"]] * 0.01
         InterPminute_prob[InterPminute_prob < 0.05] = 0
         return InterPminute_prob
@@ -388,38 +544,53 @@ def _calculate_prob(
     if prioritize_ai_models:
         if should_gfs_precede_dwd(lat, lon):
             if "gefs" in source_list and gefsMinuteInterpolation is not None:
+                used.add("gefs")
                 InterPminute_prob = gefsMinuteInterpolation[:, GEFS["prob"]]
             elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+                used.add("ecmwf_ifs")
                 InterPminute_prob = ecmwfMinuteInterpolation[:, ECMWF["prob"]]
             elif "nbm" in source_list and nbmMinuteInterpolation is not None:
+                used.add("nbm")
                 InterPminute_prob = nbmMinuteInterpolation[:, NBM["prob"]] * 0.01
             elif "geps" in source_list and gepsMinuteInterpolation is not None:
+                used.add("geps")
                 InterPminute_prob = gepsMinuteInterpolation[:, GEPS["prob"]]
             elif "era5" in source_list and era5_MinuteInterpolation is not None:
+                used.add("era5")
                 InterPminute_prob = era5_MinuteInterpolation[:, ERA5["prob"]] * 0.01
         else:
             if "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+                used.add("ecmwf_ifs")
                 InterPminute_prob = ecmwfMinuteInterpolation[:, ECMWF["prob"]]
             elif "nbm" in source_list and nbmMinuteInterpolation is not None:
+                used.add("nbm")
                 InterPminute_prob = nbmMinuteInterpolation[:, NBM["prob"]] * 0.01
             elif "gefs" in source_list and gefsMinuteInterpolation is not None:
+                used.add("gefs")
                 InterPminute_prob = gefsMinuteInterpolation[:, GEFS["prob"]]
             elif "geps" in source_list and gepsMinuteInterpolation is not None:
+                used.add("geps")
                 InterPminute_prob = gepsMinuteInterpolation[:, GEPS["prob"]]
             elif "era5" in source_list and era5_MinuteInterpolation is not None:
+                used.add("era5")
                 InterPminute_prob = era5_MinuteInterpolation[:, ERA5["prob"]] * 0.01
         InterPminute_prob[InterPminute_prob < 0.05] = 0
         return InterPminute_prob
 
     if "nbm" in source_list and nbmMinuteInterpolation is not None:
+        used.add("nbm")
         InterPminute_prob = nbmMinuteInterpolation[:, NBM["prob"]] * 0.01
     elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+        used.add("ecmwf_ifs")
         InterPminute_prob = ecmwfMinuteInterpolation[:, ECMWF["prob"]]
     elif "gefs" in source_list and gefsMinuteInterpolation is not None:
+        used.add("gefs")
         InterPminute_prob = gefsMinuteInterpolation[:, GEFS["prob"]]
     elif "geps" in source_list and gepsMinuteInterpolation is not None:
+        used.add("geps")
         InterPminute_prob = gepsMinuteInterpolation[:, GEPS["prob"]]
     elif "era5" in source_list and era5_MinuteInterpolation is not None:
+        used.add("era5")
         InterPminute_prob = era5_MinuteInterpolation[:, ERA5["prob"]] * 0.01
 
     InterPminute_prob[InterPminute_prob < 0.05] = 0
@@ -427,12 +598,20 @@ def _calculate_prob(
 
 
 def _process_ecmwf_ptype(ecmwfMinuteInterpolation, InterTminute):
-    """Process ECMWF precipitation type data."""
+    """Process ECMWF precipitation type data (GRIB table 4.201 codes, grouped as
+    GRIB_PTYPE_TABLE in data_inputs: 8 ice pellets -> sleet, 3 freezing rain
+    -> ice)."""
     ptype_ecmwf = ecmwfMinuteInterpolation[:, ECMWF["ptype"]]
-    InterTminute[:, 1] = np.where(np.isin(ptype_ecmwf, [5, 6, 9]), 1, 0)
-    InterTminute[:, 2] = np.where(np.isin(ptype_ecmwf, [4, 8, 10]), 1, 0)
-    InterTminute[:, 3] = np.where(np.isin(ptype_ecmwf, [3, 12]), 1, 0)
-    InterTminute[:, 4] = np.where(np.isin(ptype_ecmwf, [1, 2, 7, 11]), 1, 0)
+    InterTminute[:, PRECIP_IDX["snow"]] = np.where(
+        np.isin(ptype_ecmwf, [5, 6, 9]), 1, 0
+    )
+    InterTminute[:, PRECIP_IDX["sleet"]] = np.where(
+        np.isin(ptype_ecmwf, [4, 8, 10]), 1, 0
+    )
+    InterTminute[:, PRECIP_IDX["ice"]] = np.where(np.isin(ptype_ecmwf, [3, 12]), 1, 0)
+    InterTminute[:, PRECIP_IDX["rain"]] = np.where(
+        np.isin(ptype_ecmwf, [1, 2, 7, 11]), 1, 0
+    )
 
 
 def _process_dwd_mosmix_ptype(dwd_mosmix_MinuteInterpolation, InterTminute):
@@ -440,28 +619,40 @@ def _process_dwd_mosmix_ptype(dwd_mosmix_MinuteInterpolation, InterTminute):
     ptype_dwd = dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["ptype"]]
     temp_dwd = dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["temp"]]
     mapped = map_wmo4677_to_ptype(np.round(ptype_dwd), temperature_c=temp_dwd)
-    InterTminute[:, 1] = (mapped == 1).astype(int)
-    InterTminute[:, 2] = (mapped == 2).astype(int)
-    InterTminute[:, 3] = (mapped == 3).astype(int)
-    InterTminute[:, 4] = (mapped == 4).astype(int)
+    _set_ptype_categories(mapped, InterTminute)
+
+
+def _process_component_ptype(minuteInterpolation, index_map, InterTminute):
+    """Precipitation type columns from a model's categorical components (GFS,
+    GEFS, HRRR, RRFS: CSNOW, CICEP, CFRZR, CRAIN; NBM: type probabilities).
+    The "ice" component is ice pellets, shown as sleet; freezing rain goes to
+    PRECIP_IDX["ice"] (Freezing Rain), as in the Canadian mappings."""
+    InterTminute[:, PRECIP_IDX["snow"]] = minuteInterpolation[:, index_map["snow"]]
+    InterTminute[:, PRECIP_IDX["sleet"]] = minuteInterpolation[:, index_map["ice"]]
+    InterTminute[:, PRECIP_IDX["ice"]] = minuteInterpolation[
+        :, index_map["freezing_rain"]
+    ]
+    InterTminute[:, PRECIP_IDX["rain"]] = minuteInterpolation[:, index_map["rain"]]
 
 
 def _process_gfs_ptype(gfsMinuteInterpolation, InterTminute):
     """Process GFS precipitation type data."""
-    for i in [GFS["snow"], GFS["ice"], GFS["freezing_rain"], GFS["rain"]]:
-        InterTminute[:, i - 11] = gfsMinuteInterpolation[:, i]
+    _process_component_ptype(gfsMinuteInterpolation, GFS, InterTminute)
 
 
 def _process_gefs_ptype(gefsMinuteInterpolation, InterTminute):
     """Process GEFS precipitation type data."""
-    for i in [GEFS["snow"], GEFS["ice"], GEFS["freezing_rain"], GEFS["rain"]]:
-        InterTminute[:, i - 3] = gefsMinuteInterpolation[:, i]
+    _process_component_ptype(gefsMinuteInterpolation, GEFS, InterTminute)
 
 
 def _set_ptype_categories(mapped_ptype, InterTminute):
-    """Populate categorical precipitation columns from mapped type codes."""
+    """Populate categorical precipitation columns from mapped type codes.
+
+    The minutely columns have no mixed category, so a mixed hour counts as sleet.
+    """
     for precip_type in range(1, 5):
         InterTminute[:, precip_type] = (mapped_ptype == precip_type).astype(int)
+    InterTminute[mapped_ptype == PRECIP_IDX["mixed"], PRECIP_IDX["sleet"]] = 1
 
 
 def _process_gdps_ptype(gdpsMinuteInterpolation, InterTminute):
@@ -472,26 +663,47 @@ def _process_gdps_ptype(gdpsMinuteInterpolation, InterTminute):
     _set_ptype_categories(mapped, InterTminute)
 
 
+def _process_canadian_ensemble_ptype(minuteInterpolation, index_map, InterTminute):
+    """GEPS or REPS precipitation type from the members' type votes: the type
+    with the most votes wins, a tie going to the larger type mean, as in the
+    hourly type (ensemble_vote_winner). Minutes without votes (NaN, from a store
+    before them, or no wet member) take the type of the largest type mean. The
+    minutely columns have no mixed category, so a split vote keeps its winner."""
+    # ENSEMBLE_COMPONENT_TYPES order: snow, ice pellets, freezing rain, rain
+    votes = np.column_stack(
+        [
+            minuteInterpolation[:, index_map[f"{component}_votes"]]
+            for component in ("snow", "ice", "freezing_rain", "rain")
+        ]
+    )
+    no_votes = ~(votes.sum(axis=1) > 0)
+    mapped = np.zeros(len(votes))
+    if not no_votes.all():
+        rates = np.column_stack(
+            [
+                minuteInterpolation[~no_votes, index_map[component]]
+                for component in ("snow", "ice", "freezing_rain", "rain")
+            ]
+        )
+        mapped[~no_votes] = ensemble_vote_winner(votes[~no_votes], rates)
+    if no_votes.any():
+        mapped[no_votes] = map_ensemble_precip_rates_to_ptype(
+            rain=minuteInterpolation[no_votes, index_map["rain"]],
+            ice=minuteInterpolation[no_votes, index_map["ice"]],
+            freezing_rain=minuteInterpolation[no_votes, index_map["freezing_rain"]],
+            snow=minuteInterpolation[no_votes, index_map["snow"]],
+        )
+    _set_ptype_categories(mapped, InterTminute)
+
+
 def _process_geps_ptype(gepsMinuteInterpolation, InterTminute):
     """Process GEPS ensemble precipitation component data."""
-    mapped = map_ensemble_precip_rates_to_ptype(
-        rain=gepsMinuteInterpolation[:, GEPS["rain"]],
-        ice=gepsMinuteInterpolation[:, GEPS["ice"]],
-        freezing_rain=gepsMinuteInterpolation[:, GEPS["freezing_rain"]],
-        snow=gepsMinuteInterpolation[:, GEPS["snow"]],
-    )
-    _set_ptype_categories(mapped, InterTminute)
+    _process_canadian_ensemble_ptype(gepsMinuteInterpolation, GEPS, InterTminute)
 
 
 def _process_reps_ptype(repsMinuteInterpolation, InterTminute):
     """Process REPS ensemble precipitation component data."""
-    mapped = map_ensemble_precip_rates_to_ptype(
-        rain=repsMinuteInterpolation[:, REPS["rain"]],
-        ice=repsMinuteInterpolation[:, REPS["ice"]],
-        freezing_rain=repsMinuteInterpolation[:, REPS["freezing_rain"]],
-        snow=repsMinuteInterpolation[:, REPS["snow"]],
-    )
-    _set_ptype_categories(mapped, InterTminute)
+    _process_canadian_ensemble_ptype(repsMinuteInterpolation, REPS, InterTminute)
 
 
 def _process_aigefs_ptype_with_temperature(
@@ -499,30 +711,51 @@ def _process_aigefs_ptype_with_temperature(
 ):
     """Fallback precipitation type for AIGEFS using GFS/AIGFS temperatures."""
     # AIGEFS does not expose explicit precip-type channels. When AI ensemble
-    # precipitation is present, classify as snow/rain/sleet using temperature.
+    # precipitation is present, classify as rain or snow by GFS 2 m wet bulb.
     if gfsMinuteInterpolation is None:
         return
-    temp = gfsMinuteInterpolation[:, GFS["temp"]]
+    snow = wet_bulb_snow_mask(
+        gfsMinuteInterpolation[:, GFS["temp"]], gfsMinuteInterpolation[:, GFS["dew"]]
+    )
     precip_mask = (
         np.nan_to_num(aigefsMinuteInterpolation[:, GEFS["accum"]], nan=0.0) > 0
     )
     precip_mask |= (
         np.nan_to_num(aigefsMinuteInterpolation[:, GEFS["prob"]], nan=0.0) > 0
     )
-    InterTminute[:, 1] = (precip_mask & (temp <= TEMP_THRESHOLD_SNOW_C)).astype(int)
-    InterTminute[:, 4] = (precip_mask & (temp >= TEMP_THRESHOLD_RAIN_C)).astype(int)
-    InterTminute[:, 3] = (
-        precip_mask & (temp > TEMP_THRESHOLD_SNOW_C) & (temp < TEMP_THRESHOLD_RAIN_C)
-    ).astype(int)
+    InterTminute[:, PRECIP_IDX["snow"]] = (precip_mask & snow).astype(int)
+    InterTminute[:, PRECIP_IDX["rain"]] = (precip_mask & ~snow).astype(int)
+
+
+def _era5_minutely_intensity(era5_MinuteInterpolation):
+    """ERA5 precipitation rate (mm/h) per minute: rain plus snow water equivalent."""
+    return (
+        era5_MinuteInterpolation[:, ERA5["large_scale_snowfall_rate_water_equivalent"]]
+        + era5_MinuteInterpolation[:, ERA5["convective_snowfall_rate_water_equivalent"]]
+        + era5_MinuteInterpolation[:, ERA5["large_scale_rain_rate"]]
+        + era5_MinuteInterpolation[:, ERA5["convective_rain_rate"]]
+    ) * 3600
+
+
+def _era5_covers_minutes(era5_MinuteInterpolation):
+    """True if ERA5 has every minute of the block. Time machine prefers ERA5 over
+    GFS; an hour ERA5 hasn't reached yet (NaN) keeps GFS's minutes instead."""
+    return era5_MinuteInterpolation is not None and bool(
+        np.isfinite(_era5_minutely_intensity(era5_MinuteInterpolation)).all()
+    )
 
 
 def _process_era5_ptype(era5_MinuteInterpolation, InterTminute):
     """Process ERA5 precipitation type data."""
     ptype_era5 = era5_MinuteInterpolation[:, ERA5["precipitation_type"]]
-    InterTminute[:, 1] = np.where(np.isin(ptype_era5, [5, 6, 9]), 1, 0)
-    InterTminute[:, 2] = np.where(np.isin(ptype_era5, [4, 8, 10]), 1, 0)
-    InterTminute[:, 3] = np.where(np.isin(ptype_era5, [3, 12]), 1, 0)
-    InterTminute[:, 4] = np.where(np.isin(ptype_era5, [1, 2, 7, 11]), 1, 0)
+    InterTminute[:, PRECIP_IDX["snow"]] = np.where(np.isin(ptype_era5, [5, 6, 9]), 1, 0)
+    InterTminute[:, PRECIP_IDX["sleet"]] = np.where(
+        np.isin(ptype_era5, [4, 8, 10]), 1, 0
+    )
+    InterTminute[:, PRECIP_IDX["ice"]] = np.where(np.isin(ptype_era5, [3, 12]), 1, 0)
+    InterTminute[:, PRECIP_IDX["rain"]] = np.where(
+        np.isin(ptype_era5, [1, 2, 7, 11]), 1, 0
+    )
 
 
 def _calculate_precip_type_probs(
@@ -540,6 +773,8 @@ def _calculate_precip_type_probs(
     lat,
     lon,
     prioritize_ai_models=False,
+    rrfsSubHInterpolation=None,
+    used=None,
 ):
     """
     Calculate precipitation type probabilities.
@@ -562,7 +797,18 @@ def _calculate_precip_type_probs(
     Returns:
         Array of precipitation type probabilities.
     """
+    # Sources that supplied the returned values (flags.sources)
+    if used is None:
+        used = set()
     InterTminute = np.zeros((61, 5))
+
+    # RRFS is only present for include=rrfs, which puts it ahead of every model
+    if rrfsSubHInterpolation is not None and not np.all(
+        np.isnan(rrfsSubHInterpolation[:, RRFS_SUBH["rain"]])
+    ):
+        _process_component_ptype(rrfsSubHInterpolation, RRFS_SUBH, InterTminute)
+        used.add("rrfssubh")
+        return InterTminute
 
     # Determine priority order based on location
     # In North America: ECMWF > GFS > DWD MOSMIX > GEFS > ERA5
@@ -573,6 +819,7 @@ def _calculate_precip_type_probs(
     if prioritize_ai_models:
         if gfs_before_dwd:
             if "gefs" in source_list and gefsMinuteInterpolation is not None:
+                used.add("gefs")
                 has_ptype = not np.all(
                     np.isnan(
                         gefsMinuteInterpolation[
@@ -589,87 +836,108 @@ def _calculate_precip_type_probs(
                 if has_ptype:
                     _process_gefs_ptype(gefsMinuteInterpolation, InterTminute)
                 else:
+                    # The AIGEFS store has no type; GFS temperature decides it
+                    used.add("gfs")
                     _process_aigefs_ptype_with_temperature(
                         gefsMinuteInterpolation, gfsMinuteInterpolation, InterTminute
                     )
                 return InterTminute
             if "gfs" in source_list and gfsMinuteInterpolation is not None:
+                used.add("gfs")
                 _process_gfs_ptype(gfsMinuteInterpolation, InterTminute)
                 return InterTminute
         else:
             if "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+                used.add("ecmwf_ifs")
                 _process_ecmwf_ptype(ecmwfMinuteInterpolation, InterTminute)
                 return InterTminute
 
     # Process high-priority conventional sources next (same for all regions).
     if "hrrrsubh" in source_list and hrrrSubHInterpolation is not None:
-        for i in [
-            HRRR_SUBH["snow"],
-            HRRR_SUBH["ice"],
-            HRRR_SUBH["freezing_rain"],
-            HRRR_SUBH["rain"],
-        ]:
-            InterTminute[:, i - 7] = hrrrSubHInterpolation[:, i]
+        used.add("hrrrsubh")
+        _process_component_ptype(hrrrSubHInterpolation, HRRR_SUBH, InterTminute)
         return InterTminute
 
     if "nbm" in source_list and nbmMinuteInterpolation is not None:
-        InterTminute[:, 1] = nbmMinuteInterpolation[:, NBM["snow"]]
-        InterTminute[:, 2] = nbmMinuteInterpolation[:, NBM["ice"]]
-        InterTminute[:, 3] = nbmMinuteInterpolation[:, NBM["freezing_rain"]]
-        InterTminute[:, 4] = nbmMinuteInterpolation[:, NBM["rain"]]
+        used.add("nbm")
+        _process_component_ptype(nbmMinuteInterpolation, NBM, InterTminute)
         return InterTminute
 
     # Try each source in priority order
     if gfs_before_dwd:
         # North America priority
         if "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+            used.add("ecmwf_ifs")
             _process_ecmwf_ptype(ecmwfMinuteInterpolation, InterTminute)
             return InterTminute
+        if "era5" in source_list and _era5_covers_minutes(era5_MinuteInterpolation):
+            used.add("era5")
+            _process_era5_ptype(era5_MinuteInterpolation, InterTminute)
+            return InterTminute
         if "gfs" in source_list and gfsMinuteInterpolation is not None:
+            used.add("gfs")
             _process_gfs_ptype(gfsMinuteInterpolation, InterTminute)
             return InterTminute
         if "dwd_mosmix" in source_list and dwd_mosmix_MinuteInterpolation is not None:
+            used.add("dwd_mosmix")
             _process_dwd_mosmix_ptype(dwd_mosmix_MinuteInterpolation, InterTminute)
             return InterTminute
         if "gefs" in source_list and gefsMinuteInterpolation is not None:
+            used.add("gefs")
             _process_gefs_ptype(gefsMinuteInterpolation, InterTminute)
             return InterTminute
         if "reps" in source_list and repsMinuteInterpolation is not None:
+            used.add("reps")
             _process_reps_ptype(repsMinuteInterpolation, InterTminute)
             return InterTminute
         if "gdps" in source_list and gdpsMinuteInterpolation is not None:
+            used.add("gdps")
             _process_gdps_ptype(gdpsMinuteInterpolation, InterTminute)
             return InterTminute
         if "geps" in source_list and gepsMinuteInterpolation is not None:
+            used.add("geps")
             _process_geps_ptype(gepsMinuteInterpolation, InterTminute)
             return InterTminute
         if "era5" in source_list and era5_MinuteInterpolation is not None:
+            used.add("era5")
             _process_era5_ptype(era5_MinuteInterpolation, InterTminute)
             return InterTminute
     else:
         # Rest of world priority
         if "dwd_mosmix" in source_list and dwd_mosmix_MinuteInterpolation is not None:
+            used.add("dwd_mosmix")
             _process_dwd_mosmix_ptype(dwd_mosmix_MinuteInterpolation, InterTminute)
             return InterTminute
         if "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+            used.add("ecmwf_ifs")
             _process_ecmwf_ptype(ecmwfMinuteInterpolation, InterTminute)
             return InterTminute
+        if "era5" in source_list and _era5_covers_minutes(era5_MinuteInterpolation):
+            used.add("era5")
+            _process_era5_ptype(era5_MinuteInterpolation, InterTminute)
+            return InterTminute
         if "gfs" in source_list and gfsMinuteInterpolation is not None:
+            used.add("gfs")
             _process_gfs_ptype(gfsMinuteInterpolation, InterTminute)
             return InterTminute
         if "gefs" in source_list and gefsMinuteInterpolation is not None:
+            used.add("gefs")
             _process_gefs_ptype(gefsMinuteInterpolation, InterTminute)
             return InterTminute
         if "reps" in source_list and repsMinuteInterpolation is not None:
+            used.add("reps")
             _process_reps_ptype(repsMinuteInterpolation, InterTminute)
             return InterTminute
         if "gdps" in source_list and gdpsMinuteInterpolation is not None:
+            used.add("gdps")
             _process_gdps_ptype(gdpsMinuteInterpolation, InterTminute)
             return InterTminute
         if "geps" in source_list and gepsMinuteInterpolation is not None:
+            used.add("geps")
             _process_geps_ptype(gepsMinuteInterpolation, InterTminute)
             return InterTminute
         if "era5" in source_list and era5_MinuteInterpolation is not None:
+            used.add("era5")
             _process_era5_ptype(era5_MinuteInterpolation, InterTminute)
             return InterTminute
 
@@ -692,6 +960,8 @@ def _calculate_intensity(
     lat,
     lon,
     prioritize_ai_models=False,
+    rrfsSubHInterpolation=None,
+    used=None,
 ):
     """
     Calculate precipitation intensity.
@@ -710,67 +980,87 @@ def _calculate_intensity(
     Returns:
         Tuple containing intensity array and updated precipitation types.
     """
+    # Sources that supplied the returned values (flags.sources)
+    if used is None:
+        used = set()
     intensity = np.full(len(precipTypes), MISSING_DATA)
     refc_used = False
+
+    # RRFS (include=rrfs) leads, from reflectivity like the HRRR path below
+    if rrfsSubHInterpolation is not None and not np.all(
+        np.isnan(rrfsSubHInterpolation[:, RRFS_SUBH["refc"]])
+    ):
+        refc_arr = rrfsSubHInterpolation[:, RRFS_SUBH["refc"]]
+        mask = (precipTypes == PRECIP_TYPES["none"]) & (refc_arr > 0)
+        precipTypes[mask] = _rain_or_snow(
+            rrfsSubHInterpolation[mask, RRFS_SUBH["temp"]],
+            rrfsSubHInterpolation[mask, RRFS_SUBH["dew"]],
+        )
+        intensity = dbz_to_rate(refc_arr, precipTypes)
+        refc_used = True
+        used.add("rrfssubh")
+        return intensity, precipTypes, refc_used
 
     if prioritize_ai_models:
         if should_gfs_precede_dwd(lat, lon):
             if "gefs" in source_list and gefsMinuteInterpolation is not None:
+                used.add("gefs")
                 intensity = gefsMinuteInterpolation[:, GEFS["accum"]]
                 return intensity, precipTypes, refc_used
             if "gfs" in source_list and gfsMinuteInterpolation is not None:
+                used.add("gfs")
                 intensity = dbz_to_rate(
                     gfsMinuteInterpolation[:, GFS["refc"]], precipTypes
                 )
                 refc_used = True
                 return intensity, precipTypes, refc_used
         elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+            used.add("ecmwf_ifs")
             intensity = ecmwfMinuteInterpolation[:, ECMWF["intensity"]] * 3600
             return intensity, precipTypes, refc_used
 
     if "hrrrsubh" in source_list and hrrrSubHInterpolation is not None:
-        temp_arr = hrrrSubHInterpolation[:, HRRR_SUBH["temp"]]
+        used.add("hrrrsubh")
         refc_arr = hrrrSubHInterpolation[:, HRRR_SUBH["refc"]]
         mask = (precipTypes == PRECIP_TYPES["none"]) & (refc_arr > 0)
-        precipTypes[mask] = np.where(
-            temp_arr[mask] >= TEMP_THRESHOLD_RAIN_C,
-            PRECIP_TYPES["rain"],
-            np.where(
-                temp_arr[mask] <= TEMP_THRESHOLD_SNOW_C,
-                PRECIP_TYPES["snow"],
-                PRECIP_TYPES["sleet"],
-            ),
+        precipTypes[mask] = _rain_or_snow(
+            hrrrSubHInterpolation[mask, HRRR_SUBH["temp"]],
+            hrrrSubHInterpolation[mask, HRRR_SUBH["dew"]],
         )
         intensity = dbz_to_rate(refc_arr, precipTypes)
         refc_used = True
     elif "nbm" in source_list and nbmMinuteInterpolation is not None:
+        used.add("nbm")
         intensity = nbmMinuteInterpolation[:, NBM["accum"]]
     elif "dwd_mosmix" in source_list and dwd_mosmix_MinuteInterpolation is not None:
+        used.add("dwd_mosmix")
         # DWD MOSMIX RR1c is in kg/m^2 = mm (hourly accumulation)
         intensity = np.nan_to_num(
             dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["accum"]]
         )
-        temp_arr = dwd_mosmix_MinuteInterpolation[:, DWD_MOSMIX["temp"]]
         mask = (precipTypes == PRECIP_TYPES["none"]) & (intensity > 0)
-        precipTypes[mask] = np.where(
-            temp_arr[mask] >= TEMP_THRESHOLD_RAIN_C,
-            PRECIP_TYPES["rain"],
-            np.where(
-                temp_arr[mask] <= TEMP_THRESHOLD_SNOW_C,
-                PRECIP_TYPES["snow"],
-                PRECIP_TYPES["sleet"],
-            ),
+        precipTypes[mask] = _rain_or_snow(
+            dwd_mosmix_MinuteInterpolation[mask, DWD_MOSMIX["temp"]],
+            dwd_mosmix_MinuteInterpolation[mask, DWD_MOSMIX["dew"]],
         )
     elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+        used.add("ecmwf_ifs")
         intensity = ecmwfMinuteInterpolation[:, ECMWF["intensity"]] * 3600
     elif "gefs" in source_list and gefsMinuteInterpolation is not None:
+        used.add("gefs")
         intensity = gefsMinuteInterpolation[:, GEFS["accum"]]
+    elif "era5" in source_list and _era5_covers_minutes(era5_MinuteInterpolation):
+        used.add("era5")
+        intensity = _era5_minutely_intensity(era5_MinuteInterpolation)
     elif "gfs" in source_list and gfsMinuteInterpolation is not None:
+        used.add("gfs")
         intensity = dbz_to_rate(gfsMinuteInterpolation[:, GFS["refc"]], precipTypes)
         refc_used = True
     elif "gdps" in source_list and gdpsMinuteInterpolation is not None:
+        used.add("gdps")
         intensity = gdpsMinuteInterpolation[:, GDPS["intensity"]] * 3600
     elif "reps" in source_list and repsMinuteInterpolation is not None:
+        used.add("reps")
         intensity = (
             repsMinuteInterpolation[:, REPS["rain"]]
             + repsMinuteInterpolation[:, REPS["snow"]]
@@ -778,6 +1068,7 @@ def _calculate_intensity(
             + repsMinuteInterpolation[:, REPS["freezing_rain"]]
         )
     elif "geps" in source_list and gepsMinuteInterpolation is not None:
+        used.add("geps")
         intensity = (
             gepsMinuteInterpolation[:, GEPS["rain"]]
             + gepsMinuteInterpolation[:, GEPS["snow"]]
@@ -785,18 +1076,98 @@ def _calculate_intensity(
             + gepsMinuteInterpolation[:, GEPS["freezing_rain"]]
         )
     elif "era5" in source_list and era5_MinuteInterpolation is not None:
-        intensity = (
-            era5_MinuteInterpolation[
-                :, ERA5["large_scale_snowfall_rate_water_equivalent"]
-            ]
-            + era5_MinuteInterpolation[
-                :, ERA5["convective_snowfall_rate_water_equivalent"]
-            ]
-            + era5_MinuteInterpolation[:, ERA5["large_scale_rain_rate"]]
-            + era5_MinuteInterpolation[:, ERA5["convective_rain_rate"]]
-        ) * 3600
+        used.add("era5")
+        intensity = _era5_minutely_intensity(era5_MinuteInterpolation)
 
     return intensity, precipTypes, refc_used
+
+
+def _rain_or_snow(temperature_c, dewpoint_c):
+    """PRECIP_TYPES rain or snow for untyped precipitation, by 2 m wet bulb."""
+    return np.where(
+        wet_bulb_snow_mask(temperature_c, dewpoint_c),
+        PRECIP_TYPES["snow"],
+        PRECIP_TYPES["rain"],
+    )
+
+
+def _minutely_temp_and_dew(
+    rrfsSubHInterpolation,
+    hrrrSubHInterpolation,
+    nbmMinuteInterpolation,
+    dwd_mosmix_MinuteInterpolation,
+    ecmwfMinuteInterpolation,
+    gfsMinuteInterpolation,
+    gdpsMinuteInterpolation,
+):
+    """2 m temperature and dew point (C) per minute from the first model with a
+    temperature there, to type radar echoes no model forecast, and the
+    flags.sources key of that model per minute ("" where none has one).
+
+    The order follows the current-conditions temperature (_get_temp): the
+    sub-hourly CAMs, then NBM and DWD MOSMIX, then the global models, so the
+    radar is typed by the same kind of temperature ``currently`` shows. URMA and
+    RTMA-RU are analyses of the current hour only and are not passed to the
+    minutely block. Everything here is already interpolated, so this adds no
+    reads.
+    """
+    temperature_c = np.full(61, np.nan)
+    dewpoint_c = np.full(61, np.nan)
+    temperature_source = np.full(61, "", dtype=object)
+    for interpolation, model, source in (
+        (rrfsSubHInterpolation, RRFS_SUBH, "rrfssubh"),
+        (hrrrSubHInterpolation, HRRR_SUBH, "hrrrsubh"),
+        (nbmMinuteInterpolation, NBM, "nbm"),
+        (dwd_mosmix_MinuteInterpolation, DWD_MOSMIX, "dwd_mosmix"),
+        (ecmwfMinuteInterpolation, ECMWF, "ecmwf_ifs"),
+        (gfsMinuteInterpolation, GFS, "gfs"),
+        (gdpsMinuteInterpolation, GDPS, "gdps"),
+    ):
+        if interpolation is None:
+            continue
+        fill = np.isnan(temperature_c) & np.isfinite(interpolation[:, model["temp"]])
+        temperature_c[fill] = interpolation[fill, model["temp"]]
+        dewpoint_c[fill] = interpolation[fill, model["dew"]]
+        temperature_source[fill] = source
+    return temperature_c, dewpoint_c, temperature_source
+
+
+def _apply_librewxr_intensity(
+    intensity,
+    precipTypes,
+    temperature_c,
+    dewpoint_c,
+    temperature_source,
+    librewxrMinuteInterpolation,
+    used=None,
+):
+    """
+    Replace the model intensity with the LibreWXR radar composite where it has coverage.
+
+    Observed and extrapolated radar beats any model over the next hour, so every
+    minute with a finite reflectivity takes the radar rate; minutes outside radar
+    coverage or past the nowcast keep the model value. Where the radar sees an
+    echo the models did not type, it is rain or snow by the 2 m wet bulb of
+    ``temperature_c`` and ``dewpoint_c`` (_minutely_temp_and_dew), and rain
+    where no model has a temperature. The models whose temperature typed an
+    echo are added to ``used`` (flags.sources), as GFS is for AIGEFS.
+
+    Returns:
+        Tuple of the updated intensity and precipitation types.
+    """
+    refc = librewxrMinuteInterpolation[:, LIBREWXR["refc"]]
+    covered = np.isfinite(refc)
+    if not np.any(covered):
+        return intensity, precipTypes
+
+    untyped = covered & (precipTypes == PRECIP_TYPES["none"]) & (refc > 0)
+    precipTypes[untyped] = _rain_or_snow(temperature_c[untyped], dewpoint_c[untyped])
+    if used is not None:
+        used.update(source for source in temperature_source[untyped] if source)
+
+    radar_rate = dbz_to_rate(np.where(covered, refc, 0.0), precipTypes)
+    intensity = np.where(covered, radar_rate, intensity)
+    return intensity, precipTypes
 
 
 def _calculate_error(
@@ -809,6 +1180,7 @@ def _calculate_error(
     lat,
     lon,
     prioritize_ai_models=False,
+    used=None,
 ):
     """
     Calculate precipitation intensity error.
@@ -823,15 +1195,21 @@ def _calculate_error(
     Returns:
         Array of precipitation intensity errors.
     """
+    # Sources that supplied the returned values (flags.sources)
+    if used is None:
+        used = set()
     error = np.ones(len(minute_array_grib)) * MISSING_DATA
 
     if prioritize_ai_models:
         if should_gfs_precede_dwd(lat, lon):
             if "gefs" in source_list and gefsMinuteInterpolation is not None:
+                used.add("gefs")
                 return gefsMinuteInterpolation[:, GEFS["error"]]
             if "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+                used.add("ecmwf_ifs")
                 return ecmwfMinuteInterpolation[:, ECMWF["accum_stddev"]] * 1000
         elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+            used.add("ecmwf_ifs")
             return ecmwfMinuteInterpolation[:, ECMWF["accum_stddev"]] * 1000
 
     if (
@@ -839,12 +1217,16 @@ def _calculate_error(
         and "reps" in source_list
         and repsMinuteInterpolation is not None
     ):
+        used.add("reps")
         error = repsMinuteInterpolation[:, REPS["error"]]
     elif "ecmwf_ifs" in source_list and ecmwfMinuteInterpolation is not None:
+        used.add("ecmwf_ifs")
         error = ecmwfMinuteInterpolation[:, ECMWF["accum_stddev"]] * 1000
     elif "gefs" in source_list and gefsMinuteInterpolation is not None:
+        used.add("gefs")
         error = gefsMinuteInterpolation[:, GEFS["error"]]
     elif "geps" in source_list and gepsMinuteInterpolation is not None:
+        used.add("geps")
         error = gepsMinuteInterpolation[:, GEPS["error"]]
 
     return error
@@ -881,10 +1263,6 @@ def _process_minute_items(
     minuteSnowIntensity = np.maximum(
         InterPminute[:, DATA_MINUTELY["snow_intensity"]], 0
     )
-    minuteSleetIntensity = np.maximum(
-        InterPminute[:, DATA_MINUTELY["ice_intensity"]], 0
-    )
-
     minuteSleetIntensity = np.maximum(
         InterPminute[:, DATA_MINUTELY["ice_intensity"]], 0
     )
@@ -985,6 +1363,10 @@ def build_minutely_block(
     gdps_data: np.ndarray | None = None,
     geps_data: np.ndarray | None = None,
     reps_data: np.ndarray | None = None,
+    librewxr_data: np.ndarray | None = None,
+    rrfs_subh_data: np.ndarray | None = None,
+    rrfs_merged: np.ndarray | None = None,
+    used_sources: set | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -993,6 +1375,7 @@ def build_minutely_block(
     np.ndarray,
     list,
     list,
+    np.ndarray | None,
     np.ndarray | None,
 ]:
     """
@@ -1013,16 +1396,41 @@ def build_minutely_block(
         gfs_data: GFS data.
         ecmwf_data: ECMWF data.
         era5_data: ERA5 data.
+        librewxr_data: LibreWXR radar composite (reflectivity at T+0 and each
+            nowcast step), which takes precedence wherever it has coverage.
+        rrfs_subh_data: RRFS sub-hourly data (include=rrfs only).
+        rrfs_merged: RRFS merged hourly data (include=rrfs only). RRFS leads
+            every model; only the LibreWXR radar observations take precedence.
         prep_intensity_unit: Precipitation intensity unit.
         version: API version.
         lat: Latitude of the location.
         lon: Longitude of the location.
+        used_sources: Set the sources the minutely values came from are added
+            to (flags.sources), or None. A sub-hourly source is reported as
+            "hrrrsubh" / "rrfssubh" even where its hourly store filled in.
 
     Returns:
         Tuple containing minutely data arrays and lists.
     """
     InterPminute = np.full((61, max(DATA_MINUTELY.values()) + 1), MISSING_DATA)
     InterPminute[:, DATA_MINUTELY["time"]] = minute_array_grib
+
+    # Every interpolation below searches the model's time column, which has NaN
+    # rows outside the model's span; give each model a searchable time column
+    # first. LibreWXR masks its own rows (time and reflectivity both finite).
+    hrrr_subh_data = _rows_with_time(hrrr_subh_data)
+    hrrr_merged = _rows_with_time(hrrr_merged)
+    nbm_data = _rows_with_time(nbm_data)
+    dwd_mosmix_data = _rows_with_time(dwd_mosmix_data)
+    gefs_data = _rows_with_time(gefs_data)
+    gfs_data = _rows_with_time(gfs_data)
+    ecmwf_data = _rows_with_time(ecmwf_data)
+    era5_data = _rows_with_time(era5_data)
+    gdps_data = _rows_with_time(gdps_data)
+    geps_data = _rows_with_time(geps_data)
+    reps_data = _rows_with_time(reps_data)
+    rrfs_subh_data = _rows_with_time(rrfs_subh_data)
+    rrfs_merged = _rows_with_time(rrfs_merged)
 
     # Interpolate data sources
     gefsMinuteInterpolation = (
@@ -1042,6 +1450,12 @@ def build_minutely_block(
     hrrrSubHInterpolation = (
         _interp_hrrr(minute_array_grib, hrrr_subh_data, hrrr_merged)
         if "hrrrsubh" in source_list
+        else None
+    )
+    rrfsSubHInterpolation = _interp_rrfs(minute_array_grib, rrfs_subh_data, rrfs_merged)
+    librewxrMinuteInterpolation = (
+        _interp_librewxr(minute_array_grib, librewxr_data)
+        if "librewxr" in source_list
         else None
     )
     era5_MinuteInterpolation = (
@@ -1097,6 +1511,7 @@ def build_minutely_block(
         lat,
         lon,
         prioritize_ai_models,
+        used=used_sources,
     )
 
     # Calculate Precip Type Probs
@@ -1109,12 +1524,14 @@ def build_minutely_block(
         gefsMinuteInterpolation,
         gfsMinuteInterpolation,
         gdpsMinuteInterpolation,
-        gepsMinuteInterpolation,
-        repsMinuteInterpolation,
-        era5_MinuteInterpolation,
-        lat,
-        lon,
-        prioritize_ai_models,
+        repsMinuteInterpolation=repsMinuteInterpolation,
+        gepsMinuteInterpolation=gepsMinuteInterpolation,
+        era5_MinuteInterpolation=era5_MinuteInterpolation,
+        lat=lat,
+        lon=lon,
+        prioritize_ai_models=prioritize_ai_models,
+        rrfsSubHInterpolation=rrfsSubHInterpolation,
+        used=used_sources,
     )
 
     maxPchance = (
@@ -1173,7 +1590,37 @@ def build_minutely_block(
         lat,
         lon,
         prioritize_ai_models,
+        rrfsSubHInterpolation=rrfsSubHInterpolation,
+        used=used_sources,
     )
+    # LibreWXR radar takes precedence over every model wherever it has coverage.
+    # A point with satellite lightning but no radar also reads LibreWXR, and must
+    # keep the model path (including its small-value filter) untouched.
+    if (
+        librewxrMinuteInterpolation is not None
+        and np.isfinite(librewxrMinuteInterpolation[:, LIBREWXR["refc"]]).any()
+    ):
+        if used_sources is not None:
+            used_sources.add("librewxr")
+        temperature_c, dewpoint_c, temperature_source = _minutely_temp_and_dew(
+            rrfsSubHInterpolation,
+            hrrrSubHInterpolation,
+            nbmMinuteInterpolation,
+            dwd_mosmix_MinuteInterpolation,
+            ecmwfMinuteInterpolation,
+            gfsMinuteInterpolation,
+            gdpsMinuteInterpolation,
+        )
+        intensity, precipTypes = _apply_librewxr_intensity(
+            intensity,
+            precipTypes,
+            temperature_c,
+            dewpoint_c,
+            temperature_source,
+            librewxrMinuteInterpolation,
+            used=used_sources,
+        )
+        refc_used = True
     InterPminute[:, DATA_MINUTELY["intensity"]] = intensity
 
     # Update minuteType list from updated precipTypes array (for HRRR/DWD MOSMIX logic)
@@ -1207,6 +1654,7 @@ def build_minutely_block(
         lat,
         lon,
         prioritize_ai_models,
+        used=used_sources,
     )
 
     # Distribute intensity to specific types
@@ -1248,4 +1696,5 @@ def build_minutely_block(
         pTypesText,
         pTypesIcon,
         hrrrSubHInterpolation,
+        rrfsSubHInterpolation,
     )
