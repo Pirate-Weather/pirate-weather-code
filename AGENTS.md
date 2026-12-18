@@ -760,8 +760,9 @@ results); the storage and read-path measurements behind the current design are i
 
 - Use the prepared environment: `source .venvs/ingest-test/bin/pirate-env.sh`
   (Python 3.14, wgrib2 on `PATH`, all ingest and API dependencies).
-- Routine verification is `ruff check`, `ruff format --check .` (ruff 0.16.10) and
-  `python -m pytest` (offline; about 10 s). Do not run `tests/live` unless asked.
+- Routine verification is `ruff check`, `ruff format --check .` and
+  `python -m pytest` (offline; about 10 s). Use the ruff version pinned in
+  `requirements-lint.txt`, which CI uses. Do not run `tests/live` unless asked.
 - `v3` is shared with other contributors: `git fetch` and rebase onto
   `origin/v3` before pushing, then rerun the checks. Commit or push only when asked.
 

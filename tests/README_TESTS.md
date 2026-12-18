@@ -18,7 +18,7 @@ wrong if the test is removed. The standard for adding tests is section 27 of
 ```bash
 source .venvs/ingest-test/bin/pirate-env.sh   # after scripts/setup_ingest_test_env
 python -m pytest                               # tests/api + tests/ingest, ~8 s, offline
-ruff check . && ruff format --check .          # CI pins ruff==0.16.10 (requirements-lint.txt)
+ruff check . && ruff format --check .          # use the ruff version pinned in requirements-lint.txt (as CI does)
 ```
 
 `pytest.ini` sets `testpaths = tests/api tests/ingest`, so a bare `pytest` never
