@@ -184,12 +184,7 @@ def read_hourly_precip(
     if isinstance(xarray_pcp, list):
         xarray_pcp = xr.merge(xarray_pcp, compat="override")
 
-    pcp_valid_time = pd.Timestamp(xarray_pcp.valid_time.values)
-    if pcp_valid_time != valid_time:
-        raise RuntimeError(
-            f"RTMA precipitation valid time {pcp_valid_time} does not match the "
-            f"requested hour {valid_time}"
-        )
+    # A different grid means a format change, so it always fails the run
     tp = xarray_pcp["tp"].values
     if tp.shape != RTMA_PCP_GRID_SHAPE:
         raise RuntimeError(
@@ -198,6 +193,22 @@ def read_hourly_precip(
         )
 
     tp_wexp = np.full(analysis_shape, np.nan, dtype="float32")
+
+    # NOAA has published pcp files for one hour carrying another hour's valid
+    # time (12-12 to 12-14 December 2026). Using that field would put rain on
+    # the wrong hour, and failing kept the hour unarchived, so every later run
+    # failed on it again and RTMA stalled. Store the hour's precipitation as
+    # missing instead, as for any other partially missing analysis field.
+    pcp_valid_time = pd.Timestamp(xarray_pcp.valid_time.values)
+    if pcp_valid_time != valid_time:
+        logger.warning(
+            "RTMA precipitation valid time %s does not match the requested hour "
+            "%s; storing this hour's precipitation as missing",
+            pcp_valid_time,
+            valid_time,
+        )
+        return tp_wexp
+
     tp_wexp[
         RTMA_PCP_Y_OFFSET : RTMA_PCP_Y_OFFSET + RTMA_PCP_GRID_SHAPE[0],
         RTMA_PCP_X_OFFSET : RTMA_PCP_X_OFFSET + RTMA_PCP_GRID_SHAPE[1],

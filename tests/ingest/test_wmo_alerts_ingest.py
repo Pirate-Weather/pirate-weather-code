@@ -39,6 +39,9 @@ def _mock_downloads(
     cap_url = "https://agency.example/alert.xml"
     feeds = {feed_url: feed_xml, **(extra_feeds or {})}
 
+    # The catalog has served NaN (a float) where a URL belongs, which once
+    # failed every run with "'float' object has no attribute 'split'". The
+    # malformed records below must be skipped without losing test-agency.
     async def fetch_json(session, url, timeout):
         if url.endswith("sources.json"):
             return {
@@ -49,12 +52,23 @@ def _mock_downloads(
                             "capAlertFeedStatus": "operating",
                             "capAlertFeed": ", ".join(feeds),
                         }
-                    }
+                    },
+                    {
+                        "source": {
+                            "sourceId": "nan-feed-agency",
+                            "capAlertFeedStatus": "operating",
+                            "capAlertFeed": float("nan"),
+                        }
+                    },
                 ]
             }
         assert url.endswith("wmo_all.json")
         return {
-            "items": [{"id": "alert-1", "capURL": "test-agency/alert.xml"}]
+            "items": [
+                {"id": "alert-1", "capURL": "test-agency/alert.xml"},
+                {"id": "alert-2", "capURL": float("nan"), "url": float("nan")},
+                {"id": "alert-3", "capURL": "nan-feed-agency/alert.xml"},
+            ]
             if current
             else []
         }
