@@ -121,6 +121,9 @@ ALERT_COLUMNS = [
 WMO_ALERT_API_FIELDS = 7
 # Position of area_desc in a grid-cell alert entry (served as "regions").
 AREA_DESC_FIELD = 2
+# Stands in for "~" (the grid-cell alert separator) in alert text: U+223C,
+# TILDE OPERATOR, which reads the same as "approximately".
+ALERT_TEXT_TILDE = "\u223c"
 
 # The alert data files live with the API package, one level up from ingest/
 DATA_DIR = os.path.join(
@@ -946,35 +949,36 @@ def main() -> None:
         gridPointsSeries, wmo_gdf, predicate="within", how="inner"
     )
 
-    # Create a formatted string ton save all the relevant in the zarr array
-    points_in_polygons["string"] = (
-        points_in_polygons["event"].astype(str) + "}"
-        "{"
-        + points_in_polygons["description"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["area_desc"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["effective"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["expires"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["severity"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["URL"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["geocode_name"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["geocode_value"].astype(str)
-    )
+    # Create a formatted string to save all the relevant fields in the zarr array.
+    # "}{" separates fields and "~" separates alerts, and the API splits on
+    # both, so neither may appear inside a field. Alert text does use "~":
+    # DWD writes "Minimum temperature: ~ -2 °C", which split one alert into
+    # two misaligned ones. Text keeps its meaning with the look-alike tilde
+    # operator; in the URL "~" is percent-encoded, which addresses the same
+    # resource.
+    def grid_field(column: str) -> pd.Series:
+        values = points_in_polygons[column].astype(str)
+        values = values.str.replace("}{", "} {", regex=False)
+        if column == "URL":
+            return values.str.replace("~", "%7E", regex=False)
+        return values.str.replace("~", ALERT_TEXT_TILDE, regex=False)
 
-    # Combine the formatted strings using "~" as a spacer, since it doesn't seem to be used in CAP messages.
+    grid_columns = [
+        "event",
+        "description",
+        "area_desc",
+        "effective",
+        "expires",
+        "severity",
+        "URL",
+        "geocode_name",
+        "geocode_value",
+    ]
+    points_in_polygons["string"] = grid_field(grid_columns[0])
+    for column in grid_columns[1:]:
+        points_in_polygons["string"] += "}{" + grid_field(column)
+
+    # Combine the formatted strings using "~" as a spacer (escaped inside fields above).
     # Keep one entry per alert as the API shows it: it reads only the first
     # WMO_ALERT_API_FIELDS fields, so entries differing only in their geocodes
     # (e.g. one CAP area per MeteoAlarm region) would be shown as duplicates.

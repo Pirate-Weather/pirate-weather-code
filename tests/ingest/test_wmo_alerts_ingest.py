@@ -306,13 +306,25 @@ INSIDE_CELL = (
             INSIDE_CELL.replace("Test region", "Test region; Next region"),
             id="overlapping-areas-merged",
         ),
+        pytest.param(
+            True,
+            CAP_XML.replace(
+                "Strong winds expected.", "Strong winds expected. Gusts: ~ 90 km/h"
+            ),
+            INSIDE_CELL.replace(
+                "Strong winds expected.", "Strong winds expected. Gusts: \u223c 90 km/h"
+            ),
+            id="tilde-in-text-escaped",
+        ),
     ],
 )
 def test_main_writes_alert_grid(tmp_path, monkeypatch, current, cap_xml, inside_cell):
     """Protect the WMO_Alerts.zarr contract the API reads: each grid cell holds
     the "}{"-delimited fields of every alert whose polygon contains it, once
     even when a CAP repeats an area or has overlapping areas (else the API
-    shows duplicate alerts; overlapping areas list both regions), and
+    shows duplicate alerts; overlapping areas list both regions), with any "~"
+    in alert text escaped (the API splits alerts on "~"; DWD writes
+    "Minimum temperature: ~ -2 °C"), and
     cells outside all alerts (or every cell when nothing is active) are "".
     """
     _mock_downloads(monkeypatch, RSS_FEED, current=current, cap_xml=cap_xml)
