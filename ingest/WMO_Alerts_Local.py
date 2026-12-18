@@ -656,8 +656,12 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
         current_ids = {item.get("id") for item in wmo_all if item.get("id")}
         current_agencies = set()
         for record in wmo_all:
-            capURL = record.get("capURL", "") or ""
-            url = record.get("url", "") or ""
+            # The catalog has carried a non-string (a JSON NaN, read as a float)
+            # where a URL was missing; treat any non-string value as missing.
+            capURL = record.get("capURL")
+            capURL = capURL if isinstance(capURL, str) else ""
+            url = record.get("url")
+            url = url if isinstance(url, str) else ""
             if capURL:
                 current_agencies.add(capURL.split("/")[0])
             elif url:
@@ -683,7 +687,7 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
                 continue
             if sid in current_agencies:
                 feed_url = src.get("capAlertFeed")
-                if feed_url:
+                if isinstance(feed_url, str) and feed_url.strip():
                     # Some agencies advertise a separate feed for each language.
                     source_feeds[sid] = [
                         url.strip() for url in feed_url.split(",") if url.strip()
