@@ -161,7 +161,17 @@ def _cap_text(elem, tag: str, ns: dict) -> str:
     return (elem.findtext(tag, default="") or "").strip()
 
 
-def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
+def _extract_polygons_from_cap(
+    cap_xml: str,
+    source_id: str,
+    cap_link: str,
+    expected_identifiers: set[str] | None = None,
+):
+    """Parse a CAP message into one row per polygon or geocode.
+
+    expected_identifiers are the catalog ids the feed item was matched to; the
+    CAP is skipped unless its <identifier> is one of them.
+    """
     results = []
 
     try:
@@ -172,6 +182,21 @@ def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
 
     # Detect namespace (CAP 1.1 or 1.2)
     ns = {"cap": root.tag.split("}")[0].strip("{")} if root.tag.startswith("{") else {}
+
+    # The feed item's guid only says which message the link should serve.
+    # Check that the CAP fetched is that catalog record: BMKG (Indonesia) links
+    # have served an older message than the one their guid names.
+    if expected_identifiers is not None:
+        identifier = _cap_text(root, "identifier", ns)
+        if identifier not in expected_identifiers:
+            logger.info(
+                "Skipping %s CAP %s: identifier %r is not the catalog alert %s",
+                source_id,
+                cap_link,
+                identifier,
+                sorted(expected_identifiers),
+            )
+            return results
 
     # Test, exercise and cancellation messages are not active alerts. Both
     # fields are required by CAP, but tolerate feeds that omit them.
@@ -787,27 +812,37 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
             # oid:2.49.0.1.780.0.874. Match that whole segment only; a plain
             # substring test also matched fragments like "87" and "780", and
             # fetched hundreds of old CAPs.
-            current_id_tails = {
-                re.split(r"[.:/]", current_id)[-1] for current_id in current_ids
-            }
-            filtered = []
+            current_ids_by_tail: dict[str, set[str]] = {}
+            for current_id in current_ids:
+                id_tail = re.split(r"[.:/]", current_id)[-1]
+                current_ids_by_tail.setdefault(id_tail, set()).add(current_id)
+
+            # Each link keeps the catalog record(s) its item matched, so the
+            # fetched CAP can be checked against them below.
+            catalog_ids_by_link: dict[str, set[str]] = {}
             for link, guid in items:
                 if not link or not guid:
                     continue
-                if guid in current_ids or guid in current_id_tails:
-                    filtered.append(link)
+                if guid in current_ids:
+                    matched_ids = {guid}
+                else:
+                    matched_ids = current_ids_by_tail.get(guid, set())
+                if matched_ids:
+                    catalog_ids_by_link.setdefault(link, set()).update(matched_ids)
 
             # Fetch all CAP XMLs for this feed concurrently
-            async def fetch_and_extract(cap_link: str):
+            async def fetch_and_extract(cap_link: str, catalog_ids: set[str]):
                 async with sem:
                     cap_xml = await _fetch_text(session, cap_link, timeout)
                 if not cap_xml:
                     return []
-                return _extract_polygons_from_cap(cap_xml, sid, cap_link)
+                return _extract_polygons_from_cap(
+                    cap_xml, sid, cap_link, expected_identifiers=catalog_ids
+                )
 
             tasks = [
-                asyncio.create_task(fetch_and_extract(link))
-                for link in dict.fromkeys(filtered)
+                asyncio.create_task(fetch_and_extract(link, catalog_ids))
+                for link, catalog_ids in catalog_ids_by_link.items()
             ]
             for coro in asyncio.as_completed(tasks):
                 try:

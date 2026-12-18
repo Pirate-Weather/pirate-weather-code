@@ -205,12 +205,34 @@ def test_short_guid_matches_only_a_whole_catalog_id_segment(monkeypatch):
       <item><link>https://agency.example/old-alert.xml</link>
         <guid>https://agency.example/feed/87.xml</guid></item>
     </channel></rss>"""
-    calls = _mock_downloads(monkeypatch, feed_xml, catalog_id="oid:2.49.0.1.780.0.874")
+    # Trinidad's CAP identifier is the full catalog id, not the short guid.
+    catalog_id = "oid:2.49.0.1.780.0.874"
+    calls = _mock_downloads(
+        monkeypatch,
+        feed_xml,
+        catalog_id=catalog_id,
+        cap_xml=CAP_XML.replace("alert-1", catalog_id),
+    )
 
     result = asyncio.run(wmo.gather_cap_polygons_async())
 
     assert calls == [FEED_URL, CAP_URL]
     assert len(result) == 1
+
+
+def test_cap_must_be_the_catalog_record_its_feed_item_named(monkeypatch):
+    """A feed item's guid only names the message its link should serve.
+    BMKG (Indonesia) links have served an older message than their guid, one
+    no longer in the catalog; it must not be published as the current alert.
+    """
+    calls = _mock_downloads(
+        monkeypatch, RSS_FEED, cap_xml=CAP_XML.replace("alert-1", "older-alert")
+    )
+
+    result = asyncio.run(wmo.gather_cap_polygons_async())
+
+    assert calls == [FEED_URL, CAP_URL]
+    assert result.empty
 
 
 def test_dwd_style_feed_matches_catalog(monkeypatch):
