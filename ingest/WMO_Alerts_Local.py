@@ -88,6 +88,21 @@ SUPPORTED_GEOCODES = {
     "CISORP",
 }
 
+# Only weather alerts are served. Some catalog feeds are national public-alerting
+# aggregators rather than weather-service feeds: Canada's ca-msc-xx feed is the
+# whole NAAD system, which also carries AMBER alerts (CAP category "Rescue"),
+# police and civil emergencies, earthquake early warnings and test messages.
+# An <info> block is kept only if one of its CAP categories is "Met".
+WEATHER_CAP_CATEGORIES = {"met"}
+# NVE (Norway's water resources directorate) files its flood, landslide and
+# avalanche warnings under CAP category "Geo". These are weather-driven, unlike
+# the earthquake, tsunami and volcano alerts other agencies file as "Geo", so
+# "Geo" is accepted from NVE only.
+HYDROLOGICAL_GEO_SOURCES = {"no-nve-xx"}
+# CAP <status> values other than "Actual" (Exercise, System, Test, Draft) are not
+# real alerts, and a "Cancel" message ends an alert rather than issuing one.
+NON_ALERT_MSG_TYPES = {"cancel", "ack", "error"}
+
 ALERT_COLUMNS = [
     "source_id",
     "event",
@@ -103,6 +118,8 @@ ALERT_COLUMNS = [
 # Fields of a grid-cell alert entry that API/alerts.py reads (event through URL);
 # the geocode fields after them are written but not served.
 WMO_ALERT_API_FIELDS = 7
+# Position of area_desc in a grid-cell alert entry (served as "regions").
+AREA_DESC_FIELD = 2
 
 # The alert data files live with the API package, one level up from ingest/
 DATA_DIR = os.path.join(
@@ -155,6 +172,26 @@ def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
     # Detect namespace (CAP 1.1 or 1.2)
     ns = {"cap": root.tag.split("}")[0].strip("{")} if root.tag.startswith("{") else {}
 
+    # Test, exercise and cancellation messages are not active alerts. Both
+    # fields are required by CAP, but tolerate feeds that omit them.
+    status = _cap_text(root, "status", ns)
+    msg_type = _cap_text(root, "msgType", ns)
+    if (status and status.lower() != "actual") or (
+        msg_type.lower() in NON_ALERT_MSG_TYPES
+    ):
+        logger.debug(
+            "Skipping %s CAP %s (status=%s, msgType=%s)",
+            source_id,
+            cap_link,
+            status,
+            msg_type,
+        )
+        return results
+
+    allowed_categories = set(WEATHER_CAP_CATEGORIES)
+    if source_id in HYDROLOGICAL_GEO_SOURCES:
+        allowed_categories.add("geo")
+
     # --- Skip duplicate languages ---
     selected_language = None
 
@@ -174,6 +211,23 @@ def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
 
         urgency = _cap_text(info, "urgency", ns)
         if urgency.lower() == "past":  # handle case-insensitive variants
+            continue
+
+        # Drop non-weather alerts (see WEATHER_CAP_CATEGORIES). A block with no
+        # category at all is kept: the catalog's sources are weather services,
+        # and only the aggregator feeds mix in other alerts, which they categorize.
+        categories = {
+            (category.text or "").strip().lower()
+            for category in info.findall("cap:category" if ns else "category", ns)
+        }
+        categories.discard("")
+        if categories and not categories & allowed_categories:
+            logger.debug(
+                "Skipping non-weather %s alert %r (categories %s)",
+                source_id,
+                _cap_text(info, "event", ns),
+                sorted(categories),
+            )
             continue
 
         # All CAP feeds seem to have the event field, some have headline and description, some just one or the other
@@ -384,6 +438,10 @@ def _rss_item_links_and_guids(feed_content: bytes) -> list[tuple[str, str | None
     for item in root.findall(".//item"):
         link = (item.findtext("link") or "").strip()
         guid = (item.findtext("guid") or "").strip() or None
+        # DWD's guid is the CAP's URL, named after the CAP identifier that the
+        # catalog lists; no catalog id is a URL, so reduce such guids to that name.
+        if guid and guid.startswith(("http://", "https://")):
+            guid = guid.rsplit("/", 1)[-1].removesuffix(".xml") or None
         if link:
             out.append((link, guid))
 
@@ -666,6 +724,11 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
                 current_agencies.add(capURL.split("/")[0])
             elif url:
                 current_agencies.add(url.split("/")[0])
+        # The catalog can file an agency's alerts under a different language
+        # suffix from its sourceId (de-dwd-de alerts for source de-dwd-en,
+        # kz-kazhydromet-ru for kz-kazhydromet-en, ir-irimo-en for ir-irimo-fa),
+        # so match sources on the agency, without the language suffix.
+        current_authorities = {agency.rsplit("-", 1)[0] for agency in current_agencies}
 
         excluded_ids = {
             "co-ungrd-es",
@@ -685,7 +748,7 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
                 continue
             if sid in excluded_ids:
                 continue
-            if sid in current_agencies:
+            if sid.rsplit("-", 1)[0] in current_authorities:
                 feed_url = src.get("capAlertFeed")
                 if isinstance(feed_url, str) and feed_url.strip():
                     # Some agencies advertise a separate feed for each language.
@@ -869,12 +932,28 @@ def main() -> None:
     # Keep one entry per alert as the API shows it: it reads only the first
     # WMO_ALERT_API_FIELDS fields, so entries differing only in their geocodes
     # (e.g. one CAP area per MeteoAlarm region) would be shown as duplicates.
+    # The area is not part of the key either: neighbouring areas of one alert
+    # often overlap (Canadian area polygons, DWD's polygon and its warn cell),
+    # and a cell inside both would list the alert once per area. Their area
+    # descriptions are merged instead; the API splits regions on ";".
     def join_unique_alerts(values: pd.Series) -> str:
-        unique_alerts = {}
+        unique_alerts: dict[tuple[str, ...], tuple[list[str], list[str]]] = {}
         for value in values:
-            api_fields = "}{".join(value.split("}{")[:WMO_ALERT_API_FIELDS])
-            unique_alerts.setdefault(api_fields, value)
-        return "~".join(unique_alerts.values())
+            fields = value.split("}{")
+            alert_key = tuple(
+                fields[:AREA_DESC_FIELD]
+                + fields[AREA_DESC_FIELD + 1 : WMO_ALERT_API_FIELDS]
+            )
+            if alert_key not in unique_alerts:
+                unique_alerts[alert_key] = (fields, [fields[AREA_DESC_FIELD]])
+            elif fields[AREA_DESC_FIELD] not in unique_alerts[alert_key][1]:
+                unique_alerts[alert_key][1].append(fields[AREA_DESC_FIELD])
+
+        entries = []
+        for fields, area_descs in unique_alerts.values():
+            fields[AREA_DESC_FIELD] = "; ".join(area_descs)
+            entries.append("}{".join(fields))
+        return "~".join(entries)
 
     df = (
         points_in_polygons.groupby("INDEX")

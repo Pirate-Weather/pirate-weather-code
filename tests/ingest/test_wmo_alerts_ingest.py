@@ -31,9 +31,15 @@ CAP_XML = """
 
 
 def _mock_downloads(
-    monkeypatch, feed_xml=None, current=True, extra_feeds=None, cap_xml=CAP_XML
+    monkeypatch,
+    feed_xml=None,
+    current=True,
+    extra_feeds=None,
+    cap_xml=CAP_XML,
+    catalog_agency="test-agency",
 ):
-    """Serve a one-agency WMO catalog whose feed(s) point at cap_xml, offline."""
+    """Serve a one-agency WMO catalog whose feed(s) point at cap_xml, offline.
+    catalog_agency is the prefix the alert list files the alert under."""
     calls = []
     feed_url = "https://agency.example/feed"
     cap_url = "https://agency.example/alert.xml"
@@ -65,7 +71,7 @@ def _mock_downloads(
         assert url.endswith("wmo_all.json")
         return {
             "items": [
-                {"id": "alert-1", "capURL": "test-agency/alert.xml"},
+                {"id": "alert-1", "capURL": f"{catalog_agency}/alert.xml"},
                 {"id": "alert-2", "capURL": float("nan"), "url": float("nan")},
                 {"id": "alert-3", "capURL": "nan-feed-agency/alert.xml"},
             ]
@@ -171,6 +177,36 @@ def test_ingest_uses_catalog_feed_and_fetches_current_cap_once(
     assert result.crs.to_epsg() == 4326
 
 
+def test_dwd_style_feed_matches_catalog(monkeypatch):
+    """Regression: every DWD alert was skipped. The catalog files DWD's alerts
+    under de-dwd-de while its source is de-dwd-en, and DWD's RSS guid is the
+    CAP URL rather than the CAP identifier the catalog lists.
+    """
+    feed_xml = RSS_FEED.replace(
+        "<guid>alert-1</guid>", "<guid>https://agency.example/feed/alert-1.xml</guid>"
+    )
+    calls = _mock_downloads(monkeypatch, feed_xml, catalog_agency="test-agency-de")
+    monkeypatch.setattr(wmo, "_fetch_json", _rename_source(wmo._fetch_json))
+
+    result = asyncio.run(wmo.gather_cap_polygons_async())
+
+    assert calls == [FEED_URL, CAP_URL]
+    assert result["source_id"].tolist() == ["test-agency-en"]
+
+
+def _rename_source(fetch_json):
+    """Give the mocked catalog's test-agency source a language suffix."""
+
+    async def renamed(session, url, timeout):
+        data = await fetch_json(session, url, timeout)
+        for entry in data.get("sources", []):
+            if entry["source"]["sourceId"] == "test-agency":
+                entry["source"]["sourceId"] = "test-agency-en"
+        return data
+
+    return renamed
+
+
 def test_empty_ingest_keeps_alert_columns(monkeypatch):
     """With no current alerts the GeoDataFrame must still carry the full alert
     schema, otherwise main()'s spatial join and string build raise KeyError
@@ -204,12 +240,21 @@ INSIDE_CELL = (
             INSIDE_CELL,
             id="repeated-area-written-once",
         ),
+        pytest.param(
+            True,
+            CAP_XML.replace(
+                CAP_AREA, CAP_AREA + CAP_AREA.replace("Test region", "Next region")
+            ),
+            INSIDE_CELL.replace("Test region", "Test region; Next region"),
+            id="overlapping-areas-merged",
+        ),
     ],
 )
 def test_main_writes_alert_grid(tmp_path, monkeypatch, current, cap_xml, inside_cell):
     """Protect the WMO_Alerts.zarr contract the API reads: each grid cell holds
     the "}{"-delimited fields of every alert whose polygon contains it, once
-    even when a CAP repeats an area (else the API shows duplicate alerts), and
+    even when a CAP repeats an area or has overlapping areas (else the API
+    shows duplicate alerts; overlapping areas list both regions), and
     cells outside all alerts (or every cell when nothing is active) are "".
     """
     _mock_downloads(monkeypatch, RSS_FEED, current=current, cap_xml=cap_xml)
@@ -258,3 +303,50 @@ def test_cap_keeps_first_language_and_all_its_info_blocks():
     result = wmo._extract_polygons_from_cap(cap_xml, "test-agency", "test.xml")
 
     assert [row[1] for row in result] == ["Wind warning", "Wind warning"]
+
+
+def _cap_with(cap_xml=CAP_XML, header="", category=None):
+    """CAP_XML with extra <alert> header elements and an <info> category."""
+    if header:
+        cap_xml = cap_xml.replace("<info>", header + "\n  <info>", 1)
+    if category:
+        cap_xml = cap_xml.replace(
+            "<event>", f"<category>{category}</category>\n    <event>"
+        )
+    return cap_xml
+
+
+@pytest.mark.parametrize(
+    ("cap_xml", "source_id", "kept"),
+    [
+        pytest.param(_cap_with(category="Met"), "test-agency", True, id="met"),
+        pytest.param(
+            _cap_with(category="Rescue"), "ca-msc-xx", False, id="amber-alert"
+        ),
+        pytest.param(
+            _cap_with(category="Geo"), "ca-msc-xx", False, id="earthquake-geo"
+        ),
+        pytest.param(_cap_with(category="Geo"), "no-nve-xx", True, id="nve-flood"),
+        pytest.param(
+            _cap_with(header="<status>Test</status>", category="Met"),
+            "ca-msc-xx",
+            False,
+            id="test-message",
+        ),
+        pytest.param(
+            _cap_with(header="<msgType>Cancel</msgType>", category="Met"),
+            "test-agency",
+            False,
+            id="cancelled",
+        ),
+    ],
+)
+def test_cap_keeps_only_active_weather_alerts(cap_xml, source_id, kept):
+    """Regression for an Ontario AMBER alert served as a weather alert: the
+    Canadian catalog feed is the whole NAAD public-alerting system. Only
+    weather (CAP "Met", plus NVE's hydrological "Geo") alerts that are real
+    (status Actual) and not cancellations may be gridded.
+    """
+    result = wmo._extract_polygons_from_cap(cap_xml, source_id, "test.xml")
+
+    assert bool(result) == kept
