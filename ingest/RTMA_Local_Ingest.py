@@ -184,6 +184,14 @@ def read_hourly_precip(
     if isinstance(xarray_pcp, list):
         xarray_pcp = xr.merge(xarray_pcp, compat="override")
 
+    # A different grid means a format change, so it always fails the run
+    tp = xarray_pcp["tp"].values
+    if tp.shape != RTMA_PCP_GRID_SHAPE:
+        raise RuntimeError(
+            f"RTMA precipitation for {valid_time} has grid {tp.shape}, expected "
+            f"{RTMA_PCP_GRID_SHAPE}"
+        )
+
     tp_wexp = np.full(analysis_shape, np.nan, dtype="float32")
 
     # NOAA has published pcp files for one hour carrying another hour's valid
@@ -200,13 +208,6 @@ def read_hourly_precip(
             valid_time,
         )
         return tp_wexp
-
-    tp = xarray_pcp["tp"].values
-    if tp.shape != RTMA_PCP_GRID_SHAPE:
-        raise RuntimeError(
-            f"RTMA precipitation for {valid_time} has grid {tp.shape}, expected "
-            f"{RTMA_PCP_GRID_SHAPE}"
-        )
 
     tp_wexp[
         RTMA_PCP_Y_OFFSET : RTMA_PCP_Y_OFFSET + RTMA_PCP_GRID_SHAPE[0],
