@@ -37,9 +37,11 @@ def _mock_downloads(
     extra_feeds=None,
     cap_xml=CAP_XML,
     catalog_agency="test-agency",
+    catalog_id="alert-1",
 ):
     """Serve a one-agency WMO catalog whose feed(s) point at cap_xml, offline.
-    catalog_agency is the prefix the alert list files the alert under."""
+    catalog_agency is the prefix the alert list files the alert under, and
+    catalog_id the id it lists for it."""
     calls = []
     feed_url = "https://agency.example/feed"
     cap_url = "https://agency.example/alert.xml"
@@ -71,7 +73,7 @@ def _mock_downloads(
         assert url.endswith("wmo_all.json")
         return {
             "items": [
-                {"id": "alert-1", "capURL": f"{catalog_agency}/alert.xml"},
+                {"id": catalog_id, "capURL": f"{catalog_agency}/alert.xml"},
                 {"id": "alert-2", "capURL": float("nan"), "url": float("nan")},
                 {"id": "alert-3", "capURL": "nan-feed-agency/alert.xml"},
             ]
@@ -175,6 +177,40 @@ def test_ingest_uses_catalog_feed_and_fetches_current_cap_once(
     assert row["URL"] == CAP_URL
     assert result.geometry.iloc[0].area == 1
     assert result.crs.to_epsg() == 4326
+
+
+def test_feed_item_must_be_a_current_alert_of_its_own_agency(monkeypatch):
+    """A feed may only publish alerts the catalog lists for its own agency.
+    alert-3 is current, but for nan-feed-agency: if test-agency's feed carries
+    that id, matching against every agency's ids would publish its CAP under
+    another agency's catalog entry, unverified.
+    """
+    feed_xml = RSS_FEED.replace("<guid>alert-1</guid>", "<guid>alert-3</guid>")
+    calls = _mock_downloads(monkeypatch, feed_xml)
+
+    result = asyncio.run(wmo.gather_cap_polygons_async())
+
+    assert calls == [FEED_URL]
+    assert result.empty
+
+
+def test_short_guid_matches_only_a_whole_catalog_id_segment(monkeypatch):
+    """Regression: Trinidad and Tobago's guids reduce to bare numbers ("874"
+    for catalog id oid:2.49.0.1.780.0.874), and a substring test also matched
+    older items such as "87" or "780", fetching hundreds of old CAPs.
+    """
+    feed_xml = """<rss><channel>
+      <item><link>https://agency.example/alert.xml</link>
+        <guid>https://agency.example/feed/874.xml</guid></item>
+      <item><link>https://agency.example/old-alert.xml</link>
+        <guid>https://agency.example/feed/87.xml</guid></item>
+    </channel></rss>"""
+    calls = _mock_downloads(monkeypatch, feed_xml, catalog_id="oid:2.49.0.1.780.0.874")
+
+    result = asyncio.run(wmo.gather_cap_polygons_async())
+
+    assert calls == [FEED_URL, CAP_URL]
+    assert len(result) == 1
 
 
 def test_dwd_style_feed_matches_catalog(monkeypatch):
@@ -316,6 +352,16 @@ def _cap_with(cap_xml=CAP_XML, header="", category=None):
     return cap_xml
 
 
+_RESCUE_CAP = _cap_with(category="Rescue")
+# A French non-weather <info> block, followed by the start of the next block.
+FRENCH_RESCUE_INFO = (
+    _RESCUE_CAP[_RESCUE_CAP.index("  <info>") : _RESCUE_CAP.index("</alert>")].replace(
+        "<language>en</language>", "<language>fr</language>"
+    )
+    + "  <info>"
+)
+
+
 @pytest.mark.parametrize(
     ("cap_xml", "source_id", "kept"),
     [
@@ -338,6 +384,12 @@ def _cap_with(cap_xml=CAP_XML, header="", category=None):
             "test-agency",
             False,
             id="cancelled",
+        ),
+        pytest.param(
+            _cap_with(category="Met").replace("  <info>", FRENCH_RESCUE_INFO, 1),
+            "ca-msc-xx",
+            True,
+            id="rejected-first-language-does-not-hide-met-block",
         ),
     ],
 )

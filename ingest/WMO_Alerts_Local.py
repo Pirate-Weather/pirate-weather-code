@@ -54,6 +54,7 @@ import asyncio
 import io
 import logging
 import os
+import re
 import shutil
 import sys
 from collections.abc import Iterable
@@ -196,6 +197,24 @@ def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
     selected_language = None
 
     for info in root.findall(".//cap:info" if ns else ".//info", ns):
+        # Drop non-weather alerts (see WEATHER_CAP_CATEGORIES). A block with no
+        # category at all is kept: the catalog's sources are weather services,
+        # and only the aggregator feeds mix in other alerts, which they categorize.
+        # Filter before choosing the language, so a rejected block never decides it.
+        categories = {
+            (category.text or "").strip().lower()
+            for category in info.findall("cap:category" if ns else "category", ns)
+        }
+        categories.discard("")
+        if categories and not categories & allowed_categories:
+            logger.debug(
+                "Skipping non-weather %s alert %r (categories %s)",
+                source_id,
+                _cap_text(info, "event", ns),
+                sorted(categories),
+            )
+            continue
+
         lang_elem = info.find("cap:language" if ns else "language", ns)
         lang = (
             (lang_elem.text or "").strip().lower()
@@ -211,23 +230,6 @@ def _extract_polygons_from_cap(cap_xml: str, source_id: str, cap_link: str):
 
         urgency = _cap_text(info, "urgency", ns)
         if urgency.lower() == "past":  # handle case-insensitive variants
-            continue
-
-        # Drop non-weather alerts (see WEATHER_CAP_CATEGORIES). A block with no
-        # category at all is kept: the catalog's sources are weather services,
-        # and only the aggregator feeds mix in other alerts, which they categorize.
-        categories = {
-            (category.text or "").strip().lower()
-            for category in info.findall("cap:category" if ns else "category", ns)
-        }
-        categories.discard("")
-        if categories and not categories & allowed_categories:
-            logger.debug(
-                "Skipping non-weather %s alert %r (categories %s)",
-                source_id,
-                _cap_text(info, "event", ns),
-                sorted(categories),
-            )
             continue
 
         # All CAP feeds seem to have the event field, some have headline and description, some just one or the other
@@ -710,25 +712,28 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
         wmo_all = (
             await _fetch_json(session, f"{base_url}/v2/json/wmo_all.json", timeout)
         ).get("items", [])
-        # Build quick lookups
-        current_ids = {item.get("id") for item in wmo_all if item.get("id")}
-        current_agencies = set()
+        # Current alert ids, grouped by the agency the catalog files them under.
+        # A feed item counts as current only if its id is one of its own
+        # agency's current alerts, so no feed can publish an alert under
+        # another agency's catalog entry.
+        # The catalog can file an agency's alerts under a different language
+        # suffix from its sourceId (de-dwd-de alerts for source de-dwd-en,
+        # kz-kazhydromet-ru for kz-kazhydromet-en, ir-irimo-en for ir-irimo-fa),
+        # so agencies are keyed without the language suffix.
+        current_ids_by_authority: dict[str, set[str]] = {}
         for record in wmo_all:
+            record_id = record.get("id")
             # The catalog has carried a non-string (a JSON NaN, read as a float)
             # where a URL was missing; treat any non-string value as missing.
             capURL = record.get("capURL")
             capURL = capURL if isinstance(capURL, str) else ""
             url = record.get("url")
             url = url if isinstance(url, str) else ""
-            if capURL:
-                current_agencies.add(capURL.split("/")[0])
-            elif url:
-                current_agencies.add(url.split("/")[0])
-        # The catalog can file an agency's alerts under a different language
-        # suffix from its sourceId (de-dwd-de alerts for source de-dwd-en,
-        # kz-kazhydromet-ru for kz-kazhydromet-en, ir-irimo-en for ir-irimo-fa),
-        # so match sources on the agency, without the language suffix.
-        current_authorities = {agency.rsplit("-", 1)[0] for agency in current_agencies}
+            agency = (capURL or url).split("/")[0]
+            if not isinstance(record_id, str) or not record_id or not agency:
+                continue
+            authority = agency.rsplit("-", 1)[0]
+            current_ids_by_authority.setdefault(authority, set()).add(record_id)
 
         excluded_ids = {
             "co-ungrd-es",
@@ -748,7 +753,7 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
                 continue
             if sid in excluded_ids:
                 continue
-            if sid.rsplit("-", 1)[0] in current_authorities:
+            if sid.rsplit("-", 1)[0] in current_ids_by_authority:
                 feed_url = src.get("capAlertFeed")
                 if isinstance(feed_url, str) and feed_url.strip():
                     # Some agencies advertise a separate feed for each language.
@@ -775,15 +780,21 @@ async def gather_cap_polygons_async(timeout: float = 30.0) -> gpd.GeoDataFrame:
                 feed_bytes = feed_text.encode("utf-8", "ignore")
                 items.extend(_rss_item_links_and_guids(feed_bytes))
 
-            # Filter to items that correspond to "current" WMO ids (guid exact match is fastest; fallback loose contains)
+            # Keep only items that are this agency's current catalog alerts.
+            current_ids = current_ids_by_authority[sid.rsplit("-", 1)[0]]
+            # Some feeds' guid is only the last segment of the CAP identifier
+            # the catalog lists: Trinidad and Tobago's item 874 is catalog id
+            # oid:2.49.0.1.780.0.874. Match that whole segment only; a plain
+            # substring test also matched fragments like "87" and "780", and
+            # fetched hundreds of old CAPs.
+            current_id_tails = {
+                re.split(r"[.:/]", current_id)[-1] for current_id in current_ids
+            }
             filtered = []
             for link, guid in items:
-                if not link:
+                if not link or not guid:
                     continue
-                if guid and guid in current_ids:
-                    filtered.append(link)
-                elif guid and any(guid in cid for cid in current_ids):
-                    # guard against feeds where guid differs slightly
+                if guid in current_ids or guid in current_id_tails:
                     filtered.append(link)
 
             # Fetch all CAP XMLs for this feed concurrently
