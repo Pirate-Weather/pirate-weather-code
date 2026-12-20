@@ -150,7 +150,7 @@ COPY Docker/requirements-ingest.txt requirements-ingest.txt
 RUN python3 -m pip install --upgrade pip && \
     grep -v -E '^(cfgrib==|eccodes==|herbie-data==)' requirements-ingest.txt > requirements-ingest-core.txt && \
     python3 -m pip install -r requirements-ingest-core.txt && \
-    python3 -m pip install --no-deps herbie-data==2026.9.1 && \
+    python3 -m pip install --no-deps herbie-data==2026.10.0 && \
     python3 -m pip install --no-deps cfgrib==0.9.15.1 && \
     python3 -m pip install cffi findlibs && \
     python3 -m pip uninstall -y eccodes eccodeslib eckitlib && \
@@ -162,5 +162,10 @@ RUN python3 -m pip install --upgrade pip && \
 # App code
 # ----------------------------------------------------------------------
 COPY API /app/API
+COPY ingest /app/ingest
+# ERA5 archive jobs (ingest-era5-daily runs era5_archive_daily.py, which runs the
+# builder per week); the rest of scripts/ is development tooling.
+COPY scripts/era5_archive_daily.py scripts/backfill_era5_archive.py \
+     scripts/build_era5_point_test_store.py /app/scripts/
 
 ENTRYPOINT ["python3"]

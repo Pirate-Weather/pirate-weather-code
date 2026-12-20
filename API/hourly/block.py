@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from operator import itemgetter
 
 import numpy as np
 
@@ -10,6 +12,7 @@ from API.api_utils import (
     _safe_int,
     calculate_apparent_temperature,
     clipLog,
+    wet_bulb_snow_mask,
     zero_small_values,
 )
 from API.constants.api_const import (
@@ -20,10 +23,9 @@ from API.constants.api_const import (
     PRECIP_TYPE_DISPLAY,
     PRECIP_TYPES,
     ROUNDING_RULES,
-    TEMP_THRESHOLD_RAIN_C,
     TEMP_THRESHOLD_SNOW_C,
 )
-from API.constants.aqi_const import compute_aqi_array
+from API.constants.aqi_const import compute_aqi_with_lead_in
 from API.constants.clip_const import (
     CLIP_AQI,
     CLIP_CAPE,
@@ -42,6 +44,7 @@ from API.constants.clip_const import (
     CLIP_PM10,
     CLIP_PM25,
     CLIP_PRESSURE,
+    CLIP_PROB,
     CLIP_SMOKE,
     CLIP_SO2_PPB,
     CLIP_SOLAR,
@@ -60,12 +63,33 @@ from API.utils.fire import calculate_fosberg_fire_index
 logger = logging.getLogger(__name__)
 
 
+def _first_available(stack, sources, used_hours):
+    """Per hour, the first non-NaN column of a source stack (its priority order).
+
+    ``sources`` gives each column's source as a column of ``used_hours``, the
+    C-contiguous (hours, USED_SOURCE_KEYS) mask of the sources that supplied an
+    hour's value (flags.sources); either None skips that bookkeeping.
+    """
+    first = np.argmin(np.isnan(stack), axis=1)
+    rows = np.arange(stack.shape[0])
+    # The same values as np.choose(first, stack.T), and faster
+    values = stack[rows, first]
+    if used_hours is not None and sources:
+        # Flat indices into the (contiguous) mask, one write for the hours
+        # that have a value
+        flat_index = rows * used_hours.shape[1] + np.asarray(sources)[first]
+        used_hours.reshape(-1)[flat_index[~np.isnan(values)]] = True
+    return values
+
+
 def _calculate_intensity_prob(
     hour_array_grib,
     InterPhour,
     prcipType_inputs,
     prcipIntensity_inputs,
     prcipProbability_inputs,
+    input_sources,
+    used_hours,
 ):
     """
     Calculate precipitation intensity and probability.
@@ -76,9 +100,11 @@ def _calculate_intensity_prob(
         prcipType_inputs: Precipitation type inputs.
         prcipIntensity_inputs: Precipitation intensity inputs.
         prcipProbability_inputs: Precipitation probability inputs.
+        input_sources: Each stack's column sources (``prepare_data_inputs``).
+        used_hours: Per-hour source usage mask to mark, or None.
     """
-    InterPhour[:, DATA_HOURLY["intensity"]] = np.choose(
-        np.argmin(np.isnan(prcipIntensity_inputs), axis=1), prcipIntensity_inputs.T
+    InterPhour[:, DATA_HOURLY["intensity"]] = _first_available(
+        prcipIntensity_inputs, input_sources.get("prcipIntensity_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["intensity"]] = np.maximum(
         InterPhour[:, DATA_HOURLY["intensity"]], 0
@@ -90,12 +116,16 @@ def _calculate_intensity_prob(
         np.argmin(np.isnan(prcipIntensity_inputs), axis=1), prcipType_inputs.T
     )
 
-    InterPhour[:, DATA_HOURLY["prob"]] = np.choose(
-        np.argmin(np.isnan(prcipProbability_inputs), axis=1),
-        prcipProbability_inputs.T,
+    InterPhour[:, DATA_HOURLY["prob"]] = _first_available(
+        prcipProbability_inputs,
+        input_sources.get("prcipProbability_inputs"),
+        used_hours,
     )
-    InterPhour[:, DATA_HOURLY["prob"]] = np.clip(
-        InterPhour[:, DATA_HOURLY["prob"]], 0, 1
+    InterPhour[:, DATA_HOURLY["prob"]] = clipLog(
+        InterPhour[:, DATA_HOURLY["prob"]],
+        CLIP_PROB["min"],
+        CLIP_PROB["max"],
+        "Precipitation Probability Hour",
     )
     InterPhour[:, DATA_HOURLY["prob"]] = zero_small_values(
         InterPhour[:, DATA_HOURLY["prob"]], threshold=PRECIP_PROB_NOISE_THRESHOLD
@@ -130,6 +160,8 @@ def _process_input_vars(
     vertical_velocity_inputs,
     convective_inhibition_inputs,
     k_index_inputs,
+    input_sources,
+    used_hours,
 ):
     """
     Process input variables and populate InterPhour.
@@ -157,13 +189,15 @@ def _process_input_vars(
         feels_like_inputs: Feels like temperature inputs.
         station_pressure_inputs: Station pressure inputs.
         humidUnit: Humidity unit.
+        input_sources: Each stack's column sources (``prepare_data_inputs``).
+        used_hours: Per-hour source usage mask to mark, or None.
     """
-    InterPhour[:, DATA_HOURLY["error"]] = np.choose(
-        np.argmin(np.isnan(error_inputs), axis=1), error_inputs.T
+    InterPhour[:, DATA_HOURLY["error"]] = _first_available(
+        error_inputs, input_sources.get("error_inputs"), used_hours
     )
 
-    InterPhour[:, DATA_HOURLY["temp"]] = np.choose(
-        np.argmin(np.isnan(temperature_inputs), axis=1), temperature_inputs.T
+    InterPhour[:, DATA_HOURLY["temp"]] = _first_available(
+        temperature_inputs, input_sources.get("temperature_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["temp"]] = clipLog(
         InterPhour[:, DATA_HOURLY["temp"]],
@@ -172,8 +206,8 @@ def _process_input_vars(
         "Temperature Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["dew"]] = np.choose(
-        np.argmin(np.isnan(dew_inputs), axis=1), dew_inputs.T
+    InterPhour[:, DATA_HOURLY["dew"]] = _first_available(
+        dew_inputs, input_sources.get("dew_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["dew"]] = clipLog(
         InterPhour[:, DATA_HOURLY["dew"]],
@@ -182,8 +216,8 @@ def _process_input_vars(
         "Dew Point Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["humidity"]] = np.choose(
-        np.argmin(np.isnan(humidity_inputs), axis=1), humidity_inputs.T
+    InterPhour[:, DATA_HOURLY["humidity"]] = _first_available(
+        humidity_inputs, input_sources.get("humidity_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["humidity"]] = (
         InterPhour[:, DATA_HOURLY["humidity"]] * humidUnit
@@ -195,8 +229,8 @@ def _process_input_vars(
         "Humidity Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["pressure"]] = np.choose(
-        np.argmin(np.isnan(pressure_inputs), axis=1), pressure_inputs.T
+    InterPhour[:, DATA_HOURLY["pressure"]] = _first_available(
+        pressure_inputs, input_sources.get("pressure_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["pressure"]] = clipLog(
         InterPhour[:, DATA_HOURLY["pressure"]],
@@ -205,8 +239,8 @@ def _process_input_vars(
         "Pressure Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["wind"]] = np.choose(
-        np.argmin(np.isnan(wind_inputs), axis=1), wind_inputs.T
+    InterPhour[:, DATA_HOURLY["wind"]] = _first_available(
+        wind_inputs, input_sources.get("wind_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["wind"]] = clipLog(
         InterPhour[:, DATA_HOURLY["wind"]],
@@ -215,8 +249,8 @@ def _process_input_vars(
         "Wind Speed Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["gust"]] = np.choose(
-        np.argmin(np.isnan(gust_inputs), axis=1), gust_inputs.T
+    InterPhour[:, DATA_HOURLY["gust"]] = _first_available(
+        gust_inputs, input_sources.get("gust_inputs"), used_hours
     )
     # If gust is still NaN, fall back to wind speed
     gust_nan_mask = np.isnan(InterPhour[:, DATA_HOURLY["gust"]])
@@ -230,15 +264,15 @@ def _process_input_vars(
         "Wind Gust Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["bearing"]] = np.choose(
-        np.argmin(np.isnan(bearing_inputs), axis=1), bearing_inputs.T
+    InterPhour[:, DATA_HOURLY["bearing"]] = _first_available(
+        bearing_inputs, input_sources.get("bearing_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["bearing"]] = np.mod(
         InterPhour[:, DATA_HOURLY["bearing"]], 360
     )
 
-    InterPhour[:, DATA_HOURLY["cloud"]] = np.choose(
-        np.argmin(np.isnan(cloud_inputs), axis=1), cloud_inputs.T
+    InterPhour[:, DATA_HOURLY["cloud"]] = _first_available(
+        cloud_inputs, input_sources.get("cloud_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["cloud"]] = clipLog(
         InterPhour[:, DATA_HOURLY["cloud"]],
@@ -247,8 +281,8 @@ def _process_input_vars(
         "Cloud Cover Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["uv"]] = np.choose(
-        np.argmin(np.isnan(uv_inputs), axis=1), uv_inputs.T
+    InterPhour[:, DATA_HOURLY["uv"]] = _first_available(
+        uv_inputs, input_sources.get("uv_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["uv"]] = clipLog(
         InterPhour[:, DATA_HOURLY["uv"]],
@@ -258,13 +292,13 @@ def _process_input_vars(
     )
 
     InterPhour[:, DATA_HOURLY["vis"]] = np.clip(
-        np.choose(np.argmin(np.isnan(vis_inputs), axis=1), vis_inputs.T),
+        _first_available(vis_inputs, input_sources.get("vis_inputs"), used_hours),
         CLIP_VIS["min"],
         CLIP_VIS["max"],
     )
 
-    InterPhour[:, DATA_HOURLY["ozone"]] = np.choose(
-        np.argmin(np.isnan(ozone_inputs), axis=1), ozone_inputs.T
+    InterPhour[:, DATA_HOURLY["ozone"]] = _first_available(
+        ozone_inputs, input_sources.get("ozone_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["ozone"]] = clipLog(
         InterPhour[:, DATA_HOURLY["ozone"]],
@@ -273,8 +307,8 @@ def _process_input_vars(
         "Ozone Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["smoke"]] = np.choose(
-        np.argmin(np.isnan(smoke_inputs), axis=1), smoke_inputs.T
+    InterPhour[:, DATA_HOURLY["smoke"]] = _first_available(
+        smoke_inputs, input_sources.get("smoke_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["smoke"]] = clipLog(
         InterPhour[:, DATA_HOURLY["smoke"]],
@@ -283,41 +317,48 @@ def _process_input_vars(
         "Air quality Hour",
     )
 
-    InterPhour[:, DATA_HOURLY["accum"]] = np.choose(
-        np.argmin(np.isnan(accum_inputs), axis=1), accum_inputs.T
+    InterPhour[:, DATA_HOURLY["accum"]] = _first_available(
+        accum_inputs, input_sources.get("accum_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["accum"]] = zero_small_values(
         InterPhour[:, DATA_HOURLY["accum"]], threshold=PRECIP_ACCUM_NOISE_THRESHOLD
     )
-    InterPhour[:, DATA_HOURLY["storm_dist"]] = np.choose(
-        np.argmin(np.isnan(nearstorm_inputs["dist"]), axis=1),
-        nearstorm_inputs["dist"].T,
+    InterPhour[:, DATA_HOURLY["storm_dist"]] = _first_available(
+        nearstorm_inputs["dist"], input_sources.get("nearstorm_dist"), used_hours
     )
-    InterPhour[:, DATA_HOURLY["storm_dir"]] = np.choose(
-        np.argmin(np.isnan(nearstorm_inputs["dir"]), axis=1),
-        nearstorm_inputs["dir"].T,
+    InterPhour[:, DATA_HOURLY["storm_dir"]] = _first_available(
+        nearstorm_inputs["dir"], input_sources.get("nearstorm_dir"), used_hours
     )
-    InterPhour[:, DATA_HOURLY["fire"]] = np.choose(
-        np.argmin(np.isnan(fire_inputs), axis=1), fire_inputs.T
+    InterPhour[:, DATA_HOURLY["fire"]] = _first_available(
+        fire_inputs, input_sources.get("fire_inputs"), used_hours
     )
-    InterPhour[:, DATA_HOURLY["fire"]] = np.clip(
-        InterPhour[:, DATA_HOURLY["fire"]], CLIP_FIRE["min"], CLIP_FIRE["max"]
+    InterPhour[:, DATA_HOURLY["fire"]] = clipLog(
+        InterPhour[:, DATA_HOURLY["fire"]],
+        CLIP_FIRE["min"],
+        CLIP_FIRE["max"],
+        "Fire Index Hour",
     )
-    InterPhour[:, DATA_HOURLY["solar"]] = np.choose(
-        np.argmin(np.isnan(solar_inputs), axis=1), solar_inputs.T
+    InterPhour[:, DATA_HOURLY["solar"]] = _first_available(
+        solar_inputs, input_sources.get("solar_inputs"), used_hours
     )
     # Clip solar to var range
-    InterPhour[:, DATA_HOURLY["solar"]] = np.clip(
-        InterPhour[:, DATA_HOURLY["solar"]], CLIP_SOLAR["min"], CLIP_SOLAR["max"]
+    InterPhour[:, DATA_HOURLY["solar"]] = clipLog(
+        InterPhour[:, DATA_HOURLY["solar"]],
+        CLIP_SOLAR["min"],
+        CLIP_SOLAR["max"],
+        "Solar Hour",
     )
-    InterPhour[:, DATA_HOURLY["cape"]] = np.choose(
-        np.argmin(np.isnan(cape_inputs), axis=1), cape_inputs.T
+    InterPhour[:, DATA_HOURLY["cape"]] = _first_available(
+        cape_inputs, input_sources.get("cape_inputs"), used_hours
     )
-    InterPhour[:, DATA_HOURLY["cape"]] = np.clip(
-        InterPhour[:, DATA_HOURLY["cape"]], CLIP_CAPE["min"], CLIP_CAPE["max"]
+    InterPhour[:, DATA_HOURLY["cape"]] = clipLog(
+        InterPhour[:, DATA_HOURLY["cape"]],
+        CLIP_CAPE["min"],
+        CLIP_CAPE["max"],
+        "CAPE Hour",
     )
-    InterPhour[:, DATA_HOURLY["feels_like"]] = np.choose(
-        np.argmin(np.isnan(feels_like_inputs), axis=1), feels_like_inputs.T
+    InterPhour[:, DATA_HOURLY["feels_like"]] = _first_available(
+        feels_like_inputs, input_sources.get("feels_like_inputs"), used_hours
     )
     InterPhour[:, DATA_HOURLY["feels_like"]] = np.clip(
         InterPhour[:, DATA_HOURLY["feels_like"]],
@@ -326,15 +367,15 @@ def _process_input_vars(
     )
 
     if station_pressure_inputs is not None:
-        InterPhour[:, DATA_HOURLY["station_pressure"]] = np.choose(
-            np.argmin(np.isnan(station_pressure_inputs), axis=1),
-            station_pressure_inputs.T,
+        InterPhour[:, DATA_HOURLY["station_pressure"]] = _first_available(
+            station_pressure_inputs,
+            input_sources.get("station_pressure_inputs"),
+            used_hours,
         )
 
     if lifted_index_inputs is not None:
-        InterPhour[:, DATA_HOURLY["lifted_index"]] = np.choose(
-            np.argmin(np.isnan(lifted_index_inputs), axis=1),
-            lifted_index_inputs.T,
+        InterPhour[:, DATA_HOURLY["lifted_index"]] = _first_available(
+            lifted_index_inputs, input_sources.get("lifted_index_inputs"), used_hours
         )
 
         InterPhour[:, DATA_HOURLY["lifted_index"]] = clipLog(
@@ -345,9 +386,10 @@ def _process_input_vars(
         )
 
     if vertical_velocity_inputs is not None:
-        InterPhour[:, DATA_HOURLY["vertical_velocity"]] = np.choose(
-            np.argmin(np.isnan(vertical_velocity_inputs), axis=1),
-            vertical_velocity_inputs.T,
+        InterPhour[:, DATA_HOURLY["vertical_velocity"]] = _first_available(
+            vertical_velocity_inputs,
+            input_sources.get("vertical_velocity_inputs"),
+            used_hours,
         )
 
         InterPhour[:, DATA_HOURLY["vertical_velocity"]] = clipLog(
@@ -358,9 +400,10 @@ def _process_input_vars(
         )
 
     if convective_inhibition_inputs is not None:
-        InterPhour[:, DATA_HOURLY["convective_inhibition"]] = np.choose(
-            np.argmin(np.isnan(convective_inhibition_inputs), axis=1),
-            convective_inhibition_inputs.T,
+        InterPhour[:, DATA_HOURLY["convective_inhibition"]] = _first_available(
+            convective_inhibition_inputs,
+            input_sources.get("convective_inhibition_inputs"),
+            used_hours,
         )
 
         # Use np.clip instead of clipLog to prevent -999 for values above 0
@@ -371,9 +414,8 @@ def _process_input_vars(
         )
 
     if k_index_inputs is not None:
-        InterPhour[:, DATA_HOURLY["k_index"]] = np.choose(
-            np.argmin(np.isnan(k_index_inputs), axis=1),
-            k_index_inputs.T,
+        InterPhour[:, DATA_HOURLY["k_index"]] = _first_available(
+            k_index_inputs, input_sources.get("k_index_inputs"), used_hours
         )
 
         InterPhour[:, DATA_HOURLY["k_index"]] = clipLog(
@@ -384,12 +426,45 @@ def _process_input_vars(
         )
 
 
+def _mixed_ensemble_shares(InterPhour, ensemble_precip_rates):
+    """The rows of mixed GEPS and REPS hours, and each one's share of the hour's
+    precipitation by type, from that model's type mean rates.
+
+    ``ensemble_precip_rates`` is (hours, 4) in ENSEMBLE_COMPONENT_TYPES order
+    (snow, ice pellets, freezing rain, rain), NaN where the hour's intensity came
+    from another model (``prepare_data_inputs``). Rain at or below
+    TEMP_THRESHOLD_SNOW_C counts as freezing rain, as in rain-typed hours. The
+    shares are keyed "rain", "snow", "ice" (ice pellets plus freezing rain, the
+    ice accumulation) and "freezing_rain".
+    """
+    if ensemble_precip_rates is None:
+        return np.empty(0, dtype=int), {}
+    total_rate = ensemble_precip_rates.sum(axis=1)
+    rows = np.flatnonzero(
+        (InterPhour[:, DATA_HOURLY["type"]] == PRECIP_IDX["mixed"]) & (total_rate > 0)
+    )
+    snow, ice_pellets, freezing_rain, rain = (
+        ensemble_precip_rates[rows] / total_rate[rows, np.newaxis]
+    ).T
+    freezing = InterPhour[rows, DATA_HOURLY["temp"]] <= TEMP_THRESHOLD_SNOW_C
+    freezing_rain = np.where(freezing, freezing_rain + rain, freezing_rain)
+    rain = np.where(freezing, 0.0, rain)
+    return rows, {
+        "rain": rain,
+        "snow": snow,
+        "ice": ice_pellets + freezing_rain,
+        "freezing_rain": freezing_rain,
+    }
+
+
 def _calculate_derived_metrics(
     InterPhour,
     hourlyDayIndex,
     baseTimeOffset,
     timeMachine,
     urma_hour_mask=None,
+    currentHourOffset=None,
+    ensemble_precip_rates=None,
 ):
     """
     Calculate derived metrics like apparent temperature and accumulation.
@@ -397,8 +472,14 @@ def _calculate_derived_metrics(
     Args:
         InterPhour: Hourly interpolated data.
         hourlyDayIndex: Hourly day index.
-        baseTimeOffset: Base time offset.
+        baseTimeOffset: First hour row returned; precipitation before it is zeroed.
         timeMachine: Whether this is a time machine request.
+        urma_hour_mask: Hours where URMA supplied the temperature, humidity or wind.
+        currentHourOffset: Hour row of the requested time, where the day-zero
+            (currentDay*) totals stop; defaults to baseTimeOffset. A future day
+            starts its rows at midnight but totals up to the requested hour.
+        ensemble_precip_rates: (hours, 4) GEPS/REPS type mean rates for the
+            hours they supplied, to split mixed hours (_mixed_ensemble_shares).
 
     Returns:
         Tuple containing day zero rain, snow, and ice accumulation.
@@ -420,19 +501,19 @@ def _calculate_derived_metrics(
         InterPhour[:, DATA_HOURLY["wind"]],
     )
 
-    # Apply temperature-based fallback for precipitation type when type is "none" but intensity exists
-    # This handles cases where WMO codes are unmapped or missing
+    # Hours with intensity but no type (unmapped or missing WMO codes, or a
+    # model without a type) are rain or snow by 2 m wet bulb; sleet and freezing
+    # rain are left to the models that forecast them (wet_bulb_snow_mask).
     mask = (InterPhour[:, DATA_HOURLY["type"]] == PRECIP_IDX["none"]) & (
         InterPhour[:, DATA_HOURLY["intensity"]] > 0
     )
-    InterPhour[:, DATA_HOURLY["type"]][mask] = np.where(
-        InterPhour[:, DATA_HOURLY["temp"]][mask] >= TEMP_THRESHOLD_RAIN_C,
-        PRECIP_IDX["rain"],
-        np.where(
-            InterPhour[:, DATA_HOURLY["temp"]][mask] <= TEMP_THRESHOLD_SNOW_C,
-            PRECIP_IDX["snow"],
-            PRECIP_IDX["sleet"],
+    InterPhour[mask, DATA_HOURLY["type"]] = np.where(
+        wet_bulb_snow_mask(
+            InterPhour[mask, DATA_HOURLY["temp"]],
+            InterPhour[mask, DATA_HOURLY["dew"]],
         ),
+        PRECIP_IDX["snow"],
+        PRECIP_IDX["rain"],
     )
 
     # Convert rain to ice (freezing rain) when temperature is at or below -1°C
@@ -461,22 +542,39 @@ def _calculate_derived_metrics(
         snow_mm_values = estimate_snow_height(liquid_mm, temp_c, wind_mps)
         InterPhour[snow_indices, DATA_HOURLY["snow"]] = snow_mm_values
 
-    InterPhour[
-        (
-            (InterPhour[:, DATA_HOURLY["type"]] == 2)
-            | (InterPhour[:, DATA_HOURLY["type"]] == 3)
-        ),
-        DATA_HOURLY["ice"],
-    ] = (
-        InterPhour[
-            (
-                (InterPhour[:, DATA_HOURLY["type"]] == 2)
-                | (InterPhour[:, DATA_HOURLY["type"]] == 3)
-            ),
-            DATA_HOURLY["accum"],
-        ]
-        * 1
+    # Mixed hours without type rates to split by count as ice with sleet and
+    # freezing rain rather than being dropped
+    ice_type_mask = np.isin(
+        InterPhour[:, DATA_HOURLY["type"]],
+        (PRECIP_IDX["ice"], PRECIP_IDX["sleet"], PRECIP_IDX["mixed"]),
     )
+    InterPhour[ice_type_mask, DATA_HOURLY["ice"]] = InterPhour[
+        ice_type_mask, DATA_HOURLY["accum"]
+    ]
+
+    # GEPS and REPS hours whose members split between types arrive as mixed with
+    # one accumulation; it is shared between rain, snow and ice by the model's
+    # type means. The hour keeps the "mixed" label.
+    mixed_rows, mixed_shares = _mixed_ensemble_shares(InterPhour, ensemble_precip_rates)
+    InterPhour[:, DATA_HOURLY["mixed_freezing_rain"]] = 0
+    if mixed_rows.size > 0:
+        mixed_accum = InterPhour[mixed_rows, DATA_HOURLY["accum"]]
+        InterPhour[mixed_rows, DATA_HOURLY["rain"]] = mixed_accum * mixed_shares["rain"]
+        # Only rows with a snow share get a snow depth: the density estimate is
+        # NaN when temperature or wind is missing, which would turn a zero share
+        # into NaN snow in the hourly and daily totals.
+        has_snow = mixed_shares["snow"] > 0
+        if np.any(has_snow):
+            snow_rows = mixed_rows[has_snow]
+            InterPhour[snow_rows, DATA_HOURLY["snow"]] = estimate_snow_height(
+                mixed_accum[has_snow] * mixed_shares["snow"][has_snow],
+                InterPhour[snow_rows, DATA_HOURLY["temp"]],
+                InterPhour[snow_rows, DATA_HOURLY["wind"]],
+            )
+        InterPhour[mixed_rows, DATA_HOURLY["ice"]] = mixed_accum * mixed_shares["ice"]
+        InterPhour[mixed_rows, DATA_HOURLY["mixed_freezing_rain"]] = (
+            mixed_accum * mixed_shares["freezing_rain"]
+        )
 
     InterPhour[:, DATA_HOURLY["intensity"]] = np.maximum(
         InterPhour[:, DATA_HOURLY["intensity"]], 0
@@ -493,20 +591,23 @@ def _calculate_derived_metrics(
         missing_intensity_mask, DATA_HOURLY["accum"]
     ]
 
+    if currentHourOffset is None:
+        currentHourOffset = baseTimeOffset
+
     dayZeroPrepRain = InterPhour[:, DATA_HOURLY["rain"]].copy()
     dayZeroPrepRain[hourlyDayIndex != 0] = 0
     if not timeMachine:
-        dayZeroPrepRain[int(baseTimeOffset) :] = 0
+        dayZeroPrepRain[int(currentHourOffset) :] = 0
 
     dayZeroPrepSnow = InterPhour[:, DATA_HOURLY["snow"]].copy()
     dayZeroPrepSnow[hourlyDayIndex != 0] = 0
     if not timeMachine:
-        dayZeroPrepSnow[int(baseTimeOffset) :] = 0
+        dayZeroPrepSnow[int(currentHourOffset) :] = 0
 
     dayZeroPrepSleet = InterPhour[:, DATA_HOURLY["ice"]].copy()
     dayZeroPrepSleet[hourlyDayIndex != 0] = 0
     if not timeMachine:
-        dayZeroPrepSleet[int(baseTimeOffset) :] = 0
+        dayZeroPrepSleet[int(currentHourOffset) :] = 0
 
     dayZeroRain = dayZeroPrepRain.sum()
     dayZeroSnow = dayZeroPrepSnow.sum()
@@ -518,6 +619,7 @@ def _calculate_derived_metrics(
         InterPhour[0 : int(baseTimeOffset), DATA_HOURLY["rain"]] = 0
         InterPhour[0 : int(baseTimeOffset), DATA_HOURLY["snow"]] = 0
         InterPhour[0 : int(baseTimeOffset), DATA_HOURLY["ice"]] = 0
+        InterPhour[0 : int(baseTimeOffset), DATA_HOURLY["mixed_freezing_rain"]] = 0
         InterPhour[0 : int(baseTimeOffset), DATA_HOURLY["prob"]] = 0
 
     InterPhour[:, DATA_HOURLY["rain_intensity"]] = 0
@@ -534,12 +636,27 @@ def _calculate_derived_metrics(
         InterPhour[snow_mask, DATA_HOURLY["intensity"]] * 10
     )
 
-    sleet_mask = (InterPhour[:, DATA_HOURLY["type"]] == PRECIP_IDX["ice"]) | (
-        InterPhour[:, DATA_HOURLY["type"]] == PRECIP_IDX["sleet"]
+    sleet_mask = np.isin(
+        InterPhour[:, DATA_HOURLY["type"]],
+        (PRECIP_IDX["ice"], PRECIP_IDX["sleet"], PRECIP_IDX["mixed"]),
     )
     InterPhour[sleet_mask, DATA_HOURLY["ice_intensity"]] = InterPhour[
         sleet_mask, DATA_HOURLY["intensity"]
     ]
+
+    # Mixed GEPS/REPS hours share their intensity like their accumulation; snow
+    # intensity is liquid x 10 as above
+    if mixed_rows.size > 0:
+        mixed_intensity = InterPhour[mixed_rows, DATA_HOURLY["intensity"]]
+        InterPhour[mixed_rows, DATA_HOURLY["rain_intensity"]] = (
+            mixed_intensity * mixed_shares["rain"]
+        )
+        InterPhour[mixed_rows, DATA_HOURLY["snow_intensity"]] = (
+            mixed_intensity * mixed_shares["snow"] * 10
+        )
+        InterPhour[mixed_rows, DATA_HOURLY["ice_intensity"]] = (
+            mixed_intensity * mixed_shares["ice"]
+        )
 
     return dayZeroRain, dayZeroSnow, dayZeroIce
 
@@ -768,6 +885,11 @@ def build_hourly_block(
     inc_airqualitydetails: int = 0,
     minute_presence: dict | None = None,
     urma_hour_mask: np.ndarray | None = None,
+    display_hours: range | None = None,
+    currentHourOffset: float | None = None,
+    input_sources: dict | None = None,
+    used_hours: np.ndarray | None = None,
+    ensemble_precip_rates: np.ndarray | None = None,
 ):
     """
     Build hourly output objects and summary text/icon lists.
@@ -825,10 +947,24 @@ def build_hourly_block(
         cape_inputs: CAPE inputs.
         error_inputs: Error inputs.
         version: API version.
+        display_hours: Hours (indices) to build response objects for; None
+            builds all. See ``build_hourly_objects``.
+        currentHourOffset: Hour row of the requested time when it differs from
+            baseTimeOffset (a future day); see ``_calculate_derived_metrics``.
+        input_sources: Each input stack's column sources, from
+            ``prepare_data_inputs``.
+        used_hours: (hours, USED_SOURCE_KEYS) bool mask; each hour's selected
+            source is marked in it for flags.sources. None (version 1, or no
+            flags) skips that.
+        ensemble_precip_rates: GEPS/REPS type mean rates of the hours they
+            supplied, which split their mixed hours (``prepare_data_inputs``).
 
     Returns:
         Tuple containing hourly lists and arrays.
     """
+
+    if input_sources is None:
+        input_sources = {}
 
     _calculate_intensity_prob(
         hour_array_grib,
@@ -836,6 +972,8 @@ def build_hourly_block(
         prcipType_inputs,
         prcipIntensity_inputs,
         prcipProbability_inputs,
+        input_sources,
+        used_hours,
     )
 
     _process_input_vars(
@@ -865,10 +1003,13 @@ def build_hourly_block(
         vertical_velocity_inputs,
         convective_inhibition_inputs,
         k_index_inputs,
+        input_sources,
+        used_hours,
     )
 
-    # Populate AQ columns from aq_inputs (version >= 2 only)
-    if aq_inputs is not None:
+    # Populate AQ columns from aq_inputs. Only version 2 responses return these
+    # columns or the AQI, which costs about 0.8 ms per request here.
+    if aq_inputs is not None and version >= 2:
         try:
             num_rows = InterPhour.shape[0]
 
@@ -889,15 +1030,17 @@ def build_hourly_block(
             _fill_aq_col("co", "co", CLIP_CO_PPB["min"], CLIP_CO_PPB["max"])
 
             # Compute AQI from pollutant concentrations
-            aqi_arr = compute_aqi_array(
-                unit_system=aqiSystem if aqiSystem is not None else unitSystem,
-                pm25=InterPhour[:, DATA_HOURLY["pm25"]],
-                pm10=InterPhour[:, DATA_HOURLY["pm10"]],
-                o3=InterPhour[:, DATA_HOURLY["o3"]],
-                no2=InterPhour[:, DATA_HOURLY["no2"]],
-                so2=InterPhour[:, DATA_HOURLY["so2"]],
-                co=InterPhour[:, DATA_HOURLY["co"]],
+            aqi_series = {
+                pollutant: InterPhour[:, DATA_HOURLY[pollutant]]
+                for pollutant in ("pm25", "pm10", "o3", "no2", "so2", "co")
+            }
+            aqi_arr = compute_aqi_with_lead_in(
+                aqiSystem if aqiSystem is not None else unitSystem,
+                aq_inputs.get("lead_in"),
+                **aqi_series,
             )
+            # The current section reuses this when its concentrations match.
+            aq_inputs["hourly_aqi"] = (aqi_arr, aqi_series)
             # Israel AQI has a scale of -400 to 100, so we need to clip it differently than the standard AQI scale of 0-500.
             if aqiSystem == "il":
                 InterPhour[:, DATA_HOURLY["aqi"]] = np.clip(
@@ -917,6 +1060,8 @@ def build_hourly_block(
         baseTimeOffset,
         timeMachine,
         urma_hour_mask,
+        currentHourOffset,
+        ensemble_precip_rates,
     )
 
     # Mark hours as mixed when all component types are present for that hour.
@@ -937,7 +1082,9 @@ def build_hourly_block(
     # minute-derived detection for that hour (more accurate for short bursts).
     if minute_presence is not None:
         try:
-            idx = int(baseTimeOffset)
+            idx = int(
+                baseTimeOffset if currentHourOffset is None else currentHourOffset
+            )
             if (
                 0 <= idx < InterPhour.shape[0]
                 and minute_presence.get("has_rain", False)
@@ -1011,6 +1158,7 @@ def build_hourly_block(
         extraVars=extraVars,
         version=version,
         inc_airqualitydetails=inc_airqualitydetails,
+        display_hours=display_hours,
     )
 
     return (
@@ -1026,6 +1174,90 @@ def build_hourly_block(
         PTextHour,
         InterPhour,
     )
+
+
+# The per-hour objects, in response order: (key, InterPhour column). Reading ~60
+# values through itemgetter and dict(zip) is cheaper than a dict literal that
+# indexes each one. Keys that aren't a plain column read (time,
+# summary, icon, precipType, precipAccumulation) are placeholders here, set in
+# build_hourly_objects, so that the key order stays the response's.
+_HOUR_SI_FIELDS = (
+    ("time", DATA_HOURLY["time"]),
+    ("temperature", DATA_HOURLY["temp"]),
+    ("dewPoint", DATA_HOURLY["dew"]),
+    ("humidity", DATA_HOURLY["humidity"]),
+    ("windSpeed", DATA_HOURLY["wind"]),
+    ("visibility", DATA_HOURLY["vis"]),
+    ("cloudCover", DATA_HOURLY["cloud"]),
+    ("smoke", DATA_HOURLY["smoke"]),
+    ("precipType", DATA_HOURLY["type"]),
+    ("precipProbability", DATA_HOURLY["prob"]),
+    ("cape", DATA_HOURLY["cape"]),
+    ("liquidAccumulation", DATA_HOURLY["rain"]),
+    ("snowAccumulation", DATA_HOURLY["snow"]),
+    ("iceAccumulation", DATA_HOURLY["ice"]),
+    ("rainIntensity", DATA_HOURLY["rain_intensity"]),
+    ("snowIntensity", DATA_HOURLY["snow_intensity"]),
+    ("iceIntensity", DATA_HOURLY["ice_intensity"]),
+    ("precipIntensity", DATA_HOURLY["intensity"]),
+    ("precipIntensityError", DATA_HOURLY["error"]),
+    ("liftedIndex", DATA_HOURLY["lifted_index"]),
+    ("verticalVelocity", DATA_HOURLY["vertical_velocity"]),
+    ("convectiveInhibition", DATA_HOURLY["convective_inhibition"]),
+    ("kIndex", DATA_HOURLY["k_index"]),
+)
+_HOUR_DISPLAY_FIELDS = (
+    ("time", DATA_HOURLY["time"]),
+    ("summary", DATA_HOURLY["time"]),
+    ("icon", DATA_HOURLY["time"]),
+    ("precipIntensity", DATA_HOURLY["intensity"]),
+    ("precipProbability", DATA_HOURLY["prob"]),
+    ("precipIntensityError", DATA_HOURLY["error"]),
+    ("precipAccumulation", DATA_HOURLY["rain"]),
+    ("precipType", DATA_HOURLY["type"]),
+    ("rainIntensity", DATA_HOURLY["rain_intensity"]),
+    ("snowIntensity", DATA_HOURLY["snow_intensity"]),
+    ("iceIntensity", DATA_HOURLY["ice_intensity"]),
+    ("temperature", DATA_HOURLY["temp"]),
+    ("apparentTemperature", DATA_HOURLY["apparent"]),
+    ("dewPoint", DATA_HOURLY["dew"]),
+    ("humidity", DATA_HOURLY["humidity"]),
+    ("pressure", DATA_HOURLY["pressure"]),
+    ("windSpeed", DATA_HOURLY["wind"]),
+    ("windGust", DATA_HOURLY["gust"]),
+    ("windBearing", DATA_HOURLY["bearing"]),
+    ("cloudCover", DATA_HOURLY["cloud"]),
+    ("uvIndex", DATA_HOURLY["uv"]),
+    ("visibility", DATA_HOURLY["vis"]),
+    ("ozone", DATA_HOURLY["ozone"]),
+    ("smoke", DATA_HOURLY["smoke"]),
+    ("liquidAccumulation", DATA_HOURLY["rain"]),
+    ("snowAccumulation", DATA_HOURLY["snow"]),
+    ("iceAccumulation", DATA_HOURLY["ice"]),
+    ("nearestStormDistance", DATA_HOURLY["storm_dist"]),
+    ("nearestStormBearing", DATA_HOURLY["storm_dir"]),
+    ("fireIndex", DATA_HOURLY["fire"]),
+    ("feelsLike", DATA_HOURLY["feels_like"]),
+    ("solar", DATA_HOURLY["solar"]),
+    ("cape", DATA_HOURLY["cape"]),
+    ("liftedIndex", DATA_HOURLY["lifted_index"]),
+    ("verticalVelocity", DATA_HOURLY["vertical_velocity"]),
+    ("convectiveInhibition", DATA_HOURLY["convective_inhibition"]),
+    ("kIndex", DATA_HOURLY["k_index"]),
+)
+# Display fields returned as whole numbers
+_HOUR_DISPLAY_INT_FIELDS = (
+    ("windBearing", DATA_HOURLY["bearing"]),
+    ("nearestStormBearing", DATA_HOURLY["storm_dir"]),
+    ("cape", DATA_HOURLY["cape"]),
+    ("liftedIndex", DATA_HOURLY["lifted_index"]),
+    ("convectiveInhibition", DATA_HOURLY["convective_inhibition"]),
+    ("kIndex", DATA_HOURLY["k_index"]),
+)
+_HOUR_SI_KEYS = tuple(key for key, _ in _HOUR_SI_FIELDS)
+_hour_si_values = itemgetter(*(column for _, column in _HOUR_SI_FIELDS))
+_HOUR_DISPLAY_KEYS = tuple(key for key, _ in _HOUR_DISPLAY_FIELDS)
+_hour_display_values = itemgetter(*(column for _, column in _HOUR_DISPLAY_FIELDS))
 
 
 def build_hourly_objects(
@@ -1046,6 +1278,7 @@ def build_hourly_objects(
     extraVars,
     version,
     inc_airqualitydetails: int = 0,
+    display_hours: range | None = None,
 ):
     """
     Create hourly response objects and associated summary/icon lists.
@@ -1066,60 +1299,58 @@ def build_hourly_objects(
         tmExtra: Extra time machine parameters.
         extraVars: Extra variables.
         version: API version.
+        display_hours: Hours (indices) whose response objects, SI objects, text
+            and icon are built; None builds every hour.
 
     Returns:
-        Tuple containing hour lists and icon/text lists.
+        Tuple containing hour lists and icon/text lists. hourList and hourList_si
+        hold None for hours outside ``display_hours``; the icon/text lists hold
+        only the hours that were built.
     """
-    hourList = []
-    hourList_si = []
+    n_hours = len(hour_array_grib)
+    built_hours = (
+        range(n_hours)
+        if display_hours is None
+        else range(max(display_hours.start, 0), min(display_hours.stop, n_hours))
+    )
+    hourList = [None] * n_hours
+    hourList_si = [None] * n_hours
     hourIconList = []
     hourTextList = []
+    if not built_hours:
+        return hourList, hourList_si, hourIconList, hourTextList
 
-    for idx in range(len(hour_array_grib)):
-        if hour_array_grib[idx] < InterSday[hourlyDayIndex[idx], DATA_DAY["sunrise"]]:
-            isDay = False
-        elif (
-            hour_array_grib[idx] >= InterSday[hourlyDayIndex[idx], DATA_DAY["sunrise"]]
-            and hour_array_grib[idx]
-            <= InterSday[hourlyDayIndex[idx], DATA_DAY["sunset"]]
-        ):
-            isDay = True
-        else:
-            isDay = False
-
-        accum_display = (
-            hourly_display[idx, DATA_HOURLY["rain"]]
-            + hourly_display[idx, DATA_HOURLY["snow"]]
-            + hourly_display[idx, DATA_HOURLY["ice"]]
-        )
-
-        hourItem_si = {
-            "time": int(hour_array_grib[idx]),
-            "temperature": InterPhour[idx, DATA_HOURLY["temp"]],
-            "dewPoint": InterPhour[idx, DATA_HOURLY["dew"]],
-            "humidity": InterPhour[idx, DATA_HOURLY["humidity"]],
-            "windSpeed": InterPhour[idx, DATA_HOURLY["wind"]],
-            "visibility": InterPhour[idx, DATA_HOURLY["vis"]],
-            "cloudCover": InterPhour[idx, DATA_HOURLY["cloud"]],
-            "smoke": InterPhour[idx, DATA_HOURLY["smoke"]],
-            "precipType": PTypeHour[idx],
-            "precipProbability": InterPhour[idx, DATA_HOURLY["prob"]],
-            "cape": InterPhour[idx, DATA_HOURLY["cape"]],
-            "liquidAccumulation": InterPhour[idx, DATA_HOURLY["rain"]],
-            "snowAccumulation": InterPhour[idx, DATA_HOURLY["snow"]],
-            "iceAccumulation": InterPhour[idx, DATA_HOURLY["ice"]],
-            "rainIntensity": InterPhour[idx, DATA_HOURLY["rain_intensity"]],
-            "snowIntensity": InterPhour[idx, DATA_HOURLY["snow_intensity"]],
-            "iceIntensity": InterPhour[idx, DATA_HOURLY["ice_intensity"]],
-            "precipIntensity": InterPhour[idx, DATA_HOURLY["intensity"]],
-            "precipIntensityError": InterPhour[idx, DATA_HOURLY["error"]],
-            "liftedIndex": InterPhour[idx, DATA_HOURLY["lifted_index"]],
-            "verticalVelocity": InterPhour[idx, DATA_HOURLY["vertical_velocity"]],
-            "convectiveInhibition": (
-                InterPhour[idx, DATA_HOURLY["convective_inhibition"]]
-            ),
-            "kIndex": InterPhour[idx, DATA_HOURLY["k_index"]],
+    # Convert the returned rows to Python lists once: indexing 2-D arrays element
+    # by element (~70 scalars per hour) used to dominate this function. The values
+    # are the same, as Python floats rather than numpy scalars. The response
+    # objects, their text and icon are only built for the hours that are returned;
+    # the daily text reads the hourly matrix through HourColumns.
+    start, stop = built_hours.start, built_hours.stop
+    hour_times = hour_array_grib[start:stop].tolist()
+    si_rows = InterPhour[start:stop].tolist()
+    display_rows = hourly_display[start:stop].tolist()
+    day_of_hour = hourlyDayIndex[start:stop]
+    sunrise_by_hour = InterSday[day_of_hour, DATA_DAY["sunrise"]].tolist()
+    sunset_by_hour = InterSday[day_of_hour, DATA_DAY["sunset"]].tolist()
+    precip_types = PTypeHour[start:stop].tolist()
+    if version >= 2 and inc_airqualitydetails:
+        # numpy rounding (not Python's round) to match the previous output
+        aq_rounded = {
+            key: np.round(InterPhour[start:stop, DATA_HOURLY[key]], 1).tolist()
+            for key in ("pm25", "pm10", "o3", "no2", "so2", "co")
         }
+
+    for row, idx in enumerate(built_hours):
+        hour_time = hour_times[row]
+        si = si_rows[row]
+        disp = display_rows[row]
+        isDay = sunrise_by_hour[row] <= hour_time <= sunset_by_hour[row]
+        hour_time_int = int(hour_time) if not math.isnan(hour_time) else 0
+
+        hourItem_si = dict(zip(_HOUR_SI_KEYS, _hour_si_values(si)))
+        hourItem_si["time"] = hour_time_int
+        hourItem_si["precipType"] = precip_types[row]
+        hourList_si[idx] = hourItem_si
 
         if summaryText:
             hourText, hourIcon = calculate_text(hourItem_si, isDay, "hour", icon)
@@ -1130,103 +1361,45 @@ def build_hourly_objects(
                 is_day=isDay,
             )
 
-        hourItem = {
-            "time": int(hour_array_grib[idx])
-            if not np.isnan(hour_array_grib[idx])
-            else 0,
-            "summary": hourText,
-            "icon": hourIcon,
-            "precipIntensity": hourly_display[idx, DATA_HOURLY["intensity"]],
-            "precipProbability": hourly_display[idx, DATA_HOURLY["prob"]],
-            "precipIntensityError": hourly_display[idx, DATA_HOURLY["error"]],
-            "precipAccumulation": accum_display,
-            "precipType": PTypeHour[idx],
-            "rainIntensity": hourly_display[idx, DATA_HOURLY["rain_intensity"]],
-            "snowIntensity": hourly_display[idx, DATA_HOURLY["snow_intensity"]],
-            "iceIntensity": hourly_display[idx, DATA_HOURLY["ice_intensity"]],
-            "temperature": hourly_display[idx, DATA_HOURLY["temp"]],
-            "apparentTemperature": hourly_display[idx, DATA_HOURLY["apparent"]],
-            "dewPoint": hourly_display[idx, DATA_HOURLY["dew"]],
-            "humidity": hourly_display[idx, DATA_HOURLY["humidity"]],
-            "pressure": hourly_display[idx, DATA_HOURLY["pressure"]],
-            "windSpeed": hourly_display[idx, DATA_HOURLY["wind"]],
-            "windGust": hourly_display[idx, DATA_HOURLY["gust"]],
-            "windBearing": _safe_int(hourly_display[idx, DATA_HOURLY["bearing"]]),
-            "cloudCover": hourly_display[idx, DATA_HOURLY["cloud"]],
-            "uvIndex": hourly_display[idx, DATA_HOURLY["uv"]],
-            "visibility": hourly_display[idx, DATA_HOURLY["vis"]],
-            "ozone": hourly_display[idx, DATA_HOURLY["ozone"]],
-            "smoke": hourly_display[idx, DATA_HOURLY["smoke"]],
-            "liquidAccumulation": hourly_display[idx, DATA_HOURLY["rain"]],
-            "snowAccumulation": hourly_display[idx, DATA_HOURLY["snow"]],
-            "iceAccumulation": hourly_display[idx, DATA_HOURLY["ice"]],
-            "nearestStormDistance": hourly_display[idx, DATA_HOURLY["storm_dist"]],
-            "nearestStormBearing": _safe_int(
-                hourly_display[idx, DATA_HOURLY["storm_dir"]]
-            ),
-            "fireIndex": hourly_display[idx, DATA_HOURLY["fire"]],
-            "feelsLike": hourly_display[idx, DATA_HOURLY["feels_like"]],
-            "solar": hourly_display[idx, DATA_HOURLY["solar"]],
-            "cape": _safe_int(hourly_display[idx, DATA_HOURLY["cape"]]),
-            "liftedIndex": _safe_int(hourly_display[idx, DATA_HOURLY["lifted_index"]]),
-            "verticalVelocity": hourly_display[idx, DATA_HOURLY["vertical_velocity"]],
-            "convectiveInhibition": _safe_int(
-                hourly_display[idx, DATA_HOURLY["convective_inhibition"]]
-            ),
-            "kIndex": _safe_int(hourly_display[idx, DATA_HOURLY["k_index"]]),
-        }
+        hourItem = dict(zip(_HOUR_DISPLAY_KEYS, _hour_display_values(disp)))
+        hourItem["time"] = hour_time_int
+        hourItem["summary"] = hourText
+        hourItem["icon"] = hourIcon
+        hourItem["precipAccumulation"] = (
+            disp[DATA_HOURLY["rain"]]
+            + disp[DATA_HOURLY["snow"]]
+            + disp[DATA_HOURLY["ice"]]
+        )
+        hourItem["precipType"] = precip_types[row]
+        for key, column in _HOUR_DISPLAY_INT_FIELDS:
+            hourItem[key] = _safe_int(disp[column])
 
         if "stationPressure" in extraVars:
-            hourItem["stationPressure"] = hourly_display[
-                idx, DATA_HOURLY["station_pressure"]
-            ]
+            hourItem["stationPressure"] = disp[DATA_HOURLY["station_pressure"]]
 
         if version >= 2:
             # AQI is always included for v2+; detail pollutants gated on inc_airqualitydetails
-            aqi_val = InterPhour[idx, DATA_HOURLY["aqi"]]
+            aqi_val = si[DATA_HOURLY["aqi"]]
             hourItem["airQualityIndex"] = (
-                round(float(aqi_val)) if not np.isnan(aqi_val) else np.nan
+                round(aqi_val) if not math.isnan(aqi_val) else np.nan
             )
             if inc_airqualitydetails:
-                pm25_val = InterPhour[idx, DATA_HOURLY["pm25"]]
-                pm10_val = InterPhour[idx, DATA_HOURLY["pm10"]]
-                o3_val = InterPhour[idx, DATA_HOURLY["o3"]]
-                no2_val = InterPhour[idx, DATA_HOURLY["no2"]]
-                so2_val = InterPhour[idx, DATA_HOURLY["so2"]]
-                co_val = InterPhour[idx, DATA_HOURLY["co"]]
-                hourItem["pm25"] = (
-                    float(round(pm25_val, 1)) if not np.isnan(pm25_val) else np.nan
-                )
-                hourItem["pm10"] = (
-                    float(round(pm10_val, 1)) if not np.isnan(pm10_val) else np.nan
-                )
-                hourItem["ozoneConcentration"] = (
-                    float(round(o3_val, 1)) if not np.isnan(o3_val) else np.nan
-                )
-                hourItem["no2Concentration"] = (
-                    float(round(no2_val, 1)) if not np.isnan(no2_val) else np.nan
-                )
-                hourItem["so2Concentration"] = (
-                    float(round(so2_val, 1)) if not np.isnan(so2_val) else np.nan
-                )
-                hourItem["coConcentration"] = (
-                    float(round(co_val, 1)) if not np.isnan(co_val) else np.nan
-                )
+                hourItem["pm25"] = aq_rounded["pm25"][row]
+                hourItem["pm10"] = aq_rounded["pm10"][row]
+                hourItem["ozoneConcentration"] = aq_rounded["o3"][row]
+                hourItem["no2Concentration"] = aq_rounded["no2"][row]
+                hourItem["so2Concentration"] = aq_rounded["so2"][row]
+                hourItem["coConcentration"] = aq_rounded["co"][row]
 
         if version < 2:
             # Before version 2, apparentTemperature and feelsLike were the same
             hourItem["apparentTemperature"] = hourItem["feelsLike"]
 
-        if timeMachine and not summaryText:
-            hourItem["summary"] = hourText
-            hourItem["icon"] = hourIcon
-
         if timeMachine and not tmExtra:
             hourItem.pop("uvIndex", None)
             hourItem.pop("ozone", None)
 
-        hourList.append(hourItem)
-        hourList_si.append(hourItem_si)
+        hourList[idx] = hourItem
         hourIconList.append(hourIcon)
         hourTextList.append(hourItem["summary"])
 
