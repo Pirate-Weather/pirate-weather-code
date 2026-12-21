@@ -295,9 +295,12 @@ def main() -> None:
     if os.getenv("QUOTA_SYNC") == "1":
         # Kong's rate-limit counters, synced through the Postgres hub in a thread
         # of its own (API.quota_sync); a failure there never stops the store sync.
-        from API import quota_sync
+        try:
+            from API import quota_sync
 
-        quota_sync.start()
+            quota_sync.start()
+        except Exception:
+            logger.exception("Quota sync did not start; store sync continues")
     ready_file = os.path.join(BASE_DIR, READY_FILE)
     remote = open_remote(REMOTE_PATH, SAVE_TYPE)
     while True:

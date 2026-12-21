@@ -325,9 +325,12 @@ class QuotaSync:
 
 
 def _env_stores(valkey_module) -> list[Store]:
+    """The stores this pod manages. Shared stores (AWS) come first, so a cycle
+    pushes their counts before it pulls into the local store: the startup seed
+    then already includes them."""
     label = f"{os.getenv('QUOTA_STACK', 'local')}/{os.getenv('HOSTNAME', 'pod')}"
     local_url = os.getenv("QUOTA_LOCAL_URL", "redis://127.0.0.1:6379/0")
-    stores = [Store(valkey_module.Valkey.from_url(local_url, socket_timeout=10), label)]
+    stores = []
     aws_url = os.getenv("QUOTA_AWS_URL")
     if aws_url:
         stores.append(
@@ -338,6 +341,9 @@ def _env_stores(valkey_module) -> list[Store]:
                 locked=True,
             )
         )
+    stores.append(
+        Store(valkey_module.Valkey.from_url(local_url, socket_timeout=10), label)
+    )
     return stores
 
 
@@ -362,9 +368,15 @@ def _env_hub() -> Hub:
 
 
 def _write_marker(path: str | None, text: str = "") -> None:
-    if path:
+    """Write a marker or heartbeat file. Never raises: a full or missing
+    directory must not end the sync thread (the probe then notices instead)."""
+    if not path:
+        return
+    try:
         with open(path, "w") as fh:
             fh.write(text or str(time.time()))
+    except OSError:
+        logger.exception("Could not write %s", path)
 
 
 def start() -> threading.Thread | None:
