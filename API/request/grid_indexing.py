@@ -1660,6 +1660,10 @@ async def calculate_grid_indexing(
                     nbmRunTime = None
                     logger.warning("OLD NBM")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_nbm = False
+                nbmRunTime = None
                 logger.debug("Failed to parse NBM runtime for freshness check")
 
         if dataOut_nbm is not False:
@@ -1684,6 +1688,10 @@ async def calculate_grid_indexing(
                     gfsRunTime = None
                     logger.warning("OLD GFS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_gfs = False
+                gfsRunTime = None
                 logger.debug("Failed to parse GFS runtime for freshness check")
 
     if readURMA:
@@ -1710,6 +1718,10 @@ async def calculate_grid_indexing(
                     ecmwfRunTime = None
                     logger.warning("OLD ECMWF")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_ecmwf = False
+                ecmwfRunTime = None
                 logger.debug("Failed to parse ECMWF runtime for freshness check")
 
         if dataOut_ecmwf is not False:
@@ -1734,6 +1746,10 @@ async def calculate_grid_indexing(
                     gefsRunTime = None
                     logger.warning("OLD GEFS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_gefs = False
+                gefsRunTime = None
                 logger.debug("Failed to parse GEFS runtime for freshness check")
         else:
             gefsRunTime = None
@@ -1766,6 +1782,10 @@ async def calculate_grid_indexing(
                     hrdpsRunTime = None
                     logger.warning("OLD HRDPS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_hrdps = False
+                hrdpsRunTime = None
                 logger.debug("Failed to parse HRDPS runtime for freshness check")
         if dataOut_hrdps is not False:
             sourceIDX["hrdps"] = {}
@@ -1791,6 +1811,10 @@ async def calculate_grid_indexing(
                     gdpsRunTime = None
                     logger.warning("OLD GDPS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_gdps = False
+                gdpsRunTime = None
                 logger.debug("Failed to parse GDPS runtime for freshness check")
         if dataOut_gdps is not False:
             sourceIDX["gdps"] = {}
@@ -1816,6 +1840,10 @@ async def calculate_grid_indexing(
                     gepsRunTime = None
                     logger.warning("OLD GEPS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_geps = False
+                gepsRunTime = None
                 logger.debug("Failed to parse GEPS runtime for freshness check")
         if dataOut_geps is not False:
             sourceIDX["geps"] = {}
@@ -1841,6 +1869,10 @@ async def calculate_grid_indexing(
                     repsRunTime = None
                     logger.warning("OLD REPS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_reps = False
+                repsRunTime = None
                 logger.debug("Failed to parse REPS runtime for freshness check")
         if dataOut_reps is not False:
             sourceIDX["reps"] = {}
@@ -1933,6 +1965,10 @@ async def calculate_grid_indexing(
                     aigfsRunTime = None
                     logger.warning("OLD AIGFS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_aigfs = False
+                aigfsRunTime = None
                 logger.debug("Failed to parse AIGFS runtime for freshness check")
     else:
         dataOut_aigfs = False
@@ -1952,6 +1988,10 @@ async def calculate_grid_indexing(
                     aigefsRunTime = None
                     logger.warning("OLD AIGEFS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_aigefs = False
+                aigefsRunTime = None
                 logger.debug("Failed to parse AIGEFS runtime for freshness check")
     else:
         dataOut_aigefs = False
@@ -1971,6 +2011,10 @@ async def calculate_grid_indexing(
                     aifsRunTime = None
                     logger.warning("OLD ECMWF_AIFS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_aifs = False
+                aifsRunTime = None
                 logger.debug("Failed to parse ECMWF_AIFS runtime for freshness check")
     else:
         dataOut_aifs = False
@@ -2048,6 +2092,10 @@ async def calculate_grid_indexing(
                     raqdpsRunTime = None
                     logger.warning("OLD RAQDPS")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_raqdps = False
+                raqdpsRunTime = None
                 logger.debug("Failed to parse RAQDPS runtime for freshness check")
 
     if "SILAM" in zarr_results:
@@ -2080,6 +2128,10 @@ async def calculate_grid_indexing(
                     silamRunTime = None
                     logger.warning("OLD SILAM")
             except (ValueError, TypeError, AttributeError, OSError, OverflowError):
+                # An off-grid cell reads as NaN; keeping it as a source would fail later
+                # (build_source_metadata converts the run time), so drop it.
+                dataOut_silam = False
+                silamRunTime = None
                 logger.debug("Failed to parse SILAM runtime for freshness check")
 
     return GridIndexingResult(

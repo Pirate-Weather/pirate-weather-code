@@ -702,3 +702,55 @@ def test_all_nan_hrrr_rows_are_not_a_source(blank):
     assert result.subhRunTime is None
     if "HRRR" in blank:
         assert result.hrrrhRunTime is None and result.h2RunTime is None
+
+
+def test_all_nan_nbm_cell_is_dropped_not_kept_with_a_nan_run_time():
+    """Other models' freshness checks catch the OSError a NaN run time raises.
+    Keeping the store as a source would only move the failure: building the
+    source metadata converts the run time with int() and the request still
+    returns HTTP 500. The store must be dropped and its run time cleared.
+    """
+    now = datetime.datetime(2026, 12, 21, 12)
+
+    async def zarr_read(model, _store, x, y):
+        return np.full((6, 12), np.nan) if model == "NBM" else False
+
+    sources = ZarrSources(
+        subh=None,
+        hrrr_6h=None,
+        hrrr=None,
+        nbm=SimpleNamespace(shape=(12, 6, 1597, 2345)),
+        gfs=None,
+        ecmwf=None,
+        gefs=None,
+    )
+    result = asyncio.run(
+        calculate_grid_indexing(
+            lat=45.42,
+            lon=-75.70 % 360,
+            az_lon=-75.70,
+            utc_time=now,
+            now_time=now,
+            time_machine=False,
+            ex_hrrr=1,
+            ex_nbm=0,
+            ex_gfs=1,
+            ex_urma=1,
+            ex_ecmwf=1,
+            ex_gefs=1,
+            ex_rtma_ru=1,
+            ex_dwd_mosmix=1,
+            ex_aigfs=1,
+            ex_aigefs=1,
+            ex_aifs=1,
+            read_wmo_alerts=False,
+            base_day_utc=now,
+            num_hours=24,
+            zarr_sources=sources,
+            weather=SimpleNamespace(zarr_read=zarr_read),
+            logger=logging.getLogger(__name__),
+        )
+    )
+
+    assert result.nbmRunTime is None
+    assert result.dataOut_nbm is False
