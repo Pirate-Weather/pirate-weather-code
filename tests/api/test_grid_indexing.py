@@ -620,3 +620,137 @@ def test_far_future_day_is_served_from_cfs_and_only_then_read():
     # precipitation rate and wind, so the days past GFS still report one
     # (80%, 0.5 mm/h of rain and 5 m/s: about 10.5 km)
     np.testing.assert_allclose(inputs["vis_inputs"][:, -1], 10500, rtol=0.01)
+
+
+def _hrrr_reads(lat, lon, rows):
+    """Run calculate_grid_indexing with HRRR stores whose reads return ``rows``;
+    returns (models read with their cells, result)."""
+    now = datetime.datetime(2026, 12, 21, 12)
+    reads = {}
+
+    async def zarr_read(model, _store, x, y):
+        reads[model] = (int(x), int(y))
+        return rows(model) if model in ("SubH", "HRRR", "HRRR_6H") else False
+
+    store = SimpleNamespace(shape=(12, 6, 1060, 1800))
+    sources = ZarrSources(
+        subh=store, hrrr_6h=store, hrrr=store, nbm=None, gfs=None, ecmwf=None, gefs=None
+    )
+    result = asyncio.run(
+        calculate_grid_indexing(
+            lat=lat,
+            lon=lon % 360,  # the API passes 0-360
+            az_lon=lon,
+            utc_time=now,
+            now_time=now,
+            time_machine=False,
+            ex_hrrr=0,
+            ex_nbm=1,
+            ex_gfs=1,
+            ex_urma=1,
+            ex_ecmwf=1,
+            ex_gefs=1,
+            ex_rtma_ru=1,
+            ex_dwd_mosmix=1,
+            ex_aigfs=1,
+            ex_aigefs=1,
+            ex_aifs=1,
+            read_wmo_alerts=False,
+            base_day_utc=now,
+            num_hours=24,
+            zarr_sources=sources,
+            weather=SimpleNamespace(zarr_read=zarr_read),
+            logger=logging.getLogger(__name__),
+        )
+    )
+    return reads, result
+
+
+@pytest.mark.parametrize(
+    ("lat", "lon"),
+    [(52.4453, -89.5926), (51.9129, -82.7112), (52.6285, -95.4761)],
+)
+def test_point_just_past_hrrr_edge_is_not_read_from_padding(lat, lon):
+    """HRRR is 1799 x 1059 (0-based indices up to 1798 / 1058), stored padded to
+    1800 x 1060. These points, just north of HRRR's northern edge in Ontario and
+    Manitoba, rounded to row 1059: the all-NaN padding row, whose NaN run time
+    crashed the request with HTTP 500 (about 1 in 2,000 v3.0.0 requests).
+    """
+    reads, _ = _hrrr_reads(lat, lon, lambda model: np.full((6, 12), np.nan))
+    assert "SubH" not in reads
+
+
+def test_point_inside_hrrr_is_still_read():
+    reads, _ = _hrrr_reads(45.42, -75.70, lambda model: False)
+    assert reads["SubH"] == (1465, 854)
+
+
+@pytest.mark.parametrize("blank", [("SubH",), ("SubH", "HRRR", "HRRR_6H")])
+def test_all_nan_hrrr_rows_are_not_a_source(blank):
+    """If an HRRR cell ever reads as all NaN (the reader then blanks its time
+    column), its run time is NaN, and converting that raised OSError ("Value too
+    large for defined data type"). The cell must count as no HRRR data instead.
+    """
+    now = datetime.datetime(2026, 12, 21, 12)
+    valid = np.full((6, 12), 1.0)
+    valid[:, 0] = now.replace(tzinfo=datetime.UTC).timestamp() + 3600 * np.arange(6)
+    _, result = _hrrr_reads(
+        45.42,
+        -75.70,
+        lambda model: np.full((6, 12), np.nan) if model in blank else valid.copy(),
+    )
+    assert result.subhRunTime is None
+    if "HRRR" in blank:
+        assert result.hrrrhRunTime is None and result.h2RunTime is None
+
+
+def test_all_nan_nbm_cell_is_dropped_not_kept_with_a_nan_run_time():
+    """Other models' freshness checks catch the OSError a NaN run time raises.
+    Keeping the store as a source would only move the failure: building the
+    source metadata converts the run time with int() and the request still
+    returns HTTP 500. The store must be dropped and its run time cleared.
+    """
+    now = datetime.datetime(2026, 12, 21, 12)
+
+    async def zarr_read(model, _store, x, y):
+        return np.full((6, 12), np.nan) if model == "NBM" else False
+
+    sources = ZarrSources(
+        subh=None,
+        hrrr_6h=None,
+        hrrr=None,
+        nbm=SimpleNamespace(shape=(12, 6, 1597, 2345)),
+        gfs=None,
+        ecmwf=None,
+        gefs=None,
+    )
+    result = asyncio.run(
+        calculate_grid_indexing(
+            lat=45.42,
+            lon=-75.70 % 360,
+            az_lon=-75.70,
+            utc_time=now,
+            now_time=now,
+            time_machine=False,
+            ex_hrrr=1,
+            ex_nbm=0,
+            ex_gfs=1,
+            ex_urma=1,
+            ex_ecmwf=1,
+            ex_gefs=1,
+            ex_rtma_ru=1,
+            ex_dwd_mosmix=1,
+            ex_aigfs=1,
+            ex_aigefs=1,
+            ex_aifs=1,
+            read_wmo_alerts=False,
+            base_day_utc=now,
+            num_hours=24,
+            zarr_sources=sources,
+            weather=SimpleNamespace(zarr_read=zarr_read),
+            logger=logging.getLogger(__name__),
+        )
+    )
+
+    assert result.nbmRunTime is None
+    assert result.dataOut_nbm is False
