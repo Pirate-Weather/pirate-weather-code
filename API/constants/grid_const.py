@@ -5,11 +5,14 @@ US_BOUNDING_BOX = {
     "right": -66.9513812,  # east long
     "bottom": 24.7433195,  # south lat
 }
-# Grid boundary constants for model index checks
-HRRR_X_MIN = 1
-HRRR_Y_MIN = 1
-HRRR_X_MAX = 1799
-HRRR_Y_MAX = 1059
+# Grid boundary constants for model index checks. Indices are 0-based: the
+# largest valid index is the grid size minus one.
+# HRRR is 1799 x 1059. The stores are padded to 1800 x 1060 for chunking, so
+# index 1799 / 1059 is an all-NaN padding cell, not data.
+HRRR_X_MIN = 0
+HRRR_Y_MIN = 0
+HRRR_X_MAX = 1798
+HRRR_Y_MAX = 1058
 
 NBM_X_MIN = 1
 NBM_Y_MIN = 1

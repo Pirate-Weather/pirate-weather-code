@@ -292,6 +292,15 @@ def open_remote(path: str, save_type: str):
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     os.makedirs(BASE_DIR, exist_ok=True)
+    if os.getenv("QUOTA_SYNC") == "1":
+        # Kong's rate-limit counters, synced through the Postgres hub in a thread
+        # of its own (API.quota_sync); a failure there never stops the store sync.
+        try:
+            from API import quota_sync
+
+            quota_sync.start()
+        except Exception:
+            logger.exception("Quota sync did not start; store sync continues")
     ready_file = os.path.join(BASE_DIR, READY_FILE)
     remote = open_remote(REMOTE_PATH, SAVE_TYPE)
     while True:
