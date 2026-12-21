@@ -16,10 +16,12 @@ def get_legacy_current_summary(
     cIcon = None
     cText = None
 
+    # A missing type is MISSING_DATA (a float NaN), which has no name to show,
+    # so it falls through to the non-precipitation conditions
     if (
         (minuteItems[0]["precipIntensity"])
         > (HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM * prepIntensityUnit)
-    ) & (minuteItems[0]["precipType"] is not None):
+    ) & isinstance(minuteItems[0]["precipType"], str):
         cIcon = minuteItems[0]["precipType"]
         cText = (
             minuteItems[0]["precipType"][0].upper() + minuteItems[0]["precipType"][1:]
