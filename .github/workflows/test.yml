@@ -9,6 +9,25 @@ jobs:
   pytest:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
     runs-on: ubuntu-latest
+    # Real Valkey and Postgres for tests/api/test_quota_sync.py (it skips without them).
+    services:
+      valkey:
+        image: valkey/valkey:9-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: quotatest
+          POSTGRES_PASSWORD: quotatest
+          POSTGRES_DB: quotatest
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U quotatest" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      QUOTA_TEST_VALKEY_URL: redis://127.0.0.1:6379
+      QUOTA_TEST_PG_DSN: postgresql://quotatest:quotatest@127.0.0.1:5432/quotatest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
