@@ -1213,8 +1213,9 @@ def delete_old_versions(remote, model: str) -> None:
     version that can't be deleted (object storage slow to answer bulk deletes)
     is logged and left for the next publish, which lists it again. Keys go in
     small batches, each tried a few times, and a version's root ``zarr.json`` is
-    deleted last: versions are found by that file, so removing it first and then
-    failing would orphan the rest of the version for good.
+    deleted last, in its own call once every other key is gone: versions are found
+    by that file, and a bulk delete can remove some keys of a batch and still fail,
+    so deleting it with the chunks could orphan the rest of the version for good.
     """
     import obstore
 
@@ -1238,16 +1239,17 @@ def delete_old_versions(remote, model: str) -> None:
     for old_version in versions[:-2]:
         root = f"{old_version}/zarr.json"
         try:
-            old_keys = sorted(
-                (
-                    meta["path"]
-                    for batch in obstore.list(remote, prefix=f"{old_version}/")
-                    for meta in batch
-                ),
-                key=lambda key: key == root,
-            )
-            for start in range(0, len(old_keys), CLEANUP_DELETE_BATCH):
-                keys = old_keys[start : start + CLEANUP_DELETE_BATCH]
+            old_keys = [
+                meta["path"]
+                for batch in obstore.list(remote, prefix=f"{old_version}/")
+                for meta in batch
+                if meta["path"] != root
+            ]
+            batches = [
+                old_keys[start : start + CLEANUP_DELETE_BATCH]
+                for start in range(0, len(old_keys), CLEANUP_DELETE_BATCH)
+            ]
+            for keys in [*batches, [root]]:
                 for attempt in range(1, CLEANUP_ATTEMPTS + 1):
                     try:
                         obstore.delete(remote, keys)

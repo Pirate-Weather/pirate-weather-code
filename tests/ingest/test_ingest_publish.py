@@ -90,6 +90,9 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
     deletes = []
 
     def failing_delete(remote, keys):
+        # A bulk delete can remove part of a batch and still fail: delete all but
+        # the first key, then report an error, as obstore does for per-key failures.
+        real_delete(remote, list(keys)[1:])
         raise OSError("error sending request")
 
     def recording_delete(remote, keys):
@@ -115,7 +118,8 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
         versions.append(json.loads((root / "GEFS.current.json").read_text())["store"])
         assert read_published_run_time(remote, "GEFS.time.pickle") == run_time
         if index == 2:
-            # Cleanup failed: the oldest version is still there, the run is published.
+            # Cleanup failed part-way: chunks may be gone, but the root metadata
+            # stays so the next publish still finds the version. The run is published.
             assert (root / versions[0] / "zarr.json").exists()
         time.sleep(1.1)  # versions are stamped to the second
 
@@ -124,5 +128,7 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
     assert not (root / versions[1] / "zarr.json").exists()
     assert (root / versions[2] / "zarr.json").exists()
     for old in versions[:2]:
-        keys = [key for batch in deletes for key in batch if key.startswith(old)]
-        assert keys and keys[-1] == f"{old}/zarr.json"
+        # The root metadata goes alone, in the last delete for that version.
+        batches = [batch for batch in deletes if batch[0].startswith(old)]
+        assert batches and batches[-1] == [f"{old}/zarr.json"]
+        assert all(f"{old}/zarr.json" not in batch for batch in batches[:-1])
