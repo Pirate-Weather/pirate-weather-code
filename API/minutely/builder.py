@@ -1563,7 +1563,9 @@ def build_minutely_block(
         PRECIP_TYPE_DISPLAY["sleet"],
         PRECIP_TYPE_DISPLAY["rain"],
         PRECIP_TYPE_DISPLAY["mixed"],
-        MISSING_DATA,
+        # The legacy summary (exclude=summary) shows this for a missing type,
+        # with the "none" icon the minutely summary uses when unavailable
+        "Unavailable",
     ]
     pTypesIcon = [
         "clear",
@@ -1572,7 +1574,7 @@ def build_minutely_block(
         PRECIP_TYPES["sleet"],
         PRECIP_TYPES["rain"],
         PRECIP_TYPES["mixed"],
-        MISSING_DATA,
+        PRECIP_TYPES["none"],
     ]
 
     minuteType = [pTypes[maxPchance[idx]] for idx in range(61)]
@@ -1649,9 +1651,11 @@ def build_minutely_block(
     # recalculation, the type-specific intensities (rain/snow/ice) would all be zero even
     # though the total precipIntensity is non-zero.
     #
-    # Note: If precipTypes contains MISSING_DATA (np.nan), it becomes string "nan" in the array
-    # and will default to 0 (none) via dict.get(), which is the correct behavior
+    # A missing type (string "nan" in the array) keeps missing_type_idx, so the
+    # legacy summary reports it as unavailable rather than clear; it matches no
+    # type-specific intensity or presence flag, the same as none.
     ptype_to_idx = PRECIP_IDX.copy()  # Copy the dictionary
+    ptype_to_idx["nan"] = missing_type_idx
     maxPchance = np.array([ptype_to_idx.get(ptype, 0) for ptype in precipTypes])
 
     # Calculate Error
