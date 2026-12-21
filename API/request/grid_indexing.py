@@ -385,6 +385,18 @@ def _forecast_run_time(data: np.ndarray, model: str) -> float:
     return data[0, 0] - FIRST_FORECAST_LEAD_HOURS[model] * 3600
 
 
+def _run_time_usable(run_time) -> bool:
+    """Whether a run time read from a store's time column is a real timestamp.
+
+    The reader blanks the time column where every variable is NaN, which is
+    what a cell inside a model's bounding box but off its grid reads as (for
+    example HRRR's northern edge near 52 N). Converting that NaN with
+    ``astype(int)`` gives a huge negative number that ``fromtimestamp``
+    rejects with OSError, so such a cell must count as "no data here".
+    """
+    return run_time is not None and bool(np.isfinite(run_time))
+
+
 def _mask_old_aq_values(
     data: np.ndarray, now_time: datetime.datetime, history_hours: int
 ) -> np.ndarray:
@@ -1591,7 +1603,10 @@ async def calculate_grid_indexing(
             # Freshness check for HRRR 0-18h
             # HRRR subhourly has 18 hours of data
             # We exclude after 4 hours since its primarily used for the minutely section
-            if (
+            if not _run_time_usable(subhRunTime):
+                dataOut = False
+                subhRunTime = None
+            elif (
                 utc_time
                 - datetime.datetime.fromtimestamp(
                     subhRunTime.astype(int), datetime.UTC
@@ -1602,7 +1617,10 @@ async def calculate_grid_indexing(
             # Freshness check for HRRR 0-18h
             # The general rule is to exclude models after roughy 70% of their hours has past
             # HRRR has 18 hours of data so exclude if 13 hours stale
-            if (
+            if not _run_time_usable(hrrrhRunTime):
+                dataOut_hrrrh = False
+                hrrrhRunTime = None
+            elif (
                 run_age_reference
                 - datetime.datetime.fromtimestamp(
                     hrrrhRunTime.astype(int), datetime.UTC
@@ -1612,7 +1630,10 @@ async def calculate_grid_indexing(
             h2RunTime = dataOut_h2[0, 0]
             # Freshness check for HRRR 18-48h
             # HRRR 18-48 has 48 hours of data so exclude if 34 hours stale
-            if (
+            if not _run_time_usable(h2RunTime):
+                dataOut_h2 = False
+                h2RunTime = None
+            elif (
                 run_age_reference
                 - datetime.datetime.fromtimestamp(
                     h2RunTime.astype(int), datetime.UTC
@@ -1638,7 +1659,7 @@ async def calculate_grid_indexing(
                     dataOut_nbm = False
                     nbmRunTime = None
                     logger.warning("OLD NBM")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse NBM runtime for freshness check")
 
         if dataOut_nbm is not False:
@@ -1662,7 +1683,7 @@ async def calculate_grid_indexing(
                     dataOut_gfs = False
                     gfsRunTime = None
                     logger.warning("OLD GFS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse GFS runtime for freshness check")
 
     if readURMA:
@@ -1688,7 +1709,7 @@ async def calculate_grid_indexing(
                     dataOut_ecmwf = False
                     ecmwfRunTime = None
                     logger.warning("OLD ECMWF")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse ECMWF runtime for freshness check")
 
         if dataOut_ecmwf is not False:
@@ -1712,7 +1733,7 @@ async def calculate_grid_indexing(
                     dataOut_gefs = False
                     gefsRunTime = None
                     logger.warning("OLD GEFS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse GEFS runtime for freshness check")
         else:
             gefsRunTime = None
@@ -1744,7 +1765,7 @@ async def calculate_grid_indexing(
                     dataOut_hrdps = False
                     hrdpsRunTime = None
                     logger.warning("OLD HRDPS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse HRDPS runtime for freshness check")
         if dataOut_hrdps is not False:
             sourceIDX["hrdps"] = {}
@@ -1769,7 +1790,7 @@ async def calculate_grid_indexing(
                     dataOut_gdps = False
                     gdpsRunTime = None
                     logger.warning("OLD GDPS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse GDPS runtime for freshness check")
         if dataOut_gdps is not False:
             sourceIDX["gdps"] = {}
@@ -1794,7 +1815,7 @@ async def calculate_grid_indexing(
                     dataOut_geps = False
                     gepsRunTime = None
                     logger.warning("OLD GEPS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse GEPS runtime for freshness check")
         if dataOut_geps is not False:
             sourceIDX["geps"] = {}
@@ -1819,7 +1840,7 @@ async def calculate_grid_indexing(
                     dataOut_reps = False
                     repsRunTime = None
                     logger.warning("OLD REPS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse REPS runtime for freshness check")
         if dataOut_reps is not False:
             sourceIDX["reps"] = {}
@@ -1911,7 +1932,7 @@ async def calculate_grid_indexing(
                     dataOut_aigfs = False
                     aigfsRunTime = None
                     logger.warning("OLD AIGFS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse AIGFS runtime for freshness check")
     else:
         dataOut_aigfs = False
@@ -1930,7 +1951,7 @@ async def calculate_grid_indexing(
                     dataOut_aigefs = False
                     aigefsRunTime = None
                     logger.warning("OLD AIGEFS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse AIGEFS runtime for freshness check")
     else:
         dataOut_aigefs = False
@@ -1949,7 +1970,7 @@ async def calculate_grid_indexing(
                     dataOut_aifs = False
                     aifsRunTime = None
                     logger.warning("OLD ECMWF_AIFS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse ECMWF_AIFS runtime for freshness check")
     else:
         dataOut_aifs = False
@@ -2026,7 +2047,7 @@ async def calculate_grid_indexing(
                     dataOut_raqdps = False
                     raqdpsRunTime = None
                     logger.warning("OLD RAQDPS")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse RAQDPS runtime for freshness check")
 
     if "SILAM" in zarr_results:
@@ -2058,7 +2079,7 @@ async def calculate_grid_indexing(
                     dataOut_silam = False
                     silamRunTime = None
                     logger.warning("OLD SILAM")
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
                 logger.debug("Failed to parse SILAM runtime for freshness check")
 
     return GridIndexingResult(
