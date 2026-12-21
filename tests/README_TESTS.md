@@ -11,6 +11,7 @@ wrong if the test is removed. The standard for adding tests is section 27 of
 | `tests/api` | 164 | no | yes | yes (`Tests` workflow, API requirements) |
 | `tests/ingest` | 53 | no | yes | yes (`Ingest Test` workflow, ingest requirements) |
 | `tests/live` | 25 | **yes** | no, opt-in with `PW_RUN_LIVE_TESTS=1` | no; manual `Live tests` workflow only |
+| `tests/integration` | 9 | local services | no, opt-in with `QUOTA_TEST_VALKEY_URL` and `QUOTA_TEST_PG_DSN` | yes (`quota-integration` job, Valkey and Postgres service containers) |
 | `tests/helpers` | (shared builders) | | | |
 
 ## Running the tests
