@@ -1197,24 +1197,76 @@ def publish_store(local_path: str, remote, name: str, run_time: Any = None) -> s
         attributes=_put_attributes(remote),
     )
 
-    versions = sorted(
-        prefix.rstrip("/")
-        for prefix in obstore.list_with_delimiter(remote, prefix=f"{model}/")[
-            "common_prefixes"
-        ]
-        # A local remote keeps the empty directories of deleted versions
-        if prefix.rstrip("/").endswith(".zarr")
-        and remote_object_exists(remote, f"{prefix.rstrip('/')}/zarr.json")
-    )
-    for old_version in versions[:-2]:
-        old_keys = [
-            meta["path"]
-            for batch in obstore.list(remote, prefix=f"{old_version}/")
-            for meta in batch
-        ]
-        obstore.delete(remote, old_keys)
-        logger.info("Deleted old published version %s", old_version)
+    delete_old_versions(remote, model)
     return version_path
+
+
+CLEANUP_DELETE_BATCH = 200
+CLEANUP_ATTEMPTS = 3
+CLEANUP_RETRY_SECONDS = 5
+
+
+def delete_old_versions(remote, model: str) -> None:
+    """Delete the published versions of ``model`` older than the previous one.
+
+    This is cleanup after the new version is live, so it never fails the run: a
+    version that can't be deleted (object storage slow to answer bulk deletes)
+    is logged and left for the next publish, which lists it again. Keys go in
+    small batches, each tried a few times, and a version's root ``zarr.json`` is
+    deleted last, in its own call once every other key is gone: versions are found
+    by that file, and a bulk delete can remove some keys of a batch and still fail,
+    so deleting it with the chunks could orphan the rest of the version for good.
+    """
+    import obstore
+
+    try:
+        versions = sorted(
+            prefix.rstrip("/")
+            for prefix in obstore.list_with_delimiter(remote, prefix=f"{model}/")[
+                "common_prefixes"
+            ]
+            # A local remote keeps the empty directories of deleted versions
+            if prefix.rstrip("/").endswith(".zarr")
+            and remote_object_exists(remote, f"{prefix.rstrip('/')}/zarr.json")
+        )
+    except Exception:
+        logger.warning(
+            "Could not list old versions of %s; the next publish will clean up",
+            model,
+            exc_info=True,
+        )
+        return
+    for old_version in versions[:-2]:
+        root = f"{old_version}/zarr.json"
+        try:
+            old_keys = [
+                meta["path"]
+                for batch in obstore.list(remote, prefix=f"{old_version}/")
+                for meta in batch
+                if meta["path"] != root
+            ]
+            batches = [
+                old_keys[start : start + CLEANUP_DELETE_BATCH]
+                for start in range(0, len(old_keys), CLEANUP_DELETE_BATCH)
+            ]
+            for keys in [*batches, [root]]:
+                for attempt in range(1, CLEANUP_ATTEMPTS + 1):
+                    try:
+                        obstore.delete(remote, keys)
+                        break
+                    except Exception:
+                        if attempt == CLEANUP_ATTEMPTS:
+                            raise
+                        time.sleep(CLEANUP_RETRY_SECONDS * attempt)
+        except Exception:
+            logger.warning(
+                "Could not delete old published version %s; the next publish "
+                "will retry",
+                old_version,
+                exc_info=True,
+            )
+            continue
+        logger.info("Deleted old published version %s", old_version)
 
 
 def read_published_run_time(remote, time_pickle_name: str) -> Any | None:
