@@ -1534,10 +1534,17 @@ def build_minutely_block(
         used=used_sources,
     )
 
+    # A gap in the type source (NaN in any minute) leaves the type unknown, not
+    # mixed or none: none would zero the minutes' intensity in
+    # _process_minute_items and report a missing source as dry. pTypes below
+    # places MISSING_DATA after every PRECIP_IDX type, so it sits at
+    # len(PRECIP_IDX); the missing type reaches the response as -999 and the
+    # minutely summary reports the source as unavailable.
+    missing_type_idx = len(PRECIP_IDX)
     maxPchance = (
         np.argmax(InterTminute, axis=1)
         if not np.any(np.isnan(InterTminute))
-        else np.full(len(minute_array_grib), 5)
+        else np.full(len(minute_array_grib), missing_type_idx)
     )
     # Ensure text/icon/type mappings align and place MISSING_DATA as the final entry
     pTypes = [
@@ -1623,8 +1630,12 @@ def build_minutely_block(
         refc_used = True
     InterPminute[:, DATA_MINUTELY["intensity"]] = intensity
 
-    # Update minuteType list from updated precipTypes array (for HRRR/DWD MOSMIX logic)
-    minuteType = precipTypes.tolist()
+    # Update minuteType list from updated precipTypes array (for HRRR/DWD MOSMIX logic).
+    # The U5 array holds a missing type as the string "nan"; turn it back into
+    # MISSING_DATA so replace_nan writes -999 rather than "nan".
+    minuteType = [
+        MISSING_DATA if ptype == "nan" else ptype for ptype in precipTypes.tolist()
+    ]
 
     # (minute-level presence flags removed — not used here; responseLocal computes
     # presence from `maxPchance` and passes compact flags into hourly builder)
