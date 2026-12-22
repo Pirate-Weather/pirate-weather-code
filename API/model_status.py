@@ -23,7 +23,6 @@ from __future__ import annotations
 import calendar
 import json
 import logging
-import math
 import os
 import re
 import ssl
@@ -895,32 +894,50 @@ def judge_model(
 # %% Judging the API
 
 
-def oldest_healthy_run(model: Model, published: Published, now: float) -> float:
-    """The oldest run a stack may still serve. Stacks copy new runs every few minutes,
-    so one published over 30 minutes ago must be there. A newer one may not be yet,
-    but the stack can only be as far behind as was published in that time (plus one
-    cycle, in case one was missed). Sources that publish every 10-15 minutes never
-    reach the 30 minutes, so without this they would never be checked."""
-    if now - published.published >= STACK_SYNC_SECONDS:
-        return published.run
-    interval = model.schedule[0] * HOUR
-    return published.run - (math.ceil(STACK_SYNC_SECONDS / interval) + 1) * interval
+def remember_published(
+    remembered: dict, published: dict[str, Published], now: float
+) -> dict[str, list]:
+    """Each source's recent publications as ``[published, run]``, oldest first.
+
+    A stack copies new runs every few minutes, so it owes the newest run published
+    over ``STACK_SYNC_SECONDS`` ago (``owed_runs``). The pointer alone can't tell which
+    that is: sources publishing every 10-15 minutes always have a newer one, and a
+    model may skip cycles. So the publications since then are kept, plus the owed one.
+    """
+    result = {}
+    for source, newest in published.items():
+        seen = [list(item) for item in remembered.get(source, [])]
+        if not seen or seen[-1][0] < newest.published:
+            seen.append([newest.published, newest.run])
+        old = [item for item in seen if now - item[0] >= STACK_SYNC_SECONDS]
+        result[source] = old[-1:] + seen[len(old) :]
+    return result
+
+
+def owed_runs(remembered: dict[str, list], now: float) -> dict[str, float]:
+    """The run every stack must be serving by now, for each source that has one."""
+    return {
+        source: run
+        for source, seen in remembered.items()
+        for published, run in seen  # oldest first, so the newest one owed wins
+        if now - published >= STACK_SYNC_SECONDS
+    }
 
 
 def judge_api(
-    name: str, detail: str, source_times: dict | None, oldest_runs: dict
+    name: str, detail: str, source_times: dict | None, owed: dict[str, float]
 ) -> dict:
-    """One API stack, from the ``flags.sourceTimes`` it answered with. ``oldest_runs``
-    maps a sourceTimes name to its ``oldest_healthy_run``."""
+    """One API stack, from the ``flags.sourceTimes`` it answered with, against
+    the ``owed_runs``."""
     status, reason, cause = "unknown", "api_unchecked", INVESTIGATING
     if source_times is None:
         status, reason, cause = "failed", "api_down", PIRATE_WEATHER
     else:
         try:
             behind = [
-                parse_source_time(served) < oldest_runs[source] - 60
+                parse_source_time(served) < owed[source] - 60
                 for source, served in source_times.items()
-                if source in oldest_runs
+                if source in owed
             ]
         except (AttributeError, TypeError, ValueError):
             # One stack's odd answer must not stop the whole page from updating
@@ -1109,11 +1126,17 @@ def collect(remote, feed, now: float) -> dict:
             pool.map(lambda model: collect_model(model, remote, jobs, now), MODELS)
         )
     rows = [row for row, _ in collected]
-    oldest_runs = {
-        model.source: oldest_healthy_run(model, published, now)
-        for model, (_, published) in zip(MODELS, collected, strict=True)
-        if model.source and published
-    }
+    history = read_feed(feed, "history.json")
+    remembered = remember_published(
+        history.get("published", {}),
+        {
+            model.source: published
+            for model, (_, published) in zip(MODELS, collected, strict=True)
+            if model.source and published
+        },
+        now,
+    )
+    owed = owed_runs(remembered, now)
 
     # STATUS_API_STACKS: "Europe=192.0.2.1,North America=192.0.2.2"
     api_rows = []
@@ -1122,10 +1145,11 @@ def collect(remote, feed, now: float) -> dict:
     for stack in filter(None, os.getenv("STATUS_API_STACKS", "").split(",")):
         name, _, address = stack.partition("=")
         source_times = fetch_source_times(address, host, api_key)
-        api_rows.append(judge_api(name, "Forecast API", source_times, oldest_runs))
+        api_rows.append(judge_api(name, "Forecast API", source_times, owed))
 
     status = {"generated": now, "api": api_rows, "models": rows}
-    history = update_history(read_feed(feed, "history.json"), api_rows + rows, now)
+    history = update_history(history, api_rows + rows, now)
+    history["published"] = remembered
     write_feed(feed, "history.json", history)
     write_feed(feed, "status.json", status)
     return status

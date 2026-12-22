@@ -237,31 +237,44 @@ def test_history_keeps_changes_and_marks_missing_collections():
 
 
 def test_api_stack_serving_old_runs_is_not_healthy():
-    """Published is not served: a stack whose store sync is stuck still answers."""
-    now = at("22 03:00")
-    rtma_ru = next(model for model in model_status.MODELS if model.key == "RTMA_RU")
-    oldest = {
-        "gfs": model_status.oldest_healthy_run(
-            GFS, Published(at("21 18:00"), at("21 23:15")), now
-        ),
-        # Published every 15 minutes, so always within the time a stack has to copy it
-        "rtma_ru": model_status.oldest_healthy_run(
-            rtma_ru, Published(at("22 02:30"), at("22 02:55")), now
-        ),
-    }
+    """Published is not served: a stack whose store sync is stuck still answers.
+    What it owes is the newest run published over 30 minutes ago."""
 
-    def judge(source_times):
-        return model_status.judge_api("Europe", "", source_times, oldest)["status"]
+    def publish(seen, source, run, published):
+        """The collection that first sees this publication."""
+        runs = {source: Published(at(run), at(published))}
+        return model_status.remember_published(seen, runs, at(published))
 
-    current = {"gfs": "2026-12-21 18Z", "rtma_ru": "2026-12-22 02:15Z"}
-    assert judge(current) == "current"
-    assert judge({**current, "gfs": "2026-12-21 12Z"}) == "late"
-    assert judge({**current, "rtma_ru": "2026-12-22 01:00Z"}) == "late"
-    assert judge(None) == "failed"
-    # Nothing to compare, or an answer that can't be read, is not a clean bill of
-    # health, and must not raise: that would stop every other feed from updating
-    assert judge({}) == "unknown"
-    assert judge({"gfs": "yesterday"}) == "unknown"
+    def judge(seen, now, served):
+        owed = model_status.owed_runs(seen, at(now))
+        return model_status.judge_api("Europe", "", served, owed)["status"]
+
+    # A 6-hourly model: a new publication neither excuses a stack that never got the
+    # run before it, nor counts against one that has until the copy time is up
+    seen = publish({}, "rrfs_na_0-18", "22 00:00", "22 02:52")
+    seen = publish(seen, "rrfs_na_0-18", "22 06:00", "22 07:51")
+    assert judge(seen, "22 07:55", {"rrfs_na_0-18": "2026-12-21 18Z"}) == "late"
+    assert judge(seen, "22 07:55", {"rrfs_na_0-18": "2026-12-22 00Z"}) == "current"
+    assert judge(seen, "22 08:25", {"rrfs_na_0-18": "2026-12-22 00Z"}) == "late"
+
+    # One publishing every 15 minutes always has a run too new to expect
+    seen = {}
+    for run, published in (
+        ("22 01:45", "22 02:10"),
+        ("22 02:00", "22 02:25"),
+        ("22 02:15", "22 02:40"),
+        ("22 02:30", "22 02:55"),
+    ):
+        seen = publish(seen, "rtma_ru", run, published)
+    assert judge(seen, "22 03:00", {"rtma_ru": "2026-12-22 02:00Z"}) == "current"
+    assert judge(seen, "22 03:00", {"rtma_ru": "2026-12-22 01:45Z"}) == "late"
+    assert len(seen["rtma_ru"]) <= 3  # does not grow
+
+    # Not answering is down. Nothing to compare, or an unreadable answer, is unknown,
+    # and must not raise: that would stop every other feed from updating
+    assert judge(seen, "22 03:00", None) == "failed"
+    assert judge(seen, "22 03:00", {}) == "unknown"
+    assert judge(seen, "22 03:00", {"rtma_ru": "yesterday"}) == "unknown"
 
 
 def test_rrfs_is_not_late_between_its_real_cycles():
