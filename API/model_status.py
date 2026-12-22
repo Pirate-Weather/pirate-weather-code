@@ -904,9 +904,9 @@ def remember_published(
     that is: sources publishing every 10-15 minutes always have a newer one, and a
     model may skip cycles. So the publications since then are kept, plus the owed one.
     """
-    result = {}
+    result = dict(remembered)  # keeps a source whose pointer couldn't be read this time
     for source, newest in published.items():
-        seen = [list(item) for item in remembered.get(source, [])]
+        seen = list(remembered.get(source, []))
         if not seen or seen[-1][0] < newest.published:
             seen.append([newest.published, newest.run])
         old = [item for item in seen if now - item[0] >= STACK_SYNC_SECONDS]

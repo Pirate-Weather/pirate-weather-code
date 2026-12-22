@@ -269,6 +269,8 @@ def test_api_stack_serving_old_runs_is_not_healthy():
     assert judge(seen, "22 03:00", {"rtma_ru": "2026-12-22 02:00Z"}) == "current"
     assert judge(seen, "22 03:00", {"rtma_ru": "2026-12-22 01:45Z"}) == "late"
     assert len(seen["rtma_ru"]) <= 3  # does not grow
+    # A pointer that can't be read for one collection doesn't wipe the record
+    assert model_status.remember_published(seen, {}, at("22 02:58")) == seen
 
     # Not answering is down. Nothing to compare, or an unreadable answer, is unknown,
     # and must not raise: that would stop every other feed from updating
