@@ -1,0 +1,228 @@
+"""The public status page's collector (API.model_status): what it says about a
+model, and above all whose side it puts a problem on."""
+
+import json
+import urllib.error
+from datetime import UTC, datetime
+
+import obstore.store
+import pytest
+
+from API import model_status
+from API.model_status import JobState, Published, Upstream, judge_model
+
+HOUR = 3600
+
+
+def at(text: str) -> float:
+    return datetime.fromisoformat(f"2026-12-{text}:00+00:00").timestamp()
+
+
+GFS = next(model for model in model_status.MODELS if model.key == "GFS")
+# GFS publishes 5.5 h after its cycle: the 18Z run is expected at 23:30 and
+# called late from 00:30.
+GFS_12Z = Published(run=at("21 12:00"), published=at("21 17:25"))
+ON_TIME, OVERDUE = at("21 23:10"), at("22 01:00")
+POSTED = Upstream(at("21 18:00"), complete=True, posted=at("21 22:34"))
+HOLED = Upstream(at("21 18:00"), complete=False, posted=at("21 22:34"))
+RUNNING = JobState(running_since=at("21 23:00"), last_start=at("21 23:00"))
+FAILED = JobState(finished=at("21 23:20"), finished_ok=False, last_start=at("21 23:00"))
+OOM = JobState(
+    finished=at("21 23:20"),
+    finished_ok=False,
+    failure=("out_of_memory", "pirate_weather"),
+)
+# Its last attempt ended before the provider posted the run
+FAILED_EARLY = JobState(
+    finished=at("21 17:20"), finished_ok=False, last_start=at("21 17:00")
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "now", "job", "upstream", "known", "status", "cause"),
+    [
+        ("nothing new yet", ON_TIME, JobState(), None, True, "current", None),
+        ("posted, job not due", ON_TIME, JobState(), POSTED, True, "current", None),
+        ("being processed", ON_TIME, RUNNING, POSTED, True, "processing", None),
+        ("only checking", ON_TIME, RUNNING, None, True, "current", None),
+        ("a retry can still make it", ON_TIME, FAILED, POSTED, True, "current", None),
+        ("provider unreadable", ON_TIME, JobState(), None, False, "current", None),
+        ("provider late", OVERDUE, JobState(), None, True, "late", "provider"),
+        # Jobs also fail while a provider is late; that isn't the reason it is
+        ("late and failing", OVERDUE, FAILED, None, True, "late", "provider"),
+        ("files missing", OVERDUE, FAILED, HOLED, True, "late", "provider"),
+        ("still running", OVERDUE, RUNNING, POSTED, True, "late", "investigating"),
+        ("failed", OVERDUE, FAILED, POSTED, True, "failed", "investigating"),
+        ("out of memory", OVERDUE, OOM, POSTED, True, "failed", "pirate_weather"),
+        ("posted late", OVERDUE, FAILED_EARLY, POSTED, True, "late", "provider"),
+        # An unreadable provider is never blamed
+        ("unknown why", OVERDUE, JobState(), None, False, "late", "investigating"),
+    ],
+)
+def test_who_a_problem_is_put_on(case, now, job, upstream, known, status, cause):
+    row = judge_model(GFS, now, GFS_12Z, job, upstream, known)
+    assert (row["status"], row["cause"]) == (status, cause), case
+
+
+def test_a_missed_run_is_not_current_when_a_newer_one_appears():
+    """ECMWF 2026-12-21: 00Z failed for good, 12Z appeared at 21:56. The page has
+    to stay late until something is published, not turn green because the newest
+    run hasn't been tried."""
+    published = Published(at("20 12:00"), at("20 23:40"))
+    ecmwf = next(model for model in model_status.MODELS if model.key == "ECMWF")
+    failed = JobState(finished=at("21 13:29"), finished_ok=False)
+    newer = Upstream(at("21 12:00"), complete=True, posted=at("21 21:56"))
+    row = judge_model(ecmwf, at("21 22:00"), published, failed, newer, True)
+    assert row["status"] == "late"
+
+
+def _listing(keys: list[str]) -> bytes:
+    contents = "".join(
+        f"<Contents><Key>{key}</Key><Size>5</Size>"
+        "<LastModified>2026-12-21T22:34:00.000Z</LastModified></Contents>"
+        for key in keys
+    )
+    return (
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+    ).encode()
+
+
+def test_bucket_listing_finds_holes_and_never_guesses(monkeypatch):
+    names = [f"gfs.%Y%m%d/%H/f{lead:03d}" for lead in (1, 2, 3)]
+    probe = model_status.s3_files("bucket", "gfs.%Y%m%d/%H/f", names)
+    run = datetime(2026, 12, 21, 18, tzinfo=UTC)
+    keys = [run.strftime(name) for name in names]
+
+    def answer(body):
+        monkeypatch.setattr(model_status, "http_get", lambda url: ({}, body))
+
+    answer(_listing(keys))
+    assert probe(run).complete
+    answer(_listing([keys[0], keys[2]]))
+    assert not probe(run).complete
+    answer(_listing(keys[:2]))
+    assert probe(run) is None
+    # An error page is not an empty listing: it must not read as "not posted"
+    answer(b"<html><body>Service unavailable</body></html>")
+    with pytest.raises(ValueError):
+        probe(run)
+
+
+def _cronjob(name: str, schedule: str) -> dict:
+    return {
+        "metadata": {"name": f"ingest-{name}"},
+        "spec": {"schedule": schedule, "suspend": False},
+    }
+
+
+def test_collection_end_to_end_keeps_internals_private(tmp_path, monkeypatch):
+    """From published pointers, Jobs and provider answers to the public files:
+    a failed GFS ingest is explained, and nothing of its traceback gets out."""
+    now = OVERDUE
+    store, feed = tmp_path / "store", tmp_path / "feed"
+    store.mkdir()
+    feed.mkdir()
+    (store / "GFS.current.json").write_text(
+        json.dumps(
+            {"store": "GFS/20261221T172500Z.zarr", "run_time": "2026-12-21 12:00:00"}
+        )
+    )
+    secret = "s3://private-bucket/GFS wgrib2 /scratch/GFS ConnectionError"
+    failed_job = {
+        "metadata": {
+            "name": "ingest-gfs-1",
+            "ownerReferences": [{"name": "ingest-gfs"}],
+        },
+        "status": {
+            "conditions": [
+                {
+                    "type": "Failed",
+                    "status": "True",
+                    "reason": "BackoffLimitExceeded",
+                    "lastTransitionTime": "2026-12-21T23:20:00Z",
+                }
+            ]
+        },
+    }
+    pod = {
+        "metadata": {"labels": {"job-name": "ingest-gfs-1"}},
+        "status": {
+            "containerStatuses": [
+                {"state": {"terminated": {"reason": "Error", "message": secret}}}
+            ]
+        },
+    }
+    monkeypatch.setattr(
+        model_status,
+        "kubernetes_lists",
+        lambda: ([_cronjob("gfs", "0 5,11,17,23 * * *")], [failed_job], [pod]),
+    )
+
+    def http_get(url, **kwargs):
+        if "noaa-gfs" not in url:
+            raise urllib.error.URLError("offline")
+        run = datetime(2026, 12, 21, 18, tzinfo=UTC)
+        prefix = run.strftime("gfs.%Y%m%d/%H/atmos/gfs.t%Hz.pgrb2.0p25.f")
+        if prefix not in url:
+            return {}, _listing([])
+        leads = [*range(1, 121), *range(123, 241, 3)]
+        return {}, _listing(
+            [f"{prefix}{lead:03d}{end}" for lead in leads for end in ("", ".idx")]
+        )
+
+    monkeypatch.setattr(model_status, "http_get", http_get)
+    monkeypatch.delenv("STATUS_API_STACKS", raising=False)
+    remote = obstore.store.LocalStore(str(store))
+    feed_store = obstore.store.LocalStore(str(feed))
+    model_status.collect(remote, feed_store, now)
+
+    status = json.loads((feed / "status.json").read_text())
+    rows = {row["key"]: row for row in status["models"]}
+    assert rows["GFS"]["status"] == "failed"
+    assert rows["GFS"]["reason"] == model_status.REASONS["download_failed"]
+    assert rows["GFS"]["cause"] == "investigating"
+    assert rows["GFS"]["next_start"] == at("22 05:00")
+    # A model whose pointer can't be read is unknown, never green
+    assert rows["HRRR"]["status"] == "unknown"
+    public = "".join(path.read_text() for path in feed.iterdir())
+    for private in ("private-bucket", "scratch", "ingest-gfs", "ConnectionError"):
+        assert private not in public
+
+
+def test_history_keeps_changes_and_marks_missing_collections():
+    def row(status, cause=None):
+        return [{"key": "GFS", "status": status, "cause": cause}]
+
+    start = at("10 00:00")
+    history = model_status.update_history({}, row("current"), start)
+    history = model_status.update_history(history, row("processing"), start + 300)
+    assert history["items"]["GFS"] == [[start, "current"]]  # processing is healthy
+    # The collector was down for two hours: unknown, not "still current"
+    back = start + 300 + 2 * HOUR
+    history = model_status.update_history(history, row("late", "provider"), back)
+    assert history["items"]["GFS"][1:] == [
+        [start + 300, "no_data"],
+        [back, "late:provider"],
+    ]
+    # Eight days later only the state in force at the window's start is left
+    history["updated"] = back + 8 * 24 * HOUR - 300
+    history = model_status.update_history(
+        history, row("late", "provider"), back + 8 * 24 * HOUR
+    )
+    assert history["items"]["GFS"] == [[back, "late:provider"]]
+
+
+def test_api_stack_serving_old_runs_is_not_healthy():
+    """Published is not served: a stack whose store sync is stuck still answers."""
+    now = at("22 03:00")
+    runs = {"gfs": Published(at("21 18:00"), at("21 23:15"))}
+
+    def judge(source_times):
+        return model_status.judge_api("Europe", "", source_times, runs, now)["status"]
+
+    assert (
+        judge({"gfs": "2026-12-21 18Z", "librewxr": "2026-12-22 02:50Z"}) == "current"
+    )
+    assert judge({"gfs": "2026-12-21 12Z"}) == "late"
+    assert judge(None) == "failed"
