@@ -246,3 +246,7 @@ def test_api_stack_serving_old_runs_is_not_healthy():
     )
     assert judge({"gfs": "2026-12-21 12Z"}) == "late"
     assert judge(None) == "failed"
+    # Nothing to compare, or an answer that can't be read, is not a clean bill of
+    # health, and must not raise: that would stop every other feed from updating
+    assert judge({}) == "unknown"
+    assert judge({"gfs": "yesterday"}) == "unknown"

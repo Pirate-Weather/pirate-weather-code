@@ -13,7 +13,7 @@ ingest's Kubernetes Jobs. A failed attempt that a retry fixes in time is
 therefore not an outage, and a late provider is not reported as our failure.
 
 The output is public. Reasons come from the fixed ``REASONS`` below: exception
-text, pod names, paths and URLs never leave this process.
+text, pod names, paths and URLs go to this process's own log at most.
 
 Run it with ``python -m API.model_status`` (once; a CronJob repeats it).
 """
@@ -48,6 +48,8 @@ HOUR = 3600
 HISTORY_SECONDS = 7 * 24 * HOUR
 # A longer gap between two collections is shown as "no data", not as the last state
 COLLECTION_GAP_SECONDS = 20 * 60
+# How long an API stack may take to copy a newly published run
+STACK_SYNC_SECONDS = 30 * 60
 HTTP_TIMEOUT_SECONDS = 20
 MAX_RESPONSE_BYTES = 8_000_000
 USER_AGENT = "model-status/1.0"
@@ -72,6 +74,7 @@ REASONS = {
     "no_published_run": "The published run couldn't be read.",
     "api_ok": "Responding normally.",
     "api_stale": "Responding, but serving older model runs than the newest published.",
+    "api_unchecked": "Responding, but the age of its data couldn't be checked.",
     "api_down": "Not responding.",
 }
 PROVIDER = "provider"
@@ -893,17 +896,26 @@ def judge_api(
     every few minutes, so one is only stale if a run published 30 minutes ago is
     still not served.
     """
-    status, reason, cause = "current", "api_ok", None
+    status, reason, cause = "unknown", "api_unchecked", INVESTIGATING
     if source_times is None:
         status, reason, cause = "failed", "api_down", PIRATE_WEATHER
     else:
-        for source, served in source_times.items():
-            newest = runs.get(source)
-            if newest is None or now - newest.published < 30 * 60:
-                continue
-            served_run = parse_time(re.sub(r"(\d\d)(:\d\d)?Z$", _iso_time, served))
-            if served_run < newest.run - 60:
-                status, reason, cause = "late", "api_stale", PIRATE_WEATHER
+        try:
+            ages = [
+                # How far the served run is behind the published one
+                newest.run - parse_source_time(served)
+                for source, served in source_times.items()
+                if (newest := runs.get(source))
+                and now - newest.published >= STACK_SYNC_SECONDS
+            ]
+        except (AttributeError, TypeError, ValueError):
+            # One stack's odd answer must not stop the whole page from updating
+            logger.exception("Could not read the source times of %s", name)
+            ages = []
+        if any(age > 60 for age in ages):
+            status, reason, cause = "late", "api_stale", PIRATE_WEATHER
+        elif ages:
+            status, reason, cause = "current", "api_ok", None
     return {
         "key": f"api_{name}".lower().replace(" ", "_"),
         "name": name,
@@ -914,9 +926,14 @@ def judge_api(
     }
 
 
-def _iso_time(match: re.Match) -> str:
-    """``02Z`` and ``03:20Z`` as ISO times, for sourceTimes values."""
-    return f"{match[1]}{match[2] or ':00'}+00:00"
+def parse_source_time(value: str) -> float:
+    """A flags.sourceTimes value: ``2026-12-22 02Z`` or ``2026-12-22 03:20Z``."""
+    has_minutes = ":" in value
+    return (
+        datetime.strptime(value, "%Y-%m-%d %H:%MZ" if has_minutes else "%Y-%m-%d %HZ")
+        .replace(tzinfo=UTC)
+        .timestamp()
+    )
 
 
 def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
