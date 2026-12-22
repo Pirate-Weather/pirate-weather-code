@@ -15,6 +15,22 @@ then move the entry to Done.
   more than 100 µg/m³ above the forecast; FW only above 300.
 - `PUBLISH_SCHEDULE_HOURS["RDAQA"]` is estimated; check it against deployed stamps.
 
+### Use hourly RTMA for the hours before URMA arrives
+Requests for the recent past read URMA for US hours up to 10 days back, but NOAA posts
+each URMA hour about 7 h late, so the newest hours fall back to GFS
+(`_urma_with_gfs_fallback` in `API/current/metrics.py` for `currently`; the hourly block
+has the same gap). `ingest/RTMA_Local_Ingest.py` has published `RTMA.zarr` for this since
+October (48 hourly analyses, about 50 min behind, plus hourly precipitation), but nothing
+reads it yet.
+- Fill per hour and per field: URMA, then RTMA, then GFS. RTMA is on URMA's grid, so it
+  can use URMA's x/y.
+- Add `RTMA` to `FORECAST_STORES` and `TIMEMACHINE_STORES` (`API/io/store_reader.py`) so
+  the sync copies it, and check the extra disk on the response nodes.
+- Cover it in `flags.sources`, `sourceTimes` and `exclude`, and in the docs' source list.
+- Its precipitation is NaN outside the smaller precipitation grid; keep GFS there.
+- Test one request across the seam: URMA hours, RTMA hours, then the forecast.
+- Until then, keep the ingest running, and leave `RTMA` off the status page.
+
 ## Plan (2026-11-09)
 
 Work through the open items in this order, small ones first:
