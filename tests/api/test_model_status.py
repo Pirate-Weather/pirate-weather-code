@@ -190,6 +190,26 @@ def test_collection_end_to_end_keeps_internals_private(tmp_path, monkeypatch):
         assert private not in public
 
 
+def test_our_own_error_text_never_blames_the_provider():
+    """ "is not posted" in our log is what our ingest saw, not a check of the provider."""
+    for message in ("HRRR f18 is not posted with its index", "ConnectionError", "?"):
+        pod = {
+            "status": {
+                "containerStatuses": [{"state": {"terminated": {"message": message}}}]
+            }
+        }
+        assert model_status.classify_failure({}, [pod])[1] == "investigating"
+
+
+def test_source_names_match_the_api():
+    """A name the API never sends would silently skip that model's served-run check."""
+    from API.forecast_sources import _SOURCE_TIME_KEYS
+
+    assert model_status.SOURCE_TIME_NAMES == {
+        source: key for key, source in _SOURCE_TIME_KEYS.items()
+    }
+
+
 def test_history_keeps_changes_and_marks_missing_collections():
     def row(status, cause=None):
         return [{"key": "GFS", "status": status, "cause": cause}]

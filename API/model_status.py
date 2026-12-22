@@ -78,24 +78,12 @@ PROVIDER = "provider"
 PIRATE_WEATHER = "pirate_weather"
 INVESTIGATING = "investigating"
 
-# What a failed ingest's last output says about the failure, first match wins.
-# Only the reason and cause are published. A connection error or a timeout can
-# be either side's fault, so neither blames the provider.
-FAILURE_PATTERNS = (
-    (
-        re.compile(
-            r"Expected \d+ .*but got \d+|is not posted|download is missing or empty"
-        ),
-        "provider_incomplete",
-        PROVIDER,
-    ),
-    (
-        re.compile(
-            r"ConnectionError|ConnectionReset|HTTPError|Timeout|RemoteDisconnected"
-        ),
-        "download_failed",
-        INVESTIGATING,
-    ),
+# A failed ingest whose last output looks like this couldn't get the run's files. It
+# doesn't say why: a file can be missing at the provider, or our download can have
+# failed. Only a successful check of the provider's own listing blames the provider.
+DOWNLOAD_FAILURE = re.compile(
+    r"Expected \d+ .*but got \d+|is not posted|download is missing or empty"
+    r"|ConnectionError|ConnectionReset|HTTPError|Timeout|RemoteDisconnected"
 )
 
 
@@ -254,8 +242,16 @@ class Model:
     source: str | None = None  # flags.sourceTimes name, for the API check
 
 
+# flags.sourceTimes spells these differently from flags.sources and the schedule
+# (_SOURCE_TIME_KEYS in API/forecast_sources.py)
+SOURCE_TIME_NAMES = {"hrrrsubh": "hrrr_subh", "rrfssubh": "rrfs_subh"}
+
+
 def scheduled(source: str) -> dict:
-    return {"schedule": PUBLISH_SCHEDULE_HOURS[source], "source": source}
+    return {
+        "schedule": PUBLISH_SCHEDULE_HOURS[source],
+        "source": SOURCE_TIME_NAMES.get(source, source),
+    }
 
 
 NORTH_AMERICA = "North America"
@@ -738,10 +734,8 @@ def classify_failure(job: dict, pods: list[dict]) -> tuple[str, str]:
     if any(c.get("reason") == "DeadlineExceeded" for c in conditions):
         # A slow download or slow processing: the Job can't tell which
         return "timed_out", INVESTIGATING
-    for end in ended:
-        for pattern, reason, cause in FAILURE_PATTERNS:
-            if pattern.search(end.get("message", "")):
-                return reason, cause
+    if any(DOWNLOAD_FAILURE.search(end.get("message", "")) for end in ended):
+        return "download_failed", INVESTIGATING
     return "ingest_error", INVESTIGATING
 
 
@@ -936,7 +930,8 @@ def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
 
     path = (
         f"/forecast/{api_key}/40.71,-74.01"
-        "?version=2&exclude=minutely,hourly,daily,alerts&include=rrfs"
+        # sourceTimes lists only what the returned blocks used, so ask for them all
+        "?version=2&exclude=alerts&include=rrfs"
     )
     tls = ssl.create_default_context()
     tls.minimum_version = ssl.TLSVersion.TLSv1_2
