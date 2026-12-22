@@ -938,13 +938,13 @@ def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
         f"/forecast/{api_key}/40.71,-74.01"
         "?version=2&exclude=minutely,hourly,daily,alerts&include=rrfs"
     )
+    tls = ssl.create_default_context()
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     for attempt in range(2):
         connection = http.client.HTTPSConnection(host, timeout=HTTP_TIMEOUT_SECONDS)
         try:
             raw = socket.create_connection((address, 443), HTTP_TIMEOUT_SECONDS)
-            connection.sock = ssl.create_default_context().wrap_socket(
-                raw, server_hostname=host
-            )
+            connection.sock = tls.wrap_socket(raw, server_hostname=host)
             connection.request("GET", path, headers={"User-Agent": USER_AGENT})
             response = connection.getresponse()
             if response.status == 200:
