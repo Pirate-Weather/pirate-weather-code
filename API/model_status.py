@@ -23,6 +23,7 @@ from __future__ import annotations
 import calendar
 import json
 import logging
+import math
 import os
 import re
 import ssl
@@ -583,7 +584,9 @@ MODELS = (
         **scheduled("librewxr"),
         margin_hours=0.5,
     ),
-    # RRFS cycles arrive irregularly and are only used on request (include=rrfs)
+    # RRFS is only used on request (include=rrfs). Its cycles reach 18 h only every 3 h
+    # (US) and 6 h (North America), posted ~2.4 h later and ingested at :50, by the
+    # listings of 2026-12-20 to 12-22; the hourly PUBLISH_SCHEDULE_HOURS are estimates.
     Model(
         "RRFS",
         "RRFS",
@@ -591,8 +594,9 @@ MODELS = (
         "NOAA",
         EXPERIMENTAL,
         "rrfs",
-        **scheduled("rrfs_0-18"),
-        margin_hours=3,
+        schedule=(3, 3.0),
+        source="rrfs_0-18",
+        margin_hours=1.5,
         probe=s3_files(
             "noaa-rrfs-ops-pds",
             RRFS + "3km.f018.conus",
@@ -639,8 +643,9 @@ MODELS = (
         "NOAA",
         EXPERIMENTAL,
         "rrfs-na",
-        **scheduled("rrfs_na_0-18"),
-        margin_hours=3,
+        schedule=(6, 3.0),
+        source="rrfs_na_0-18",
+        margin_hours=1.5,
         probe=s3_files(
             "noaa-rrfs-ops-pds",
             RRFS + "13km.f018.na",
@@ -872,49 +877,58 @@ def judge_model(
         return result("late", "provider_incomplete", PROVIDER)
     if running:
         return result("late", "processing_late", INVESTIGATING)
-    # Attempts before the run was posted say nothing about it
-    since = upstream.posted if new_run else expected
+    # Attempts before the run was posted say nothing about it, unless they were for an
+    # earlier run that was never published
+    skipped = new_run and upstream.run > published.run + interval * HOUR
+    since = upstream.posted if new_run and not skipped else published.published
     if job.finished is not None and not job.finished_ok and job.finished >= since:
         reason, cause = job.failure
         return result("failed", reason, cause)
     if new_run:
-        if job.last_start is not None and job.last_start < upstream.posted:
-            return result("late", "provider_just_posted", PROVIDER)
-        return result("late", "not_picked_up", INVESTIGATING)
+        started_since = job.last_start is None or job.last_start >= upstream.posted
+        if started_since or skipped:
+            return result("late", "not_picked_up", INVESTIGATING)
+        return result("late", "provider_just_posted", PROVIDER)
     return result("late", "overdue", INVESTIGATING)
 
 
 # %% Judging the API
 
 
-def judge_api(
-    name: str, detail: str, source_times: dict | None, runs: dict, now: float
-) -> dict:
-    """One API stack, from the ``flags.sourceTimes`` it answered with.
+def oldest_healthy_run(model: Model, published: Published, now: float) -> float:
+    """The oldest run a stack may still serve. Stacks copy new runs every few minutes,
+    so one published over 30 minutes ago must be there. A newer one may not be yet,
+    but the stack can only be as far behind as was published in that time (plus one
+    cycle, in case one was missed). Sources that publish every 10-15 minutes never
+    reach the 30 minutes, so without this they would never be checked."""
+    if now - published.published >= STACK_SYNC_SECONDS:
+        return published.run
+    interval = model.schedule[0] * HOUR
+    return published.run - (math.ceil(STACK_SYNC_SECONDS / interval) + 1) * interval
 
-    ``runs`` maps a sourceTimes name to its ``Published``. A stack copies new runs
-    every few minutes, so one is only stale if a run published 30 minutes ago is
-    still not served.
-    """
+
+def judge_api(
+    name: str, detail: str, source_times: dict | None, oldest_runs: dict
+) -> dict:
+    """One API stack, from the ``flags.sourceTimes`` it answered with. ``oldest_runs``
+    maps a sourceTimes name to its ``oldest_healthy_run``."""
     status, reason, cause = "unknown", "api_unchecked", INVESTIGATING
     if source_times is None:
         status, reason, cause = "failed", "api_down", PIRATE_WEATHER
     else:
         try:
-            ages = [
-                # How far the served run is behind the published one
-                newest.run - parse_source_time(served)
+            behind = [
+                parse_source_time(served) < oldest_runs[source] - 60
                 for source, served in source_times.items()
-                if (newest := runs.get(source))
-                and now - newest.published >= STACK_SYNC_SECONDS
+                if source in oldest_runs
             ]
         except (AttributeError, TypeError, ValueError):
             # One stack's odd answer must not stop the whole page from updating
             logger.exception("Could not read the source times of %s", name)
-            ages = []
-        if any(age > 60 for age in ages):
+            behind = []
+        if any(behind):
             status, reason, cause = "late", "api_stale", PIRATE_WEATHER
-        elif ages:
+        elif behind:
             status, reason, cause = "current", "api_ok", None
     return {
         "key": f"api_{name}".lower().replace(" ", "_"),
@@ -960,10 +974,15 @@ def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
             connection.request("GET", path, headers={"User-Agent": USER_AGENT})
             response = connection.getresponse()
             if response.status == 200:
-                return json.loads(response.read())["flags"].get("sourceTimes", {})
+                try:
+                    source_times = json.loads(response.read())["flags"]["sourceTimes"]
+                except (KeyError, TypeError, ValueError):
+                    source_times = None
+                # It answered, so it is up: {} makes its data "unchecked", not down
+                return source_times if isinstance(source_times, dict) else {}
             # Never log the path: it holds the API key
             logger.warning("API at %s answered %s", address, response.status)
-        except (OSError, http.client.HTTPException, ValueError, KeyError) as err:
+        except (OSError, http.client.HTTPException) as err:
             logger.warning("API at %s failed: %s", address, type(err).__name__)
         finally:
             connection.close()
@@ -1090,8 +1109,8 @@ def collect(remote, feed, now: float) -> dict:
             pool.map(lambda model: collect_model(model, remote, jobs, now), MODELS)
         )
     rows = [row for row, _ in collected]
-    runs = {
-        model.source: published
+    oldest_runs = {
+        model.source: oldest_healthy_run(model, published, now)
         for model, (_, published) in zip(MODELS, collected, strict=True)
         if model.source and published
     }
@@ -1103,7 +1122,7 @@ def collect(remote, feed, now: float) -> dict:
     for stack in filter(None, os.getenv("STATUS_API_STACKS", "").split(",")):
         name, _, address = stack.partition("=")
         source_times = fetch_source_times(address, host, api_key)
-        api_rows.append(judge_api(name, "Forecast API", source_times, runs, now))
+        api_rows.append(judge_api(name, "Forecast API", source_times, oldest_runs))
 
     status = {"generated": now, "api": api_rows, "models": rows}
     history = update_history(read_feed(feed, "history.json"), api_rows + rows, now)

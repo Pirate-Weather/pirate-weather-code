@@ -73,7 +73,10 @@ def test_a_missed_run_is_not_current_when_a_newer_one_appears():
     failed = JobState(finished=at("21 13:29"), finished_ok=False)
     newer = Upstream(at("21 12:00"), complete=True, posted=at("21 21:56"))
     row = judge_model(ecmwf, at("21 22:00"), published, failed, newer, True)
-    assert row["status"] == "late"
+    assert (row["status"], row["cause"]) == ("failed", "investigating")
+    # Without a failed Job on record it is still our run that was missed
+    row = judge_model(ecmwf, at("21 22:00"), published, JobState(), newer, True)
+    assert (row["status"], row["cause"]) == ("late", "investigating")
 
 
 def _listing(keys: list[str]) -> bytes:
@@ -236,17 +239,35 @@ def test_history_keeps_changes_and_marks_missing_collections():
 def test_api_stack_serving_old_runs_is_not_healthy():
     """Published is not served: a stack whose store sync is stuck still answers."""
     now = at("22 03:00")
-    runs = {"gfs": Published(at("21 18:00"), at("21 23:15"))}
+    rtma_ru = next(model for model in model_status.MODELS if model.key == "RTMA_RU")
+    oldest = {
+        "gfs": model_status.oldest_healthy_run(
+            GFS, Published(at("21 18:00"), at("21 23:15")), now
+        ),
+        # Published every 15 minutes, so always within the time a stack has to copy it
+        "rtma_ru": model_status.oldest_healthy_run(
+            rtma_ru, Published(at("22 02:30"), at("22 02:55")), now
+        ),
+    }
 
     def judge(source_times):
-        return model_status.judge_api("Europe", "", source_times, runs, now)["status"]
+        return model_status.judge_api("Europe", "", source_times, oldest)["status"]
 
-    assert (
-        judge({"gfs": "2026-12-21 18Z", "librewxr": "2026-12-22 02:50Z"}) == "current"
-    )
-    assert judge({"gfs": "2026-12-21 12Z"}) == "late"
+    current = {"gfs": "2026-12-21 18Z", "rtma_ru": "2026-12-22 02:15Z"}
+    assert judge(current) == "current"
+    assert judge({**current, "gfs": "2026-12-21 12Z"}) == "late"
+    assert judge({**current, "rtma_ru": "2026-12-22 01:00Z"}) == "late"
     assert judge(None) == "failed"
     # Nothing to compare, or an answer that can't be read, is not a clean bill of
     # health, and must not raise: that would stop every other feed from updating
     assert judge({}) == "unknown"
     assert judge({"gfs": "yesterday"}) == "unknown"
+
+
+def test_rrfs_is_not_late_between_its_real_cycles():
+    """2026-12-22: the North America 00Z run was published at 02:52 and NOAA posted no
+    other until 06Z at 07:51, as on every day. That is not a late provider."""
+    model = next(model for model in model_status.MODELS if model.key == "RRFS_NA")
+    published = Published(at("22 00:00"), at("22 02:52"))
+    row = judge_model(model, at("22 08:00"), published, JobState(), None, True)
+    assert row["status"] == "current"
