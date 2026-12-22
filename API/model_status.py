@@ -1131,6 +1131,8 @@ def open_feed():
         region=os.environ["STATUS_FEED_REGION"],
         access_key_id=key,
         secret_access_key=os.environ["STATUS_FEED_SECRET"],
+        # OVH has no public-read bucket policy, so each file is made public as it is written
+        client_options={"default_headers": {"x-amz-acl": "public-read"}},
     )
 
 
