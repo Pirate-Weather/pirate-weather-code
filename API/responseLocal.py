@@ -16,8 +16,8 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 
+import meteorjson
 import numpy as np
-import orjson
 from astral import LocationInfo, moon
 from fastapi import FastAPI, HTTPException, Request, Response
 from pirateweather_translations.dynamic_loader import load_all_translations
@@ -1611,9 +1611,12 @@ async def PW_Forecast(
 
     timer.log("Replace NaN Time")
 
-    # orjson writes the same JSON as FastAPI's default (pydantic) serializer at
-    # about a third of the cost; OPT_SERIALIZE_NUMPY covers any numpy scalars.
-    body = orjson.dumps(returnOBJ, option=orjson.OPT_SERIALIZE_NUMPY)
+    # meteorjson (Trail of Bits' patched fork of orjson 3.13, used because the
+    # orjson CVEs disclosed in December 2026 have no upstream fix) writes the
+    # same JSON as FastAPI's default (pydantic) serializer at about a third of
+    # the cost; OPT_SERIALIZE_NUMPY covers any numpy scalars. The fork is only
+    # maintained until 2027-05-31, so this needs a permanent replacement by then.
+    body = meteorjson.dumps(returnOBJ, option=meteorjson.OPT_SERIALIZE_NUMPY)
 
     handler_ms = (
         datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - T_Start
