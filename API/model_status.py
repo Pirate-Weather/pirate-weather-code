@@ -62,8 +62,8 @@ REASONS = {
     "retrying": "Up to date. The latest attempt failed and will be retried.",
     "provider_late": "The provider hasn't posted its next run yet.",
     "provider_incomplete": "The provider's next run is missing files.",
-    "provider_just_posted": "The provider posted this run late. Processing starts soon.",
-    "processing_late": "The next run is late and is being processed now.",
+    "waiting": "The provider posted this run late. It waits for the next scheduled start.",
+    "processing_late": "The update is late and is being processed now.",
     "not_picked_up": "A new run is available but hasn't been processed yet.",
     "out_of_memory": "Processing ran out of memory.",
     "timed_out": "Processing took too long and was stopped.",
@@ -843,10 +843,18 @@ def judge_model(
         "expected": None,
         "next_start": job.next_start,
         "running_since": job.running_since,
+        # The run being waited for or processed, so the page can name it
+        "new_run": upstream.run if upstream else None,
     }
 
     def result(status: str, reason: str, cause: str | None = None) -> dict:
-        return {**row, "status": status, "cause": cause, "reason": REASONS[reason]}
+        return {
+            **row,
+            "status": status,
+            "cause": cause,
+            "code": reason,
+            "reason": REASONS[reason],
+        }
 
     if published is None:
         return result("unknown", "no_published_run", INVESTIGATING)
@@ -874,8 +882,11 @@ def judge_model(
         return result("late", "provider_late", PROVIDER)
     if new_run and not upstream.complete:
         return result("late", "provider_incomplete", PROVIDER)
+    # From here on the provider has posted a run, or could not be checked. A run that is
+    # being processed, or waits for its next scheduled start, is late but nobody's fault
+    # any more, so it has no cause.
     if running:
-        return result("late", "processing_late", INVESTIGATING)
+        return result("late", "processing_late")
     # Attempts before the run was posted say nothing about it, unless they were for an
     # earlier run that was never published
     skipped = new_run and upstream.run > published.run + interval * HOUR
@@ -884,10 +895,9 @@ def judge_model(
         reason, cause = job.failure
         return result("failed", reason, cause)
     if new_run:
-        started_since = job.last_start is None or job.last_start >= upstream.posted
-        if started_since or skipped:
-            return result("late", "not_picked_up", INVESTIGATING)
-        return result("late", "provider_just_posted", PROVIDER)
+        if job.last_start is not None and job.last_start < upstream.posted:
+            return result("late", "waiting")
+        return result("late", "not_picked_up", INVESTIGATING)
     return result("late", "overdue", INVESTIGATING)
 
 
@@ -1010,6 +1020,28 @@ def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
 
 # %% History
 
+# Sources publishing more often than this skip cycles routinely, and it doesn't matter
+SKIPPED_MIN_INTERVAL_HOURS = 6
+
+
+def find_skipped(previous: dict, rows: list[dict], now: float) -> dict[str, list]:
+    """Runs that were never published because a newer one replaced them, by key, as
+    ``[time noticed, run]``. ``previous`` is the last ``status.json``."""
+    before = {row["key"]: row.get("run") for row in previous.get("models", [])}
+    intervals = {model.key: model.schedule[0] for model in MODELS}
+    skipped = {}
+    for row in rows:
+        interval = intervals.get(row["key"], 0)
+        last_run, run = before.get(row["key"]), row.get("run")
+        if interval < SKIPPED_MIN_INTERVAL_HOURS or not last_run or not run:
+            continue
+        cycles = round((run - last_run) / (interval * HOUR))
+        if cycles > 1:
+            skipped[row["key"]] = [
+                [now, last_run + cycle * interval * HOUR] for cycle in range(1, cycles)
+            ]
+    return skipped
+
 
 def update_history(history: dict, rows: list[dict], now: float) -> dict:
     """Append each row's state if it changed, and drop what is over 7 days old.
@@ -1126,9 +1158,9 @@ def collect(remote, feed, now: float) -> dict:
             pool.map(lambda model: collect_model(model, remote, jobs, now), MODELS)
         )
     rows = [row for row, _ in collected]
-    history = read_feed(feed, "history.json")
+    earlier = read_feed(feed, "history.json")
     remembered = remember_published(
-        history.get("published", {}),
+        earlier.get("published", {}),
         {
             model.source: published
             for model, (_, published) in zip(MODELS, collected, strict=True)
@@ -1148,8 +1180,16 @@ def collect(remote, feed, now: float) -> dict:
         api_rows.append(judge_api(name, "Forecast API", source_times, owed))
 
     status = {"generated": now, "api": api_rows, "models": rows}
-    history = update_history(history, api_rows + rows, now)
+    history = update_history(earlier, api_rows + rows, now)
     history["published"] = remembered
+    skipped = earlier.get("skipped", {})
+    for key, runs in find_skipped(read_feed(feed, "status.json"), rows, now).items():
+        skipped.setdefault(key, []).extend(runs)
+    history["skipped"] = {
+        key: recent
+        for key, runs in skipped.items()
+        if (recent := [item for item in runs if item[0] > now - HISTORY_SECONDS])
+    }
     write_feed(feed, "history.json", history)
     write_feed(feed, "status.json", status)
     return status

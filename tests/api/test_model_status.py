@@ -51,10 +51,11 @@ FAILED_EARLY = JobState(
         # Jobs also fail while a provider is late; that isn't the reason it is
         ("late and failing", OVERDUE, FAILED, None, True, "late", "provider"),
         ("files missing", OVERDUE, FAILED, HOLED, True, "late", "provider"),
-        ("still running", OVERDUE, RUNNING, POSTED, True, "late", "investigating"),
+        ("still running", OVERDUE, RUNNING, POSTED, True, "late", None),
         ("failed", OVERDUE, FAILED, POSTED, True, "failed", "investigating"),
         ("out of memory", OVERDUE, OOM, POSTED, True, "failed", "pirate_weather"),
-        ("posted late", OVERDUE, FAILED_EARLY, POSTED, True, "late", "provider"),
+        # Up at last, and waiting for the next scheduled start: no longer the provider
+        ("posted late", OVERDUE, FAILED_EARLY, POSTED, True, "late", None),
         # An unreadable provider is never blamed
         ("unknown why", OVERDUE, JobState(), None, False, "late", "investigating"),
     ],
@@ -77,6 +78,36 @@ def test_a_missed_run_is_not_current_when_a_newer_one_appears():
     # Without a failed Job on record it is still our run that was missed
     row = judge_model(ecmwf, at("21 22:00"), published, JobState(), newer, True)
     assert (row["status"], row["cause"]) == ("late", "investigating")
+
+
+def test_a_run_posted_after_its_job_is_named_then_recorded_as_skipped():
+    """HRDPS 2026-12-23: 06Z was posted at 10:56, after its 10:00 job, so the 16:00 job
+    took 12Z and 06Z was never published. The page called the wait "investigating" and
+    never said 06Z was skipped (pirateweather#724)."""
+    hrdps = next(model for model in model_status.MODELS if model.key == "HRDPS")
+    published = Published(at("23 00:00"), at("23 04:11"))
+    job = JobState(last_start=at("23 10:00"), next_start=at("23 16:00"))
+
+    def judge(now, run, posted, job=job):
+        upstream = Upstream(at(run), complete=True, posted=at(posted))
+        return judge_model(hrdps, at(now), published, job, upstream, True)
+
+    waiting = judge("23 11:20", "23 06:00", "23 10:56")
+    assert (waiting["code"], waiting["cause"]) == ("waiting", None)
+    assert waiting["new_run"] == at("23 06:00")
+    # A newer run appearing doesn't turn the same wait into a problem on our side
+    assert judge("23 15:40", "23 12:00", "23 15:31")["code"] == "waiting"
+    running = JobState(running_since=at("23 16:00"), last_start=at("23 16:00"))
+    row = judge("23 16:05", "23 12:00", "23 15:31", running)
+    assert (row["code"], row["new_run"]) == ("processing_late", at("23 12:00"))
+
+    before = {"models": [{"key": "HRDPS", "run": at("23 00:00")}]}
+    after = [{"key": "HRDPS", "run": at("23 12:00")}]
+    now = at("23 16:15")
+    assert model_status.find_skipped(before, after, now) == {
+        "HRDPS": [[now, at("23 06:00")]]
+    }
+    assert model_status.find_skipped({"models": after}, after, now) == {}
 
 
 def _listing(keys: list[str]) -> bytes:
