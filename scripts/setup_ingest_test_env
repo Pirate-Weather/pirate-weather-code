@@ -16,7 +16,9 @@ PYTHON_BIN="${PW_INGEST_PYTHON_BIN:-python3.14}"
 LIBAEC_REPO="https://github.com/Deutsches-Klimarechenzentrum/libaec.git"
 NCEPLIBS_G2C_REPO="https://github.com/NOAA-EMC/NCEPLIBS-g2c.git"
 ECCODES_VERSION="2.47.0"
-ECCODES_TARBALL_URL="https://confluence.ecmwf.int/download/attachments/45757960/eccodes-${ECCODES_VERSION}-Source.tar.gz"
+ECCODES_REPO="https://github.com/ecmwf/eccodes.git"
+ECBUILD_VERSION="3.13.0"
+ECBUILD_REPO="https://github.com/ecmwf/ecbuild.git"
 WGRIB2_VERSION="3.8.0"
 WGRIB2_TARBALL_URL="https://github.com/NOAA-EMC/wgrib2/archive/refs/tags/v${WGRIB2_VERSION}.tar.gz"
 HERBIE_VERSION="2026.10.0"
@@ -156,8 +158,9 @@ build_libaec() {
 }
 
 build_eccodes() {
-    local tarball="${BUILD_ROOT}/downloads/eccodes-${ECCODES_VERSION}.tar.gz"
-    local src_dir="${BUILD_ROOT}/src/eccodes-${ECCODES_VERSION}-Source"
+    local src_dir="${BUILD_ROOT}/src/eccodes-${ECCODES_VERSION}"
+    # The ecCodes repository needs ecbuild, which its CMake looks for in ../ecbuild
+    local ecbuild_dir="${BUILD_ROOT}/src/ecbuild"
     local build_dir="${BUILD_ROOT}/eccodes-build"
     local stamp_file="${BUILD_ROOT}/.eccodes-${ECCODES_VERSION}-built"
 
@@ -169,14 +172,14 @@ build_eccodes() {
     clean_if_forced "${src_dir}"
     clean_if_forced "${build_dir}"
 
-    if [[ ! -f "${tarball}" ]]; then
-        log "Downloading ecCodes ${ECCODES_VERSION} source"
-        wget -O "${tarball}" "${ECCODES_TARBALL_URL}"
+    if [[ ! -d "${src_dir}/.git" ]]; then
+        log "Cloning ecCodes ${ECCODES_VERSION}"
+        git clone --depth 1 --branch "${ECCODES_VERSION}" "${ECCODES_REPO}" "${src_dir}"
     fi
 
-    if [[ ! -d "${src_dir}" ]]; then
-        log "Extracting ecCodes ${ECCODES_VERSION} source"
-        tar -xzf "${tarball}" -C "${BUILD_ROOT}/src"
+    if [[ ! -d "${ecbuild_dir}/.git" ]]; then
+        log "Cloning ecbuild ${ECBUILD_VERSION}"
+        git clone --depth 1 --branch "${ECBUILD_VERSION}" "${ECBUILD_REPO}" "${ecbuild_dir}"
     fi
 
     log "Building ecCodes ${ECCODES_VERSION}"
