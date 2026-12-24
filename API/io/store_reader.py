@@ -615,8 +615,8 @@ async def load_stores(
     else:
         root = local_store_root(save_dir)
 
-    # ETOPO is only read in PROD and DEV (responseLocal).
-    if use_etopo and stage in ("DEV", "PROD"):
+    # The TESTING stages read stores remotely and go without the elevation grid.
+    if use_etopo and stage in ("DEV", "PROD", "TIMEMACHINE"):
         try:
             stores.ETOPO_f = await open_etopo(root)
             logger.info("Loaded ETOPO")
