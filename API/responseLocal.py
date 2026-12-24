@@ -117,7 +117,8 @@ save_dir = os.getenv("save_dir", default="/tmp")
 use_etopo = str(os.getenv("use_etopo", "True")).lower() not in {"0", "false", "no"}
 TIMING = str(os.environ.get("TIMING", "0")).lower() not in {"0", "false", "no"}
 
-force_now = os.getenv("force_now", "").lower() in {"1", "true", "yes", "on"}
+# Unix time to answer requests as if it were now (development only)
+force_now = os.getenv("force_now") or None
 
 
 def setup_logging():
