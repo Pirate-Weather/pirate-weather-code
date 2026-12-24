@@ -199,7 +199,7 @@ def parse_mosmix_kml(kml_filepath: str):
         with open(kml_filepath, "rb") as f:
             root = parser.parse(f).getroot()
 
-    data_records = []
+    station_frames = []
     global_metadata = {}
 
     # Extract global metadata (e.g., IssueTime) from Document level
@@ -281,10 +281,12 @@ def parse_mosmix_kml(kml_filepath: str):
 
             if element_name and value_elem is not None and value_elem.text:
                 # Convert space-separated string values to a list of floats, handling '-' as NaN
-                param_values = [
-                    float(val) if val != "-" else np.nan
-                    for val in value_elem.text.strip().split()
-                ]
+                param_values = np.array(
+                    [
+                        float(val) if val != "-" else np.nan
+                        for val in value_elem.text.strip().split()
+                    ]
+                )
 
                 # Crucial check: Ensure the number of values matches global time steps
                 if len(param_values) == len(global_forecast_times):
@@ -297,21 +299,29 @@ def parse_mosmix_kml(kml_filepath: str):
                         station_id,
                     )
 
-        # Create a record for each (time, station) pair
-        for i, ftime in enumerate(global_forecast_times):
-            record = {
-                "station_id": station_id,
-                "station_name": station_name,
-                "longitude": lon,
-                "latitude": lat,
-                "altitude": alt,
-                "time": ftime,
-            }
-            for param, values in station_forecast_data.items():
-                record[param] = values[i]
-            data_records.append(record)
+        # One row per forecast time. A parameter this station lacks is NaN in the
+        # combined frame.
+        station_frames.append(
+            pd.DataFrame(
+                {
+                    "station_id": station_id,
+                    "station_name": station_name,
+                    "longitude": lon,
+                    "latitude": lat,
+                    "altitude": alt,
+                    "time": global_forecast_times,
+                    **station_forecast_data,
+                }
+            )
+        )
 
-    df = pd.DataFrame(data_records)
+    df = (
+        pd.concat(station_frames, ignore_index=True)
+        if station_frames
+        else pd.DataFrame()
+    )
+    if df.empty:
+        return df, global_metadata
     # Ensure 'time' column is datetime and timezone-naive UTC, then sort
     df["time"] = pd.to_datetime(df["time"], errors="coerce").dt.tz_localize(None)
     df = (
@@ -463,23 +473,11 @@ def fill_station_gaps(
     # Non-data columns: skip entirely.
     SKIP_COLS = {station_col, time_col, "latitude", "longitude", "altitude"}
 
-    def _has_oversized_nan_gap(series):
-        nan_mask = series.isna().to_numpy()
-        if not nan_mask.any():
-            return False
-
-        padded = np.pad(nan_mask.astype(np.int8), (1, 1))
-        transitions = np.diff(padded)
-        gap_starts = np.flatnonzero(transitions == 1)
-        gap_ends = np.flatnonzero(transitions == -1)
-        return np.any((gap_ends - gap_starts) > max_gap_hours)
-
-    def _short_gap_rows(series):
+    def _short_gap_rows(missing):
         """Rows in a NaN run of at most max_gap_hours. A longer run is genuinely
         missing data, and none of it is filled."""
-        nan_mask = series.isna().to_numpy()
-        transitions = np.diff(np.pad(nan_mask.astype(np.int8), (1, 1)))
-        short = np.zeros(len(series), dtype=bool)
+        transitions = np.diff(np.pad(missing.astype(np.int8), (1, 1)))
+        short = np.zeros(missing.size, dtype=bool)
         for start, end in zip(
             np.flatnonzero(transitions == 1),
             np.flatnonzero(transitions == -1),
@@ -490,66 +488,44 @@ def fill_station_gaps(
 
     df = df.copy()
 
-    # Pre-compute the subset of columns that need gap-filling so that the
-    # per-station NaN check below is as cheap as possible.
-    fill_cols = [
-        col
-        for col in df.columns
-        if col not in SKIP_COLS
-        and (col in CATEGORICAL_VARS or pd.api.types.is_float_dtype(df[col]))
-    ]
+    # The row numbers of each station, in order
+    station_codes, _ = pd.factorize(df[station_col])
+    row_order = np.argsort(station_codes, kind="stable")
+    station_rows = np.split(
+        row_order, np.flatnonzero(np.diff(station_codes[row_order])) + 1
+    )
 
-    # Pre-compute a boolean mask: which rows have at least one NaN in a fill column.
-    # Used to quickly skip stations that are already complete.
-    has_any_nan = df[fill_cols].isna().any(axis=1)
-
-    for grp_idx in df.groupby(station_col, sort=False).groups.values():
-        # Fast path: skip the station entirely if it has no NaN in any fill column.
-        if not has_any_nan.loc[grp_idx].any():
+    # NumPy per series: selecting, interpolating and assigning thousands of short
+    # series through pandas took about three minutes.
+    for col in df.columns:
+        if col in SKIP_COLS or not (
+            col in CATEGORICAL_VARS or pd.api.types.is_float_dtype(df[col])
+        ):
             continue
+        values = df[col].to_numpy(copy=True)
+        column_missing = np.isnan(values)
+        for rows in station_rows:
+            missing = column_missing[rows]
+            # An entirely NaN series (e.g. FX1 / solar radiation for non-European
+            # stations) is unavailable data, not a gap to fill.
+            if not missing.any() or missing.all():
+                continue
+            series = values[rows]
+            short = _short_gap_rows(missing)
+            gap_rows = np.flatnonzero(short)
+            valid_rows = np.flatnonzero(~missing)
 
-        grp = df.loc[grp_idx]
-        sorted_idx = grp.index
-
-        # Second fast path: only process columns that have a genuine mix of NaN
-        # and valid values for this station.  Columns where every value is NaN
-        # (e.g. FX1 / solar radiation for non-European stations) represent
-        # unavailable data — they should be left as NaN, not filled.
-        # Compute NaN counts for all fill columns in one vectorised pass instead
-        # of calling .isna() column-by-column (≈2.5× faster per station).
-        nan_counts = grp[fill_cols].isna().sum()
-        cols_to_fill = nan_counts[
-            (nan_counts > 0) & (nan_counts < len(grp))
-        ].index.tolist()
-        if not cols_to_fill:
-            continue  # all NaN columns are entirely absent — nothing to fill
-
-        for col in cols_to_fill:
-            s = grp[col]
-
-            if col in PRECIP_VARS:
-                # Interpolate short gaps only; ends take the nearest value.
-                filled = s.interpolate(method="linear", limit_direction="both")
-                df.loc[sorted_idx, col] = s.where(
-                    ~_short_gap_rows(s), filled
-                ).to_numpy()
-            elif col in CATEGORICAL_VARS:
-                # Forward-fill then backward-fill short gaps within the station series.
-                # Counts consecutive NaN rows; assumes uniform hourly spacing.
-                df.loc[sorted_idx, col] = s.where(
-                    ~_short_gap_rows(s), s.ffill().bfill()
-                ).to_numpy()
+            if col in CATEGORICAL_VARS:
+                # The last code before the gap, or the first one after a leading gap
+                previous = np.searchsorted(valid_rows, gap_rows) - 1
+                series[gap_rows] = series[valid_rows[np.maximum(previous, 0)]]
+            elif col not in PRECIP_VARS and not short[missing].all():
+                series[:] = np.nan
             else:
-                if _has_oversized_nan_gap(s):
-                    df.loc[sorted_idx, col] = np.nan
-                else:
-                    # Linear interpolation capped at max_gap_hours consecutive NaN rows.
-                    # limit_direction="both" also fills NaNs at the start/end of the series.
-                    df.loc[sorted_idx, col] = s.interpolate(
-                        method="linear",
-                        limit=max_gap_hours,
-                        limit_direction="both",
-                    ).values
+                # Linear between valid rows; the ends take the nearest value
+                series[gap_rows] = np.interp(gap_rows, valid_rows, series[valid_rows])
+            values[rows] = series
+        df[col] = values
 
     return df
 
@@ -627,94 +603,60 @@ def write_dwd_grid_to_zarr(
         mask_nn, inds_flat, -1
     )  # -1 marks "no neighbour within radius"
 
-    station_indexer = {sid: i for i, sid in enumerate(station_ids)}
-
     # -------------------------------------------------
-    # 2) Time indexing & sorting
+    # 2) Row of each (time, station) pair, -1 where a station has no row
     # -------------------------------------------------
-    df_sorted = df.sort_values(time_col)
-    unique_times = df_sorted[time_col].drop_duplicates().to_numpy()
+    unique_times = np.sort(df[time_col].unique())
     nt = len(unique_times)
-
     if nt == 0:
         raise ValueError("DWD MOSMIX station data has no valid times")
-
-    time_to_idx = {t: i for i, t in enumerate(unique_times)}
-    t_idx = df_sorted[time_col].map(time_to_idx).to_numpy()  # shape (n_rows,)
-
-    stn_full = df_sorted[station_col].to_numpy()
-    stn_idx_full = np.array([station_indexer[s] for s in stn_full], dtype=np.int64)
+    station_rows = np.full((nt, len(station_ids)), -1, dtype=np.int64)
+    station_rows[
+        np.searchsorted(unique_times, df[time_col].to_numpy()),
+        pd.Index(station_ids).get_indexer(df[station_col]),
+    ] = np.arange(len(df))
 
     # -------------------------------------------------
-    # 3) Expand row → neighbour grid indices (vectorized)
+    # 3) Candidate stations of each cell, nearest first
     # -------------------------------------------------
-    # Each row maps to k_max neighbours for its station
-    neigh_flat = inds_flat[stn_idx_full]  # (n_rows, k_max)
-    neigh_time = np.repeat(t_idx[:, None], k_max, axis=1)  # (n_rows, k_max)
-    neigh_dist = dist_rad[stn_idx_full]  # (n_rows, k_max)
-
-    # Flatten and filter invalid neighbours
-    flat_flat = neigh_flat.ravel()
-    flat_time = neigh_time.ravel()
-    flat_dist = neigh_dist.ravel()
-
-    valid = flat_flat >= 0
-    flat_flat = flat_flat[valid].astype(np.int64)
-    flat_time = flat_time[valid].astype(np.int64)
-    flat_dist = flat_dist[valid].astype(np.float32)
-
-    # Grid indices (y, x)
-    iy, ix = np.unravel_index(flat_flat, (ny, nx))
-    iy = iy.astype(np.int64)
-    ix = ix.astype(np.int64)
-
-    # Linear index for (time, y, x)
-    n_cells = nt * ny * nx
-    linear_index = flat_time * (ny * nx) + iy * nx + ix  # shape (n_valid,)
-
-    # Row indices expanded to neighbours
-    row_idx = np.arange(df_sorted.shape[0], dtype=np.int64)
-    row_idx_rep = np.repeat(row_idx[:, None], k_max, axis=1).ravel()[valid]
-
-    # Use station_id as a deterministic final tie-breaker when two stations are
-    # exactly the same distance from the same grid cell at the same time.
-    station_ids_full = df_sorted[station_col].astype(str).to_numpy()
-    station_sort_key = pd.to_numeric(station_ids_full, errors="coerce")
+    # The distances don't depend on the hour, so stations are ranked per cell once
+    # instead of once per row. station_id is a deterministic final tie-breaker when
+    # two stations are exactly the same distance from a cell.
+    pair_station, neighbour = np.nonzero(inds_flat >= 0)
+    pair_cell = inds_flat[pair_station, neighbour]
+    pair_dist = dist_rad[pair_station, neighbour].astype(np.float32)
+    station_sort_key = pd.to_numeric(station_ids.astype(str), errors="coerce")
     if pd.isna(station_sort_key).any():
-        station_sort_key = station_ids_full
-    station_sort_rep = np.repeat(station_sort_key[:, None], k_max, axis=1).ravel()[
-        valid
-    ]
+        station_sort_key = station_ids.astype(str)
+    order = np.lexsort((station_sort_key[pair_station], pair_dist, pair_cell))
+    pair_station = pair_station[order]
+    cells, first_pair, pair_cell = np.unique(
+        pair_cell[order], return_index=True, return_inverse=True
+    )
+    pair_rank = np.arange(pair_cell.size) - first_pair[pair_cell]
 
     # -------------------------------------------------
-    # 4) For each grid cell/time, find the nearest station (single pass)
+    # 4) For each time and cell, the row of the nearest station that has one
     # -------------------------------------------------
-    # Sort candidates by cell index, then distance, then station_id.
-    # lexsort uses the last key as the primary sort key.
-    order = np.lexsort((station_sort_rep, flat_dist, linear_index))
-    lin_sorted = linear_index[order]
-    dist_sorted = flat_dist[order]
-    row_sorted = row_idx_rep[order]
-
-    # Take the first candidate per unique cell index → nearest station
-    uniq_lin, idx_first = np.unique(lin_sorted, return_index=True)
-    best_lin = uniq_lin
-    best_dist = dist_sorted[idx_first]
-    best_row = row_sorted[idx_first]
-
-    # Enforce radius cutoff in radians
-    mask_radius = best_dist <= radius_rad
-    best_lin = best_lin[mask_radius]
-    best_row = best_row[mask_radius]
+    best_row = np.full((nt, cells.size), -1, dtype=np.int64)
+    for rank in range(pair_rank.max(initial=-1) + 1):
+        of_rank = pair_rank == rank
+        cell_rows = best_row[:, pair_cell[of_rank]]
+        best_row[:, pair_cell[of_rank]] = np.where(
+            cell_rows >= 0, cell_rows, station_rows[:, pair_station[of_rank]]
+        )
+    filled_time, filled_cell = np.nonzero(best_row >= 0)
+    best_row = best_row[filled_time, filled_cell]
+    best_lin = filled_time * (ny * nx) + cells[filled_cell]
 
     # -------------------------------------------------
     # 5) Fill and write one variable at a time
     # -------------------------------------------------
     process_chunk = CHUNK_SIZES["DWD"]
     for var_number, col in enumerate(var_cols):
-        grid = np.full(n_cells, np.nan, dtype=dtype)
+        grid = np.full(nt * ny * nx, np.nan, dtype=dtype)
         # Note: if the chosen row's value is NaN, the cell is NaN.
-        grid[best_lin] = df_sorted[col].to_numpy().astype(dtype)[best_row]
+        grid[best_lin] = df[col].to_numpy().astype(dtype)[best_row]
 
         var_ds = xr.Dataset(
             {

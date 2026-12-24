@@ -2261,7 +2261,7 @@ def interpolate_temporal_gaps_efficiently(
 
     Logic:
     1. Re-chunks data to be contiguous in time ('pencils').
-    2. Short-circuits empty (all-NaN) spatial chunks.
+    2. Works only on the cells that have a gap.
     3. Interpolates internal gaps (Linear by default, Nearest for specific vars).
     4. Extends short edges (Nearest neighbor / Forward & Back fill) for ALL vars.
 
@@ -2285,14 +2285,16 @@ def interpolate_temporal_gaps_efficiently(
 
     # Helper function applied to each Dask block
     def _interpolate_block(block, time_coords, method):
-        # OPTIMIZATION: Short-circuit empty blocks
-        # If the entire spatial chunk is NaN, return immediately.
-        if np.all(np.isnan(block)):
+        # interpolate_na makes a Python call per cell, so pass it only the cells with
+        # a gap. Most are entirely NaN (no station) or already complete.
+        missing = np.isnan(block)
+        has_gap = missing.any(axis=0) & ~missing.all(axis=0)
+        if not has_gap.any():
             return block
 
         # Wrap numpy block in DataArray for convenient Xarray methods
         da_temp = xr.DataArray(
-            block, dims=(time_dim, "y", "x"), coords={time_dim: time_coords}
+            block[:, has_gap], dims=(time_dim, "cell"), coords={time_dim: time_coords}
         )
 
         # 1. Interpolate Internal Gaps, leaving gaps longer than max_gap_hours alone.
@@ -2319,7 +2321,9 @@ def interpolate_temporal_gaps_efficiently(
         )
         filled = filled.where(~short_edge, filled.ffill(time_dim).bfill(time_dim))
 
-        return filled.values
+        result = block.copy()
+        result[:, has_gap] = filled.values
+        return result
 
     # Function to map over every variable
     def _process_variable(da_var):
