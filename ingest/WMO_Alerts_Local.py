@@ -938,17 +938,6 @@ def main() -> None:
     ys = np.arange(-60, 85, 0.0625)
     xs = np.arange(-180, 180, 0.0625)
 
-    lons, lats = np.meshgrid(xs, ys)
-
-    # Create GeoSeries of Points
-    gridPointsSeries = gpd.GeoDataFrame(
-        geometry=gpd.points_from_xy(lons.flatten(), lats.flatten()), crs="EPSG:4326"
-    )
-    gridPointsSeries["INDEX"] = gridPointsSeries.index
-    points_in_polygons = gpd.sjoin(
-        gridPointsSeries, wmo_gdf, predicate="within", how="inner"
-    )
-
     # Create a formatted string to save all the relevant fields in the zarr array.
     # "}{" separates fields and "~" separates alerts, and the API splits on
     # both, so neither may appear inside a field. Alert text does use "~":
@@ -957,7 +946,7 @@ def main() -> None:
     # operator; in the URL "~" is percent-encoded, which addresses the same
     # resource.
     def grid_field(column: str) -> pd.Series:
-        values = points_in_polygons[column].astype(str)
+        values = wmo_gdf[column].astype(str)
         values = values.str.replace("}{", "} {", regex=False)
         if column == "URL":
             return values.str.replace("~", "%7E", regex=False)
@@ -974,9 +963,11 @@ def main() -> None:
         "geocode_name",
         "geocode_value",
     ]
-    points_in_polygons["string"] = grid_field(grid_columns[0])
+    # One string per alert polygon, not per grid cell: a cell needs only its row numbers.
+    alert_strings = grid_field(grid_columns[0])
     for column in grid_columns[1:]:
-        points_in_polygons["string"] += "}{" + grid_field(column)
+        alert_strings += "}{" + grid_field(column)
+    alert_text = alert_strings.tolist()
 
     # Combine the formatted strings using "~" as a spacer (escaped inside fields above).
     # Keep one entry per alert as the API shows it: it reads only the first
@@ -986,7 +977,7 @@ def main() -> None:
     # often overlap (Canadian area polygons, DWD's polygon and its warn cell),
     # and a cell inside both would list the alert once per area. Their area
     # descriptions are merged instead; the API splits regions on ";".
-    def join_unique_alerts(values: pd.Series) -> str:
+    def join_unique_alerts(values: Iterable[str]) -> str:
         unique_alerts: dict[tuple[str, ...], tuple[list[str], list[str]]] = {}
         for value in values:
             fields = value.split("}{")
@@ -1005,41 +996,57 @@ def main() -> None:
             entries.append("}{".join(fields))
         return "~".join(entries)
 
-    df = (
-        points_in_polygons.groupby("INDEX")
-        .agg({"string": join_unique_alerts})
-        .reset_index()
+    alert_polygons = gpd.GeoDataFrame(
+        {"alert": range(len(wmo_gdf))},
+        geometry=wmo_gdf.geometry.values,
+        crs="EPSG:4326",
     )
-
-    # Merge back into primary geodataframe
-    gridPointsSeries = gridPointsSeries.merge(df, on="INDEX", how="left")
-
-    # Set empty data as blank
-    gridPointsSeries["string"] = gridPointsSeries["string"].fillna("")
-
-    # Concert to string
-    gridPointsSeries["string"] = gridPointsSeries["string"].astype(str)
-
-    # %% XR approach
-    gridPoints_XR = gridPointsSeries["string"].to_xarray()
-
-    # Reshape to 2D
-    gridPoints_XR2 = gridPoints_XR.values.astype(VariableLengthUTF8).reshape(lons.shape)
 
     # Write to zarr
     zarr_store = zarr.storage.LocalStore(forecast_process_dir + "/WMO_Alerts.zarr")
     zarr_array = zarr.create_array(
         store=zarr_store,
-        shape=gridPoints_XR2.shape,
+        shape=(len(ys), len(xs)),
         dtype=zarr.dtype.VariableLengthUTF8(),
         # The API reads this with zarr-python: tensorstore cannot read
-        # variable-length strings. The whole grid is written in one call below.
+        # variable-length strings.
         chunks=(FINAL_CHUNK_SIZES["ALERTS"],) * 2,
         shards=(FINAL_SHARD_SIZES["ALERTS"],) * 2,
         config={"write_empty_chunks": True},
         overwrite=True,
     )
-    zarr_array[:] = gridPoints_XR2
+
+    # The grid has 13 million points, so match and write one row of shards at a time
+    shard_rows = FINAL_SHARD_SIZES["ALERTS"]
+    for row in range(0, len(ys), shard_rows):
+        rows = slice(row, row + shard_rows)
+        lons, lats = np.meshgrid(xs, ys[rows])
+        grid_points = gpd.GeoDataFrame(
+            geometry=gpd.points_from_xy(lons.flatten(), lats.flatten()), crs="EPSG:4326"
+        )
+        points_in_polygons = gpd.sjoin(
+            grid_points, alert_polygons, predicate="within", how="inner"
+        )
+        alerts_in_cell = points_in_polygons.groupby(level=0)["alert"].agg(tuple)
+        # Neighbouring cells mostly have the same alerts, so each combination is
+        # joined once and its cells share the one string.
+        combined_text = {
+            cell_alerts: join_unique_alerts(alert_text[alert] for alert in cell_alerts)
+            for cell_alerts in set(alerts_in_cell)
+        }
+        # Cells without an alert are blank. dtype=object keeps references to the
+        # shared strings: pandas' own string type copies them.
+        grid_text = (
+            pd.Series(
+                [combined_text[cell_alerts] for cell_alerts in alerts_in_cell],
+                index=alerts_in_cell.index,
+                dtype=object,
+            )
+            .reindex(range(lons.size), fill_value="")
+            .to_numpy(dtype=object)
+            .reshape(lons.shape)
+        )
+        zarr_array[rows] = grid_text.astype(VariableLengthUTF8)
     close_store(zarr_store)
 
     # Publish to S3 or the local publish directory

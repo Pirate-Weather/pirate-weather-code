@@ -22,7 +22,11 @@ from API.constants.model_const import (
     RRFS,
     URMA,
 )
-from API.constants.shared_const import MISSING_DATA, PUBLISH_SCHEDULE_HOURS
+from API.constants.shared_const import (
+    MISSING_DATA,
+    PUBLISH_SCHEDULE_HOURS,
+    RETRY_START_HOURS,
+)
 from API.request.grid_indexing import GridIndexingResult
 from API.utils.geo import rounder
 
@@ -570,8 +574,9 @@ def next_update_time(metadata: SourceMetadata, now_timestamp: float) -> int | No
     The earliest expected publish of a new run among the sources used in the
     response (``metadata.used_sources``), from each one's run time and its
     ``PUBLISH_SCHEDULE_HOURS`` entry. A run that is overdue (a late ingest, or a
-    cycle that never came) rolls forward by whole cycles to the next scheduled
-    publish, so the value is never in the past. Sources without a schedule
+    cycle that never came) moves to the ingest's next check for late runs
+    (``RETRY_START_HOURS``), or else rolls forward by whole cycles to the next
+    scheduled publish, so the value is never in the past. Sources without a schedule
     (ETOPO1, ERA5) or without a run time are skipped.
 
     Args:
@@ -596,6 +601,11 @@ def next_update_time(metadata: SourceMetadata, now_timestamp: float) -> int | No
                 math.floor((now_timestamp - expected) / interval_seconds) + 1
             )
             expected += missed_cycles * interval_seconds
+            for retry_hours in RETRY_START_HOURS.get(source, ()):
+                retry = expected - interval_seconds + retry_hours * 3600
+                if retry > now_timestamp:
+                    expected = retry
+                    break
         if next_update is None or expected < next_update:
             next_update = expected
     return None if next_update is None else int(next_update)
