@@ -101,8 +101,12 @@ FINAL_CHUNK_SIZES = {
     "REPS": 5,
     "GDPS": 5,
     "GEPS": 5,
-    "RAQDPS": 25,
-    "RDAQA": 25,
+    # A request decodes the whole chunk for one cell (RDAQA) or a 3 x 3 square
+    # (RAQDPS, up to four chunks). At 25 cells that was 0.9 and 0.6 MB a request,
+    # more than any weather model; 5 cells reads in a fifth of the time for 9%
+    # (30 MB) more disk.
+    "RAQDPS": 5,
+    "RDAQA": 5,
     "SILAM": 5,
     # Same layout as the other models; with ~283 hours one chunk is 283 KB
     "URMA": 5,
