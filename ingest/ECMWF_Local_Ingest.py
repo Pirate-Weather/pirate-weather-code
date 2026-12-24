@@ -20,6 +20,8 @@ import re
 import shutil
 import time
 import warnings
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 import dask
 import dask.array as da
@@ -176,6 +178,8 @@ aws_access_key_id = os.environ.get("AWS_KEY", "")
 aws_secret_access_key = os.environ.get("AWS_SECRET", "")
 
 ECMWF_MAX_THREADS = positive_int_env("ecmwf_download_threads", 4)
+# Ensemble leads downloaded together, before the next batch
+ENSEMBLE_BATCH_LEADS = 8
 ECMWF_DOWNLOAD_RETRIES = positive_int_env("herbie_download_retries", 3)
 ECMWF_RETRY_SLEEP_SECONDS = positive_int_env("herbie_retry_sleep_seconds", 10)
 
@@ -235,7 +239,7 @@ def open_ifs_oper(grib_paths: list[str]) -> xr.Dataset:
 
 
 def write_ifs_ensemble_precip_stats(
-    grib_paths: list[str],
+    grib_paths: Iterable[str],
     lead_hours: list[int],
     zarr_path: str,
     member_count: int = ECMWF_IFS_MEMBER_COUNT,
@@ -249,23 +253,24 @@ def write_ifs_ensemble_precip_stats(
     At 0.1 degrees one lead is 50 members x 6.5 M cells (1.3 GB as float32), and
     a lazy multi-file cfgrib open peaked at 11 GB for a single lead. So each lead
     is decoded, reduced and appended to ``zarr_path`` on its own, holding only the
-    previous lead's totals for the differencing.
+    previous lead's totals for the differencing. ``grib_paths`` holds one file per
+    lead in any order, and may be a generator that is still downloading.
     """
-    paths_by_lead = {
-        int(re.search(r"-(\d+)h-enfo-", os.path.basename(path)).group(1)): path
-        for path in grib_paths
-    }
-    if sorted(paths_by_lead) != list(lead_hours):
-        raise RuntimeError(
-            f"IFS ensemble files cover leads {sorted(paths_by_lead)}, "
-            f"expected {lead_hours}"
-        )
 
     previous_total = None
     previous_lead = 0
+    remaining_paths = iter(grib_paths)
+    paths_by_lead = {}
     for lead in lead_hours:
+        while lead not in paths_by_lead:
+            path = next(remaining_paths, None)
+            if path is None:
+                raise RuntimeError(f"No IFS ensemble file covers lead {lead}")
+            file_lead = re.search(r"-(\d+)h-enfo-", os.path.basename(path)).group(1)
+            paths_by_lead[int(file_lead)] = path
+        grib_path = paths_by_lead.pop(lead)
         with xr.open_dataset(
-            paths_by_lead[lead],
+            grib_path,
             engine="cfgrib",
             decode_timedelta=False,
             backend_kwargs={"indexpath": ""},
@@ -275,8 +280,7 @@ def write_ifs_ensemble_precip_stats(
             longitude = ens["longitude"].values
             if float(ens["step"]) != lead:
                 raise RuntimeError(
-                    f"{paths_by_lead[lead]} holds step {float(ens['step'])}, "
-                    f"expected {lead}"
+                    f"{grib_path} holds step {float(ens['step'])}, expected {lead}"
                 )
 
         # tp accumulates from the run start: difference consecutive leads, keeping
@@ -477,20 +481,39 @@ def main() -> None:
     logger.info("Processing ECMWF run %s", base_time)
 
     # %% Download and convert the forecast: ensemble precipitation statistics
-    ens_paths = download_ecmwf_subset(
-        base_time, ECMWF_FORECAST_HOURS, "enfo", ECMWF_ENFO_MATCH_STRING
-    )
-    xr_ensoOut = write_ifs_ensemble_precip_stats(
-        ens_paths,
-        ECMWF_FORECAST_HOURS,
-        forecast_process_path + "_ens.zarr",
-        run_label=f"ECMWF IFS ensemble run {base_time}",
-    )
-
-    # Deterministic fields
-    ifs_paths = download_ecmwf_subset(
-        base_time, ECMWF_FORECAST_HOURS, "oper", ECMWF_OPER_MATCH_STRINGS
-    )
+    # The downloads wait on the network and the reduction uses one core, and each took
+    # 10-14 minutes, so leads are reduced while later ones, then the deterministic
+    # fields, still download.
+    with ThreadPoolExecutor(max_workers=1) as downloader:
+        ens_batches = [
+            downloader.submit(
+                download_ecmwf_subset,
+                base_time,
+                ECMWF_FORECAST_HOURS[start : start + ENSEMBLE_BATCH_LEADS],
+                "enfo",
+                ECMWF_ENFO_MATCH_STRING,
+            )
+            for start in range(0, len(ECMWF_FORECAST_HOURS), ENSEMBLE_BATCH_LEADS)
+        ]
+        oper_download = downloader.submit(
+            download_ecmwf_subset,
+            base_time,
+            ECMWF_FORECAST_HOURS,
+            "oper",
+            ECMWF_OPER_MATCH_STRINGS,
+        )
+        try:
+            xr_ensoOut = write_ifs_ensemble_precip_stats(
+                (path for batch in ens_batches for path in batch.result()),
+                ECMWF_FORECAST_HOURS,
+                forecast_process_path + "_ens.zarr",
+                run_label=f"ECMWF IFS ensemble run {base_time}",
+            )
+            # Deterministic fields
+            ifs_paths = oper_download.result()
+        except BaseException:
+            downloader.shutdown(cancel_futures=True)
+            raise
     ifs_mf = open_ifs_oper(ifs_paths)
 
     xarray_forecast_merged = step_to_valid_time(
