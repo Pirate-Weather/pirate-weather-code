@@ -17,7 +17,7 @@ wrong if the test is removed. The standard for adding tests is section 27 of
 ## Running the tests
 
 ```bash
-source .venvs/ingest-test/bin/pirate-env.sh   # after scripts/setup_ingest_test_env
+.venvs/ingest-test/bin/activate-pirate-ingest   # opens a shell; run scripts/setup_ingest_test_env first
 python -m pytest                               # tests/api + tests/ingest, ~8 s, offline
 ruff check . && ruff format --check .          # use the ruff version pinned in requirements-lint.txt (as CI does)
 ```

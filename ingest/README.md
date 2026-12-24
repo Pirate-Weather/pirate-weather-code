@@ -117,6 +117,7 @@ missed.
 ## Where the time goes
 
 Single production runs on 24 December, from their logs. Download speed varies a lot.
+The URMA and MOSMIX rows are from before #892 and #891.
 
 | Ingest | Stages |
 |---|---|
@@ -135,12 +136,11 @@ Single production runs on 24 December, from their logs. Download speed varies a 
 Unproven ideas, roughly in order of likely value. Measure before building any of them.
 
 1. **URMA rebuilds everything every hour.** It merges 283 hours of history to add one.
-   RTMA does the same with 48. Anything that reuses the previous hour's stack would remove
-   most of the largest CPU cost here. The merged stack isn't kept between runs, and pods
-   move between nodes, so it would need somewhere to live.
-2. **MOSMIX spends half its time before its first write**, in pandas and one big `lexsort`
-   over every station and hour. The station-to-cell matching mostly doesn't depend on the hour, so
-   it could be done once per station, if stations missing an hour are still handled.
+   RTMA does the same with 48. Since #892 the merge is a single pass, but reusing the previous
+   hour's result would still remove most of it. Nothing is kept between runs, and pods move
+   between nodes, so it would need somewhere to live.
+2. **MOSMIX** was about five times slower before #891, which rewrote its gap filling and station
+   matching. Profile it again before spending more time there.
 3. **ECMWF works in sequence**: download all the ensemble files, then reduce them one lead
    at a time, then the deterministic fields. Reducing leads while others download would
    overlap the two longest stages.
@@ -176,7 +176,7 @@ Set up with `scripts/setup_ingest_test_env`, or use the ingest image. Then run o
 code on the same cycle, each publishing to its own empty local directory:
 
 ```bash
-source .venvs/ingest-test/bin/pirate-env.sh
+.venvs/ingest-test/bin/activate-pirate-ingest      # opens a shell with everything set
 export save_type=Download zarr_store_workers=2
 export forecast_process_dir=/scratch/HRRR          # wiped by every run
 export forecast_path=/data/bench/old/HRRR          # use .../new/HRRR for the new code

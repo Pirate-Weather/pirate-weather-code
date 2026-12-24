@@ -758,7 +758,7 @@ results); the storage and read-path measurements behind the current design are i
 
 ## Environment and checks
 
-- Use the prepared environment: `source .venvs/ingest-test/bin/pirate-env.sh`
+- Use the prepared environment: `.venvs/ingest-test/bin/activate-pirate-ingest`, which opens a shell with it
   (Python 3.14, wgrib2 on `PATH`, all ingest and API dependencies).
 - Routine verification is `ruff check`, `ruff format --check .` and
   `python -m pytest` (offline; about 10 s). Use the ruff version pinned in
