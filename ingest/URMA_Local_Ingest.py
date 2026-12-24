@@ -19,7 +19,6 @@ import shutil
 import time
 import warnings
 
-import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -88,8 +87,8 @@ HOURLY_STORE_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 # before the final store moved to 5 x 5 chunks, so stores already on the history
 # remote still stack with new ones.
 URMA_HOURLY_PAD = 25
-# Spatial chunk of the local stack the final store is written from
-URMA_STACK_TILE = 50
+# Tiles merged at once: each holds every variable and hour of 200 x 200 cells
+URMA_MERGE_WORKERS = 4
 
 # Variables in the published store (cfgrib short names). The API reader puts the
 # valid times (the store's time attribute) in column 0, so zarr_vars[i] is
@@ -383,62 +382,30 @@ def main() -> None:
 
     # %% Stack the hourly stores into the (variable, time, y, x) layout
     ny, nx = hourly_stores[0][zarr_vars[0]].shape[-2:]
-
-    # Stacked one variable at a time into a local store, which reads the history
-    # once, aligned with the hourly stores' process_chunk tiles, and bounds
-    # memory. Its URMA_STACK_TILE chunks keep the final write's dask tiles small:
-    # with ~283 hours a process_chunk tile of every variable is ~450 MB.
-    stack_path = historic_process_dir + "/URMA_stack.zarr"
-    stack = zarr.create_array(
-        zarr.storage.LocalStore(stack_path),
+    process_chunks = da.core.normalize_chunks(
+        (len(zarr_vars), len(hourly_stores), process_chunk, process_chunk),
         shape=(len(zarr_vars), len(hourly_stores), ny, nx),
-        chunks=(1, len(hourly_stores), URMA_STACK_TILE, URMA_STACK_TILE),
-        dtype="float32",
-        overwrite=True,
     )
-    for var_index, dask_var in enumerate(zarr_vars):
-        # Stacking produces shape (n_files, 1, y, x); remove the singleton
-        # dimension before writing this variable's stack region.
-        dask_var_arrays_stack = da.stack(
-            [
-                da.from_zarr(hourly_store[dask_var], inline_array=True)
-                for hourly_store in hourly_stores
-            ],
-            axis=0,
-        )
-        dask_array_out = (
-            dask_var_arrays_stack.squeeze(axis=1)
-            .rechunk((len(hourly_stores), process_chunk, process_chunk))
-            .astype("float32")
-        )
 
-        with dask.config.set(scheduler="threads", num_workers=zarr_store_workers):
-            da.store(
-                dask_array_out[np.newaxis, ...],
-                stack,
-                regions=(
-                    slice(var_index, var_index + 1),
-                    slice(None),
-                    slice(None),
-                    slice(None),
-                ),
-                compute=True,
-            )
-        logger.info(
-            "Stacked URMA variable %s (%d/%d).",
-            dask_var,
-            var_index + 1,
-            len(zarr_vars),
-        )
-    close_store(stack.store)
+    def read_tile(block_info=None):
+        """Every variable and hour of one history chunk, straight from the hourly stores."""
+        _, _, rows, columns = block_info[None]["array-location"]
+        y, x = slice(*rows), slice(*columns)
+        tile = np.empty(block_info[None]["chunk-shape"], dtype="float32")
+        for var_index, dask_var in enumerate(zarr_vars):
+            for hour, hourly_store in enumerate(hourly_stores):
+                tile[var_index, hour] = hourly_store[dask_var][0, y, x]
+        return tile
 
     # %% Write the final store
+    # One pass: each task reads one tile (~410 MB) and the final shards are cut from
+    # it, so nothing is written to disk in between. Memory is a tile or two per thread.
     write_final_zarr(
-        da.from_zarr(stack_path),
+        da.map_blocks(read_tile, chunks=process_chunks, dtype="float32"),
         historic_process_dir + "/URMA_Hist.zarr",
         final_chunk,
         FINAL_SHARD_SIZES["URMA"],
-        zarr_store_workers,
+        min(zarr_store_workers, URMA_MERGE_WORKERS),
         zarr_vars,
         times=hourly_times_unix,
     )
