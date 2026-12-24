@@ -1315,30 +1315,36 @@ def _process_minute_items(
         "sleetIntensity",
     ]
 
-    for idx in range(61):
-        values = [
-            int(minuteTimes[idx]),
-            float(minuteIntensity_display[idx]),
-            float(minuteProbability_display[idx]),
-            float(minuteIntensityError_display[idx]),
-            minuteType[idx],
-            float(minuteRainIntensity_display[idx]),
-            float(minuteSnowIntensity_display[idx]),
-            float(minuteSleetIntensity_display[idx]),
-        ]
-        minuteItems.append(dict(zip(minuteKeys, values)))
-
-        values_si = [
-            int(minuteTimes[idx]),
-            float(minuteIntensity[idx]),
-            float(minuteProbability[idx]),
-            float(minuteIntensityError[idx]),
-            minuteType[idx],
-            float(minuteRainIntensity[idx]),
-            float(minuteSnowIntensity[idx]),
-            float(minuteSleetIntensity[idx]),
-        ]
-        minuteItems_si.append(dict(zip(minuteKeys, values_si)))
+    times = [int(value) for value in minuteTimes.tolist()]
+    for items, columns in (
+        (
+            minuteItems,
+            (
+                minuteIntensity_display,
+                minuteProbability_display,
+                minuteIntensityError_display,
+                minuteRainIntensity_display,
+                minuteSnowIntensity_display,
+                minuteSleetIntensity_display,
+            ),
+        ),
+        (
+            minuteItems_si,
+            (
+                minuteIntensity,
+                minuteProbability,
+                minuteIntensityError,
+                minuteRainIntensity,
+                minuteSnowIntensity,
+                minuteSleetIntensity,
+            ),
+        ),
+    ):
+        intensity, prob, error, rain, snow, sleet = (
+            column.tolist() for column in columns
+        )
+        for values in zip(times, intensity, prob, error, minuteType, rain, snow, sleet):
+            items.append(dict(zip(minuteKeys, values)))
 
     return minuteItems, minuteItems_si
 

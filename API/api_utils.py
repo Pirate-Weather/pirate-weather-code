@@ -1149,9 +1149,9 @@ def remove_conditional_fields(
     for item in data if isinstance(data, list) else [data]:
         if not isinstance(item, dict):
             continue  # skip non-dicts defensively
-        pop = item.pop  # cache bound method to avoid repeated lookups
-        for field in fields_to_remove:
-            pop(field, None)
+        # An item holds few of the ~60 fields, so find those before popping
+        for field in fields_to_remove.intersection(item):
+            del item[field]
         if downgrade_precip and item.get("precipType") in ("ice", "mixed"):
             item["precipType"] = PRECIP_TYPES["sleet"]
 

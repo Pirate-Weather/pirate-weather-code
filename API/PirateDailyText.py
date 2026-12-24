@@ -167,7 +167,7 @@ def _period_cloud_cover(cloud_covers):
     return statistics.median(valid_covers), False
 
 
-def _get_zone(time_zone):
+def get_zone(time_zone):
     """
     Returns the tzinfo for a time zone name.
 
@@ -470,6 +470,18 @@ def _new_period_data():
     }
 
 
+_PERIOD_OF_LOCAL_HOUR = tuple(
+    "night"
+    if hour < MORNING_START
+    else "morning"
+    if hour < AFTERNOON_START
+    else "afternoon"
+    if hour < EVENING_START
+    else "evening"
+    for hour in range(24)
+)
+
+
 def _period_of_each_hour(times, zone, mode):
     """The period name of every hour (see _get_period_name).
 
@@ -490,22 +502,20 @@ def _period_of_each_hour(times, zone, mode):
 
     start_hour = start_local.hour
     start_day = local_days[0]
+    if mode != "hour":
+        names = [_PERIOD_OF_LOCAL_HOUR[hour] for hour in local_hours]
+        period_names = list(dict.fromkeys(names))
+        index_of = {name: index for index, name in enumerate(period_names)}
+        return period_names, [index_of[name] for name in names]
+
     period_names = []
     period_of_hour = []
     for hour, day in zip(local_hours, local_days):
-        if hour < MORNING_START:
-            period = "night"
-        elif hour < AFTERNOON_START:
-            period = "morning"
-        elif hour < EVENING_START:
-            period = "afternoon"
-        else:
-            period = "evening"
-        if mode == "hour":
-            is_today = day == start_day or (
-                period == "night" and start_hour >= MORNING_START
-            )
-            period = ("today-" if is_today else "tomorrow-") + period
+        period = _PERIOD_OF_LOCAL_HOUR[hour]
+        is_today = day == start_day or (
+            period == "night" and start_hour >= MORNING_START
+        )
+        period = ("today-" if is_today else "tomorrow-") + period
         if period not in period_names:
             period_names.append(period)
         period_of_hour.append(period_names.index(period))
@@ -1421,7 +1431,7 @@ def calculate_day_text(
     # overnight", not "Light rain throughout the day" with the overnight
     # chance. Only when no period has enough likely precipitation are the
     # unlikely hours described instead, as "possible" precipitation.
-    zone = _get_zone(time_zone)
+    zone = get_zone(time_zone)
     aggregated = _aggregate_periods(hours, zone, mode, PRECIP_PROB_THRESHOLD)
     if not any(
         _is_precip_in_period(p_data, precip_text_threshold) for p_data in aggregated[1]
