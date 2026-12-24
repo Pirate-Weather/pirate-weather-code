@@ -42,6 +42,7 @@ from API.ingest_utils import (
     positive_int_env,
     publish_ingest_run,
     read_published_run_time,
+    validate_grib_stats,
     validate_stacked_time_alignment,
     write_final_zarr,
 )
@@ -53,7 +54,6 @@ loaded = load_dotenv(dotenv_path, override=True)
 from herbie.fast import Herbie_latest  # noqa: E402
 
 from API.ingest_grib_utils import (  # noqa: E402
-    check_grib_stats,
     download_and_validate_subset,
     run_checked,
 )
@@ -216,8 +216,8 @@ def _download_nbm_subset(
         download_max_threads=herbie_max_threads,
         download_verbose=False,
         wgrib2_exe=wgrib2_path.strip(),
-        # The probability and accumulation subsets are downloaded in two parts
-        # and validated together in main().
+        # Validated with the rewrite, in _nbm_grib_to_netcdf: the probability and
+        # accumulation subsets are downloaded in two parts and checked together.
         skip_wgrib2_validation=True,
     )
 
@@ -229,34 +229,32 @@ def _nbm_grib_to_netcdf(
     dataset_name: str,
     expected_valid_times: np.ndarray,
 ) -> str:
-    """Merge GRIBs, rewrite them over the full grid and export one NetCDF.
+    """Validate GRIBs, rewrite them over the full grid and export one NetCDF.
 
-    Raises if the NetCDF time axis is not the expected valid times.
+    Raises if a record is out of range, or if the NetCDF time axis is not the
+    expected valid times.
     """
-    merged_grib_path = forecast_process_path + file_tag + "_wgrib2_merged.grib2"
     order_grib_path = forecast_process_path + file_tag + "_wgrib2_merged_order.grib"
     nc_path = forecast_process_path + file_tag + "_wgrib2_merged.nc"
 
     stage_start = time.perf_counter()
+    # One wgrib2 pass both validates and rewrites the records: -s -stats prints each
+    # record's range, the gate that keeps corrupt GRIB data from being published,
+    # and -ijsmall_grib writes it. Checking first in a pass of its own decoded every
+    # field a second time (44 s for the main fields).
     substage_start = time.perf_counter()
-    run_checked(
-        "cat " + " ".join(grib_list) + f" | {wgrib2_path} - -grib {merged_grib_path}",
-        f"{dataset_name} wgrib2 GRIB merge",
-    )
-    _timing_log(
-        f"NBM_FORECAST stage={stage_tag}_merge_grib elapsed={time.perf_counter() - substage_start:.2f}s"
-    )
-
-    substage_start = time.perf_counter()
-    run_checked(
-        f"{wgrib2_path} {merged_grib_path} -ijsmall_grib {NBM_IJSMALL_GRID} "
+    grib_check = run_checked(
+        "cat "
+        + " ".join(grib_list)
+        + f" | {wgrib2_path} - -s -stats -ijsmall_grib {NBM_IJSMALL_GRID} "
         f"{order_grib_path}",
-        f"{dataset_name} wgrib2 grid reorder",
+        f"{dataset_name} GRIB validation and wgrib2 grid reorder",
     )
+    if not validate_grib_stats(grib_check):
+        raise RuntimeError(f"{dataset_name} failed GRIB validation.")
     _timing_log(
-        f"NBM_FORECAST stage={stage_tag}_reorder_grib elapsed={time.perf_counter() - substage_start:.2f}s"
+        f"NBM_FORECAST stage={stage_tag}_validate_reorder_grib elapsed={time.perf_counter() - substage_start:.2f}s"
     )
-    os.remove(merged_grib_path)
 
     substage_start = time.perf_counter()
     run_checked(
@@ -370,12 +368,6 @@ def main() -> None:
         f"NBM_FORECAST stage=download_main elapsed={time.perf_counter() - stage_start:.2f}s"
     )
 
-    stage_start = time.perf_counter()
-    check_grib_stats(grib_list, wgrib2_path, "NBM main forecast")
-    _timing_log(
-        f"NBM_FORECAST stage=validate_main elapsed={time.perf_counter() - stage_start:.2f}s"
-    )
-
     main_nc_path = _nbm_grib_to_netcdf(
         grib_list, "", "main", "NBM main", forecast_valid_times
     )
@@ -406,12 +398,6 @@ def main() -> None:
     )
 
     grib_list = gribList1 + gribList2
-    stage_start = time.perf_counter()
-    check_grib_stats(grib_list, wgrib2_path, "NBM PPROB")
-    _timing_log(
-        f"NBM_FORECAST stage=validate_pprob elapsed={time.perf_counter() - stage_start:.2f}s"
-    )
-
     prob_nc_path = _nbm_grib_to_netcdf(
         grib_list, "_prob", "pprob", "NBM PPROB", precip_valid_times
     )
@@ -442,12 +428,6 @@ def main() -> None:
     )
 
     grib_list = gribList1 + gribList2
-    stage_start = time.perf_counter()
-    check_grib_stats(grib_list, wgrib2_path, "NBM PACCUM")
-    _timing_log(
-        f"NBM_FORECAST stage=validate_paccum elapsed={time.perf_counter() - stage_start:.2f}s"
-    )
-
     accum_nc_path = _nbm_grib_to_netcdf(
         grib_list, "_accum", "paccum", "NBM PACCUM", precip_valid_times
     )
