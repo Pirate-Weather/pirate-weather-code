@@ -814,13 +814,12 @@ def _build_hourly_display(
         DATA_HOURLY["station_pressure"]: ROUNDING_RULES.get("stationPressure", 0),
     }
 
-    for idx_field, decimals in hourly_rounding_map.items():
-        if decimals == 0:
-            hourly_display[:, idx_field] = np.round(hourly_display[:, idx_field])
-        else:
-            hourly_display[:, idx_field] = np.round(
-                hourly_display[:, idx_field], decimals
-            )
+    # One np.round call per distinct number of decimals
+    columns_by_decimals = {}
+    for column, decimals in hourly_rounding_map.items():
+        columns_by_decimals.setdefault(decimals, []).append(column)
+    for decimals, columns in columns_by_decimals.items():
+        hourly_display[:, columns] = np.round(hourly_display[:, columns], decimals)
 
     return hourly_display
 
