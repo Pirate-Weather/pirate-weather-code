@@ -215,7 +215,7 @@ def test_next_update_is_the_earliest_future_refresh_of_the_used_sources():
 
     # A dropped source takes its run time with it
     metadata.drop("rtma_ru")
-    assert next_update_time(metadata, now) == utc(13, 15).timestamp()
+    assert next_update_time(metadata, now) == utc(13, 21).timestamp()
 
     metadata.used_sources = ["ETOPO1", "era5", "gefs"]
     assert next_update_time(metadata, now) is None
