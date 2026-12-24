@@ -162,6 +162,7 @@ Stop the sync while comparing, so old and new code read the same data.
 
 ```python
 """Save responses and time them: python bench.py old, then python bench.py new."""
+
 import json
 import os
 import statistics
@@ -175,8 +176,14 @@ from fastapi.testclient import TestClient
 import API.responseLocal as response
 
 PLACES = ["43.65,-79.38", "40.71,-74.01", "52.52,13.40", "-33.87,151.21", "-1.29,36.82"]
-QUERIES = ["", "version=2", "extend=hourly", "exclude=summary", "units=si&lang=fr",
-           "version=2&include=day_night_forecast"]
+QUERIES = [
+    "",
+    "version=2",
+    "extend=hourly",
+    "exclude=summary",
+    "units=si&lang=fr",
+    "version=2&include=day_night_forecast",
+]
 saved = {}
 with TestClient(response.app) as client:
     for query in QUERIES:
@@ -191,8 +198,10 @@ with TestClient(response.app) as client:
                 body.get("flags", {}).pop("processTime", None)
                 saved[f"{place}?{query}"] = body
         times.sort()
-        print(f"{query or 'default':40} median {statistics.median(times):5.1f} ms"
-              f"  p95 {times[int(0.95 * len(times))]:5.1f} ms")
+        print(
+            f"{query or 'default':40} median {statistics.median(times):5.1f} ms"
+            f"  p95 {times[int(0.95 * len(times))]:5.1f} ms"
+        )
 with open(f"bench-{sys.argv[1]}.json", "w") as handle:
     json.dump(saved, handle, sort_keys=True, indent=1)
 ```
