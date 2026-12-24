@@ -315,6 +315,7 @@ MODELS = (
         NORTH_AMERICA,
         "nbm",
         **scheduled("nbm"),
+        margin_hours=1.5,  # a cycle posted after :58 is taken an hour later
         # Leads past 36 h fall on different hours each cycle; one of these always
         # exists and is among the last posted (NBM_LATEST_CHECK_HOURS)
         probe=nbm_probe,
@@ -562,7 +563,8 @@ MODELS = (
         "NOAA",
         ALERTS,
         "nws-alerts",
-        (0.5, 0.05),
+        (1 / 6, 0.05),
+        margin_hours=0.5,
     ),
     Model(
         "WMO_Alerts",
