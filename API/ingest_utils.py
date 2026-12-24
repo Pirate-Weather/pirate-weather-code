@@ -541,6 +541,8 @@ def configure_zarr_limits(
             # Encodes a whole shard in one thread. The default pipeline passes every
             # inner chunk through asyncio on its own, and a store has 10^5 of them.
             "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            # Its own default is the node's core count
+            "codec_pipeline.max_workers": DASK_NUM_WORKERS,
         }
     )
     logger.info(

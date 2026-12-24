@@ -42,7 +42,7 @@ RUN pip install --no-cache-dir \
     "requests>=2.32" \
     "scipy>=1.11" \
     "xarray>=2024.1" \
-    "zarr>=3.4.2"
+    "zarr==3.4.2"
 
 COPY API /app/API
 COPY ingest /app/ingest
