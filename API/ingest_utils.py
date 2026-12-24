@@ -535,7 +535,14 @@ def configure_zarr_limits(
     # Local import keeps helper lightweight for non-zarr callers.
     import zarr
 
-    zarr.config.set({"async.concurrency": async_concurrency})
+    zarr.config.set(
+        {
+            "async.concurrency": async_concurrency,
+            # Encodes a whole shard in one thread. The default pipeline passes every
+            # inner chunk through asyncio on its own, and a store has 10^5 of them.
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+        }
+    )
     logger.info(
         "Configured zarr write parallelism: workers=%s, async_concurrency=%s",
         workers,
