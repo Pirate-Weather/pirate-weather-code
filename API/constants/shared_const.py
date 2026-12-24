@@ -206,3 +206,25 @@ PUBLISH_SCHEDULE_HOURS = {
     "rrfs_18-83": (6, 3.5),
     "rrfs_na_18-83": (6, 3.5),
 }
+
+# Hours after its first start that an ingest checks again for a run posted late.
+# This table must move with the schedules too.
+RETRY_START_HOURS = {
+    "ecmwf_ifs": (2,),
+    **dict.fromkeys(
+        (
+            "hrrr_18-48",
+            "gfs",
+            "aigfs",
+            "gefs",
+            "aigefs",
+            "ecmwf_aifs",
+            "hrdps",
+            "reps",
+            "gdps",
+            "geps",
+            "raqdps",
+        ),
+        (1, 2),
+    ),
+}

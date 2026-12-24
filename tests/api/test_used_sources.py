@@ -205,9 +205,13 @@ def test_next_update_is_the_earliest_future_refresh_of_the_used_sources():
     metadata.used_sources = ["ETOPO1", "era5", "gfs", "nbm", "ecmwf_ifs", "gefs"]
     assert next_update_time(metadata, now) == utc(13, 21).timestamp()
 
-    # IFS alone: overdue since 11:30, so the next cycle's publish at 23:30
+    # IFS alone: overdue since 11:30, so the check for late runs 2 h later, and
+    # once that has passed too, the next cycle's publish at 23:30
     metadata.used_sources = ["ecmwf_ifs"]
-    assert next_update_time(metadata, now) == utc(23, 30).timestamp()
+    assert next_update_time(metadata, now) == utc(13, 30).timestamp()
+    assert next_update_time(metadata, utc(13, 31).timestamp()) == (
+        utc(23, 30).timestamp()
+    )
 
     # RTMA-RU 12:00: the 12:15 analysis is published 25 min later
     metadata.used_sources = ["ETOPO1", "gfs", "nbm", "rtma_ru"]
