@@ -1125,16 +1125,19 @@ def build_hourly_block(
     # Global zeroing
     InterPhour[((InterPhour >= -0.01) & (InterPhour <= 0.01))] = 0
 
-    hourly_display = _build_hourly_display(
-        hour_array,
-        InterPhour,
-        tempUnits,
-        windUnit,
-        visUnits,
-        prepIntensityUnit,
-        prepAccumUnit,
-        station_pressure_inputs,
-    )
+    # Only the response objects read the display values
+    hourly_display = None
+    if display_hours is None or len(display_hours) > 0:
+        hourly_display = _build_hourly_display(
+            hour_array,
+            InterPhour,
+            tempUnits,
+            windUnit,
+            visUnits,
+            prepIntensityUnit,
+            prepAccumUnit,
+            station_pressure_inputs,
+        )
 
     (
         hourList,
