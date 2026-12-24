@@ -453,27 +453,27 @@ def main() -> None:
             )
 
     # %% Stack the hours into the (variable, time, y, x) layout
-    # Each store holds (1, y, x) per variable; concatenating gives (time, y, x).
-    # The gridded time stays in the hourly stores; the final store's times go in
-    # its time attribute.
-    stacked = da.stack(
-        [
-            da.concatenate(
-                [
-                    da.from_zarr(row_store[var], inline_array=True)
-                    for row_store in row_stores
-                ],
-                axis=0,
-            )
-            for var in zarr_vars
-        ],
-        axis=0,
+    # Each store holds (1, y, x) per variable. The gridded time stays in the
+    # hourly stores; the final store's times go in its time attribute.
+    ny, nx = row_stores[0][zarr_vars[0]].shape[-2:]
+    process_chunks = da.core.normalize_chunks(
+        (len(zarr_vars), RTMA_TIME_STEPS, process_chunk, process_chunk),
+        shape=(len(zarr_vars), RTMA_TIME_STEPS, ny, nx),
     )
-    if stacked.shape[1] != RTMA_TIME_STEPS:
-        raise RuntimeError(
-            f"RTMA run {base_time} has {stacked.shape[1]} rows, "
-            f"expected {RTMA_TIME_STEPS}"
-        )
+
+    def read_tile(block_info=None):
+        """Every variable and hour of one history chunk, straight from the hourly stores."""
+        _, _, rows, columns = block_info[None]["array-location"]
+        y, x = slice(*rows), slice(*columns)
+        tile = np.empty(block_info[None]["chunk-shape"], dtype="float32")
+        for var_index, dask_var in enumerate(zarr_vars):
+            for row, row_store in enumerate(row_stores):
+                tile[var_index, row] = row_store[dask_var][0, y, x]
+        return tile
+
+    # One task per tile (77 MB), as URMA does. A dask array per variable and hour
+    # was a graph of 46,000 chunk reads, and the merge took half as long again.
+    stacked = da.map_blocks(read_tile, chunks=process_chunks, dtype="float32")
     logger.info(
         "Merging %d hourly RTMA analyses into %s", RTMA_TIME_STEPS, stacked.shape
     )
