@@ -798,6 +798,8 @@ results); the storage and read-path measurements behind the current design are i
 
 ## Performance lessons from the end-to-end runs
 
+Baselines, stage timings and open ideas are in `ingest/README.md` and `API/README.md`.
+
 - Object-store latency, not bandwidth, sets the pace: anything that reads or
   writes many objects needs many requests in flight, or fewer, larger objects.
 - Uploads are bounded by bytes in flight (`upload_inflight_mib`) as well as count;
