@@ -112,21 +112,30 @@ def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run
     """
     # (newest analysis hour, what to do to the previous store, expected log text)
     runs = [
-        ("2026-12-24 20:00", None, "Full merge of the hourly stores: no readable"),
-        ("2026-12-24 21:00", None, "reusing 11 hours"),
-        ("2026-12-24 23:00", None, "reusing 10 hours"),
+        ("2026-12-24 10:00", None, "Full merge of the hourly stores: no readable"),
+        ("2026-12-24 17:00", None, "previous store is 7 h behind"),
+        ("2026-12-24 18:00", None, "reusing 11 hours"),
+        ("2026-12-24 20:00", None, "reusing 10 hours"),
         ("2026-12-25 00:00", None, "first analysis hour of a UTC day"),
         ("2026-12-25 06:00", None, "reusing 6 hours"),
-        ("2026-12-25 13:00", None, "previous store is 7 h behind"),
-        ("2026-12-25 14:00", "truncate shard", "Rolling forward failed"),
+        ("2026-12-25 12:00", None, "reusing 6 hours"),
+        ("2026-12-25 13:00", "truncate shard", "Rolling forward failed"),
         (
-            "2026-12-25 15:00",
+            "2026-12-25 14:00",
             "delete shard",
             "shards of the previous store are missing",
         ),
-        ("2026-12-25 16:00", "other precision", "rounded to a different precision"),
-        ("2026-12-25 17:00", "bad times", "Full merge of the hourly stores: previous"),
-        ("2026-12-25 18:00", "other layout", "different dtype, chunk or shard layout"),
+        ("2026-12-25 15:00", "other precision", "rounded to a different precision"),
+        ("2026-12-25 16:00", "bad times", "Full merge of the hourly stores: previous"),
+        ("2026-12-25 17:00", "other chunks", "different dtype, chunk or shard layout"),
+        ("2026-12-25 18:00", "other shards", "different dtype, chunk or shard layout"),
+        ("2026-12-25 19:00", "other dtype", "different dtype, chunk or shard layout"),
+        (
+            "2026-12-25 20:00",
+            "other hours",
+            "Full merge of the hourly stores: previous",
+        ),
+        ("2026-12-25 21:00", "other grid", "Rolling forward failed"),
     ]
     previous_store = None
     for newest_hour, change, expected_log in runs:
@@ -136,14 +145,22 @@ def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run
                 shard.unlink()
             else:
                 shard.write_bytes(shard.read_bytes()[: shard.stat().st_size // 2])
-        elif change in ("other precision", "bad times", "other layout"):
+        elif change is not None:
             metadata = json.loads((previous_store / "zarr.json").read_text())
             if change == "other precision":
                 metadata["attributes"]["keepbits"][0] += 1
             elif change == "bad times":
                 metadata["attributes"]["time"] = "not a list of times"
-            else:
+            elif change == "other chunks":
                 metadata["codecs"][0]["configuration"]["chunk_shape"][-1] = 10
+            elif change == "other shards":
+                metadata["chunk_grid"]["configuration"]["chunk_shape"][-1] = 300
+            elif change == "other dtype":
+                metadata["data_type"] = "float64"
+            elif change == "other hours":
+                metadata["shape"][1] += 1
+            elif change == "other grid":
+                metadata["shape"][-1] = 200
             (previous_store / "zarr.json").write_text(json.dumps(metadata))
 
         previous_store, log = run_urma(newest_hour)
@@ -155,7 +172,7 @@ def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run
     # An hour inside the reused window that this run had to archive again was
     # lost and rebuilt, so the previous store's copy of it must not be reused.
     next_times = (
-        pd.Timestamp("2026-12-25 19:00").timestamp()
+        pd.Timestamp("2026-12-25 22:00").timestamp()
         - 3600 * np.arange(HISTORY_HOURS, -1, -1)
     ).astype("int64")
     published = zarr.open_array(previous_store, mode="r")
