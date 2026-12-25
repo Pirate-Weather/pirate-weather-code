@@ -54,7 +54,9 @@ loaded = load_dotenv(dotenv_path, override=True)
 from herbie.fast import Herbie_latest  # noqa: E402
 
 from API.ingest_grib_utils import (  # noqa: E402
+    cat_gribs,
     download_and_validate_subset,
+    quote_path,
     run_checked,
 )
 
@@ -244,10 +246,8 @@ def _nbm_grib_to_netcdf(
     # field a second time (44 s for the main fields).
     substage_start = time.perf_counter()
     grib_check = run_checked(
-        "cat "
-        + " ".join(grib_list)
-        + f" | {wgrib2_path} - -s -stats -ijsmall_grib {NBM_IJSMALL_GRID} "
-        f"{order_grib_path}",
+        f"{cat_gribs(grib_list)} | {quote_path(wgrib2_path.strip())} - -s -stats "
+        f"-ijsmall_grib {NBM_IJSMALL_GRID} {quote_path(order_grib_path)}",
         f"{dataset_name} GRIB validation and wgrib2 grid reorder",
     )
     if not validate_grib_stats(grib_check):
