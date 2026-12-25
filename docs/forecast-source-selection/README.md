@@ -157,8 +157,9 @@ order (`prepare_data_inputs` in `API/data_inputs.py`):
 3. **Otherwise snow.** GFS is dry there, missing, or excluded, and it is cold enough.
 
 Without an analysed temperature or dew point, step 1 is skipped, and an hour GFS has no
-type for goes through the usual fallback. As for every source, rain at or below -1 C is
-then reported as freezing rain.
+type for is rain or snow by the wet bulb of whichever source gave its temperature and dew
+point (`API/hourly/block.py`). As for every source, rain at or below -1 C is then reported
+as freezing rain.
 
 GFS is used because it keeps past hours for all of RTMA's window; NBM and GEFS do not.
 Checked against 26,790 reports of rain, snow or ice from weather stations on 28 days from
@@ -171,8 +172,14 @@ November 2025 to April 2026, every second hour:
 | Wet bulb only | 93.4% | 91.5% | 99.2% | 0% | 0% |
 | This rule with NBM's type instead of GFS's | 90.6% | 96.3% | 83.1% | 34% | 0% |
 
-- **Freezing rain is missed more often than not:** it depends on warm air aloft. There were
-  263 reports of it, and only 23 of sleet, so treat that column as a rough guide.
+- **Freezing rain is the weak spot,** because it depends on warm air aloft. More than half of
+  it is missed, and when the rule says freezing rain it is right about a third of the time
+  (113 of 352; most of the rest was rain or snow). There were 263 reports of it, and only 23
+  of sleet, so treat those columns as a rough guide.
+- **How it was scored:** GFS's type is from its 1 to 6 hour forecast, as in the store, and the
+  wet bulb from RTMA at the station's own grid cell, where the analysis is at its best. The
+  121 reports of mixed types count as right if the type is one of them; the columns by type
+  leave them out.
 - GFS has no precipitation in about a quarter of the hours RTMA does, so step 3 and the
   wet bulb matter.
 - GEFS scored 95.3% against GFS's 94.8% on a smaller sample (00, 06, 12 and 18 UTC), but
