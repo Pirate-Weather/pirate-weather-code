@@ -13,6 +13,7 @@ analysis.
 Alexander Rey, August 2026
 """
 
+import json
 import logging
 import os
 import shutil
@@ -21,6 +22,7 @@ import warnings
 
 import dask.array as da
 import numpy as np
+import obstore
 import pandas as pd
 import xarray as xr
 import zarr
@@ -35,11 +37,13 @@ from API.ingest_utils import (
     CHUNK_SIZES,
     FINAL_CHUNK_SIZES,
     FINAL_SHARD_SIZES,
+    KEEPBITS,
     VALID_DATA_MAX,
     VALID_DATA_MIN,
     close_store,
     configure_herbie_request_timeouts,
     configure_zarr_writes,
+    download_history_stores,
     earth_relative_wind_components,
     history_store_exists,
     make_herbie_save_dir,
@@ -89,6 +93,11 @@ HOURLY_STORE_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 URMA_HOURLY_PAD = 25
 # Tiles merged at once: each holds every variable and hour of 200 x 200 cells
 URMA_MERGE_WORKERS = 4
+# The previous published store is reused only this many hours back. A longer gap
+# means runs were missed, and a full merge is the safer way to catch up.
+URMA_MAX_ROLL_HOURS = 6
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
 
 # Variables in the published store (cfgrib short names). The API reader puts the
 # valid times (the store's time attribute) in column 0, so zarr_vars[i] is
@@ -149,6 +158,183 @@ def download_urma_analysis(valid_time: pd.Timestamp, herbie_save_dir: str) -> No
     )
 
 
+def open_previous_published_store(forecast_remote, local_dir: str):
+    """Open the store URMA_Hist.current.json points at, with only its metadata
+    downloaded so far.
+
+    Returns ``(array, store name, None)``, or ``(None, None, reason)`` when there
+    is no published store (first run, new ingest version) or its metadata cannot
+    be read. Publishing keeps the version before the current one, and URMA runs
+    never overlap, so the store cannot be deleted while this run reads it.
+    """
+    try:
+        pointer = json.loads(
+            bytes(obstore.get(forecast_remote, "URMA_Hist.current.json").bytes())
+        )
+        store_name = pointer["store"]
+        metadata = obstore.get(forecast_remote, f"{store_name}/zarr.json").bytes()
+        local_path = os.path.join(local_dir, store_name)
+        os.makedirs(local_path, exist_ok=True)
+        with open(os.path.join(local_path, "zarr.json"), "wb") as metadata_file:
+            metadata_file.write(metadata)
+        array = zarr.open_array(
+            zarr.storage.LocalStore(local_path, read_only=True), mode="r"
+        )
+    except (
+        OSError,
+        obstore.exceptions.BaseError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+    ) as exc:
+        return None, None, f"no readable previous store ({exc})"
+    return array, store_name, None
+
+
+def reusable_hours(previous_store, hourly_times_unix: np.ndarray) -> tuple[int, str]:
+    """How many leading hours of this run the previous published store can supply.
+
+    Returns ``(hours, reason)``; 0 hours means a full merge from the hourly
+    stores. The previous store is this run's stack a few hours earlier, already
+    rounded, and rounding a rounded value changes nothing, so reusing it gives
+    the same store as a full merge. It is reused only when it is exactly what
+    this code would have written, and never across a UTC midnight: the first run
+    of each day merges every hourly store again, so a wrong value in a published
+    store is not carried for the 12 days it would otherwise take to age out.
+    That rule needs no record of the last rebuild. A run that is skipped, fails
+    or finds nothing new publishes nothing, so the next run still sees a store
+    from the day before and rebuilds.
+    """
+    final_chunk = FINAL_CHUNK_SIZES["URMA"]
+    shard = FINAL_SHARD_SIZES["URMA"]
+    hours = len(hourly_times_unix)
+    if previous_store.shape[:2] != (len(zarr_vars), hours):
+        return 0, f"previous store is {previous_store.shape}"
+    if (
+        previous_store.dtype != np.dtype("float32")
+        or previous_store.chunks != (len(zarr_vars), hours, final_chunk, final_chunk)
+        or previous_store.shards != (len(zarr_vars), hours, shard, shard)
+    ):
+        return 0, "previous store has a different dtype, chunk or shard layout"
+    if previous_store.attrs.get("variables") != list(zarr_vars):
+        return 0, "previous store holds different variables"
+    if previous_store.attrs.get("keepbits") != [KEEPBITS[var] for var in zarr_vars]:
+        return 0, "previous store was rounded to a different precision"
+
+    previous_times = np.asarray(previous_store.attrs.get("time", []))
+    if len(previous_times) != hours:
+        return 0, "previous store has a different number of times"
+    hours_behind = int((hourly_times_unix[-1] - previous_times[-1]) // SECONDS_PER_HOUR)
+    if not 1 <= hours_behind <= URMA_MAX_ROLL_HOURS:
+        return 0, f"previous store is {hours_behind} h behind"
+    if not np.array_equal(
+        previous_times[hours_behind:], hourly_times_unix[:-hours_behind]
+    ):
+        return 0, "previous store's hours do not line up with this run's"
+    if (
+        previous_times[-1] // SECONDS_PER_DAY
+        != hourly_times_unix[-1] // SECONDS_PER_DAY
+    ):
+        return 0, "first run of the UTC day rebuilds from the hourly stores"
+    return hours - hours_behind, f"previous store is {hours_behind} h behind"
+
+
+def write_merged_store(
+    store_path: str,
+    previous_store,
+    hourly_stores: list,
+    hourly_times_unix: np.ndarray,
+    zarr_store_workers: int,
+) -> None:
+    """Write the final store: the hours ``previous_store`` holds (none when it is
+    None), then one hour from each of ``hourly_stores``."""
+    reused_hours = len(hourly_times_unix) - len(hourly_stores)
+    ny, nx = hourly_stores[0][zarr_vars[0]].shape[-2:]
+    if previous_store is not None and previous_store.shape[2:] != (ny, nx):
+        raise ValueError(
+            f"Previous URMA store grid {previous_store.shape[2:]} is not {(ny, nx)}"
+        )
+    # A full merge reads the hourly stores' 200-cell chunks. A reused store is
+    # read a shard at a time, so a task holds 100 MB instead of 410 MB.
+    tile_size = (
+        CHUNK_SIZES["URMA"] if previous_store is None else FINAL_SHARD_SIZES["URMA"]
+    )
+    process_chunks = da.core.normalize_chunks(
+        (len(zarr_vars), len(hourly_times_unix), tile_size, tile_size),
+        shape=(len(zarr_vars), len(hourly_times_unix), ny, nx),
+    )
+
+    def read_tile(block_info=None):
+        """Every variable and hour of one tile: the reused hours from the previous
+        store, the rest straight from the hourly stores."""
+        _, _, rows, columns = block_info[None]["array-location"]
+        y, x = slice(*rows), slice(*columns)
+        tile = np.empty(block_info[None]["chunk-shape"], dtype="float32")
+        if previous_store is not None:
+            tile[:, :reused_hours] = previous_store[:, -reused_hours:, y, x]
+        for var_index, dask_var in enumerate(zarr_vars):
+            for hour, hourly_store in enumerate(hourly_stores, start=reused_hours):
+                tile[var_index, hour] = hourly_store[dask_var][0, y, x]
+        return tile
+
+    # One pass: each task reads one tile and the final shards are cut from it, so
+    # nothing is written to disk in between. Memory is a tile or two per thread.
+    write_final_zarr(
+        da.map_blocks(read_tile, chunks=process_chunks, dtype="float32"),
+        store_path,
+        FINAL_CHUNK_SIZES["URMA"],
+        FINAL_SHARD_SIZES["URMA"],
+        min(zarr_store_workers, URMA_MERGE_WORKERS),
+        zarr_vars,
+        times=hourly_times_unix,
+        # Lets the next run see that this store was rounded as it would round it
+        extra_attributes={"keepbits": [KEEPBITS[var] for var in zarr_vars]},
+    )
+
+
+def merge_hourly_stores(
+    history_remote,
+    hourly_store_names: list[str],
+    hourly_times_unix: np.ndarray,
+    previous_store,
+    store_path: str,
+    zarr_store_workers: int,
+) -> None:
+    """Download the named hourly stores (the last hours of the run), check each
+    holds its hour, and write the final store from them and ``previous_store``.
+
+    Every hour was stored before the merge, so a missing one means it was lost.
+    The API reads the hourly rows by position, so skipping it would shift every
+    later hour; open_history_store fails instead.
+    """
+    hourly_stores = open_history_arrays(
+        history_remote,
+        hourly_store_names,
+        hourly_store_vars,
+        historic_process_dir + "/History",
+    )
+    # Read one scalar from each store instead of constructing spatial Dask graphs
+    # merely to extract their timestamps. The stored time is float32 (rounded by
+    # up to a minute at current epochs), so it is compared in float32 and the
+    # final store's times are the exact hours.
+    stored_times = map_history_stores(
+        lambda store: store["time"][0, 0, 0], hourly_stores
+    )
+    for name, stored_time, expected_time in zip(
+        hourly_store_names,
+        stored_times,
+        hourly_times_unix[-len(hourly_stores) :],
+        strict=True,
+    ):
+        if stored_time != np.float32(expected_time):
+            raise RuntimeError(
+                f"{name} holds time {stored_time}, expected {expected_time}"
+            )
+    write_merged_store(
+        store_path, previous_store, hourly_stores, hourly_times_unix, zarr_store_workers
+    )
+
+
 def main() -> None:
     """Run the URMA ingest."""
     logging.basicConfig(
@@ -161,7 +347,6 @@ def main() -> None:
     )
 
     process_chunk = CHUNK_SIZES["URMA"]
-    final_chunk = FINAL_CHUNK_SIZES["URMA"]
 
     # Start each run from an empty processing directory
     shutil.rmtree(historic_process_dir, ignore_errors=True)
@@ -341,10 +526,7 @@ def main() -> None:
 
         publish_history_store(hourly_tmp_zarr_path, history_remote, hourly_store_name)
 
-    # %% Open the hourly stores for the history merge
-    # Every hour was stored above, so a missing one means it was lost. The API
-    # reads the hourly rows by position, so skipping it would shift every later
-    # hour; open_history_store fails instead.
+    # %% The hours and hourly stores of this run
     hourly_times = [
         pd.Timestamp(base_time - pd.Timedelta(hours=i))
         for i in range(his_period, -1, -1)
@@ -353,62 +535,66 @@ def main() -> None:
         "URMA_Hist_" + hourly_time.strftime(HOURLY_STORE_TIMESTAMP_FORMAT) + ".zarr"
         for hourly_time in hourly_times
     ]
-    hourly_stores = open_history_arrays(
-        history_remote,
-        hourly_store_names,
-        hourly_store_vars,
-        historic_process_dir + "/History",
-    )
-    logger.info("Starting final URMA merge from %d hourly stores.", len(hourly_stores))
-
-    # %% Validate each stored analysis time against its hour
-    # Read one scalar from each store instead of constructing spatial Dask graphs
-    # merely to extract their timestamps. The stored time is float32 (rounded by
-    # up to a minute at current epochs), so it is compared in float32 and the
-    # final store's times are the exact hours.
     hourly_times_unix = np.asarray(
         [hourly_time.timestamp() for hourly_time in hourly_times], dtype="int64"
     )
-    stored_times = map_history_stores(
-        lambda store: store["time"][0, 0, 0], hourly_stores
+
+    # %% Reuse the previous published store for the hours it already holds
+    # Only the previous store's metadata is fetched to decide; its 5.8 GB of
+    # shards are downloaded when they will be used.
+    previous_dir = historic_process_dir + "/Previous"
+    previous_store, previous_name, reason = open_previous_published_store(
+        forecast_remote, previous_dir
     )
-    for name, stored_time, expected_time in zip(
-        hourly_store_names, stored_times, hourly_times_unix, strict=True
-    ):
-        if stored_time != np.float32(expected_time):
-            raise RuntimeError(
-                f"{name} holds time {stored_time}, expected {expected_time}"
+    reused_hours = 0
+    if previous_store is not None:
+        reused_hours, reason = reusable_hours(previous_store, hourly_times_unix)
+
+    final_store_path = historic_process_dir + "/URMA_Hist.zarr"
+    if reused_hours:
+        logger.info(
+            "Rolling the previous published store forward (%s): reusing %d hours",
+            reason,
+            reused_hours,
+        )
+        try:
+            download_history_stores(forecast_remote, [previous_name], previous_dir)
+            merge_hourly_stores(
+                history_remote,
+                hourly_store_names[reused_hours:],
+                hourly_times_unix,
+                previous_store,
+                final_store_path,
+                zarr_store_workers,
             )
-
-    # %% Stack the hourly stores into the (variable, time, y, x) layout
-    ny, nx = hourly_stores[0][zarr_vars[0]].shape[-2:]
-    process_chunks = da.core.normalize_chunks(
-        (len(zarr_vars), len(hourly_stores), process_chunk, process_chunk),
-        shape=(len(zarr_vars), len(hourly_stores), ny, nx),
-    )
-
-    def read_tile(block_info=None):
-        """Every variable and hour of one history chunk, straight from the hourly stores."""
-        _, _, rows, columns = block_info[None]["array-location"]
-        y, x = slice(*rows), slice(*columns)
-        tile = np.empty(block_info[None]["chunk-shape"], dtype="float32")
-        for var_index, dask_var in enumerate(zarr_vars):
-            for hour, hourly_store in enumerate(hourly_stores):
-                tile[var_index, hour] = hourly_store[dask_var][0, y, x]
-        return tile
-
-    # %% Write the final store
-    # One pass: each task reads one tile (~410 MB) and the final shards are cut from
-    # it, so nothing is written to disk in between. Memory is a tile or two per thread.
-    write_final_zarr(
-        da.map_blocks(read_tile, chunks=process_chunks, dtype="float32"),
-        historic_process_dir + "/URMA_Hist.zarr",
-        final_chunk,
-        FINAL_SHARD_SIZES["URMA"],
-        min(zarr_store_workers, URMA_MERGE_WORKERS),
-        zarr_vars,
-        times=hourly_times_unix,
-    )
+        except (
+            OSError,
+            obstore.exceptions.BaseError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+        ):
+            # A previous store that cannot be read back (a damaged shard) must not
+            # fail every run until the daily rebuild: merge everything instead.
+            logger.exception("Rolling forward failed; merging every hourly store")
+            reused_hours = 0
+            for partial in (
+                final_store_path,
+                previous_dir,
+                historic_process_dir + "/History",
+            ):
+                shutil.rmtree(partial, ignore_errors=True)
+    else:
+        logger.info("Full merge of the hourly stores: %s", reason)
+    if not reused_hours:
+        merge_hourly_stores(
+            history_remote,
+            hourly_store_names,
+            hourly_times_unix,
+            None,
+            final_store_path,
+            zarr_store_workers,
+        )
     logger.info("Final URMA store written")
 
     # %% Publish the store, then the run time the API uses to detect it

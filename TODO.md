@@ -65,6 +65,25 @@ peak of the largest shards (GFS, NBM, ECMWF) in the next end-to-end run.
 
 ## Done
 
+### URMA rolls its published store forward (2026-12-25)
+URMA merged 283 hourly stores every hour to add one. The store it published an hour
+earlier already holds 282 of those hours, rounded, so a run now downloads that store and
+reads only the missing hours from the hourly stores (`reusable_hours`,
+`write_merged_store` in `ingest/URMA_Local_Ingest.py`). Bitrounding a rounded value
+changes nothing, so the store is the one a full merge gives: all 385 files matched after
+three rolls in a row and after a two-hour gap. On a b3-16 with production limits and
+local stores: 296-299 s to 93-127 s, CPU 600 s to 305 s, peak process memory 4.1-6.1 GiB
+to 1.8-4.0 GiB (it varies with Python's hash seed).
+
+The first run of each UTC day still merges every hourly store (about 340 s), so a wrong
+value in a published store lasts a day at most; the rule compares the previous store's
+newest hour with this run's, so a skipped or failed run moves the rebuild to the next
+run. Anything unexpected about the previous store (missing, other variables, `KEEPBITS`,
+layout, hours, more than 6 h behind, or a shard that fails to read) also gives a full
+merge. The store's attributes now record `keepbits`. Not measured: fetching the previous
+store (5.8 GB, 385 objects) from object storage instead of the hourly stores (18 GB,
+5,943 objects, 44-54 s in production).
+
 ### GEPS/REPS precipitation type by member vote (2026-11-25)
 [#851](https://github.com/Pirate-Weather/pirate-weather-code/issues/851): GEPS and REPS
 have no categorical type, and the API typed an hour by the largest type mean, so a couple

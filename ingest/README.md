@@ -66,6 +66,23 @@ Fewer copies are worth looking for, but measure peak memory.
 archive each earlier run as its own store, then download and merge all of them on every
 run.
 
+**URMA rolls its published store forward** instead. Its store is 283 hourly rows, and the
+store published an hour earlier already holds 282 of them, rounded. A run downloads that
+store, drops its oldest hours and reads only the new ones from the hourly stores
+(`reusable_hours`, `write_merged_store`). Rounding a rounded value changes nothing, so the
+result is the same store a full merge gives. It merges every hourly store instead when:
+
+- it is the first run of a UTC day, so a wrong value in a published store lasts a day at
+  most. The rule compares the previous store's newest hour with this run's, so it needs
+  no record of the last rebuild, and a skipped or failed run only moves the rebuild to
+  the next run;
+- there is no previous store, or it is not what this code would write: other variables,
+  precision (`KEEPBITS`), chunks, shards, grid or hours, or more than six hours behind;
+- reading the previous store fails part-way.
+
+The log says which path ran and why. A hand-rebuilt hourly store reaches the published
+store at the next full merge, not the next run.
+
 Shared code is in `API/ingest_utils.py` (stores, publishing, history, interpolation) and
 `API/ingest_grib_utils.py` (downloads, wgrib2).
 
@@ -135,10 +152,9 @@ The URMA and MOSMIX rows are from before #892 and #891.
 
 Unproven ideas, roughly in order of likely value. Measure before building any of them.
 
-1. **URMA rebuilds everything every hour.** It merges 283 hours of history to add one.
-   RTMA does the same with 48. Since #892 the merge is a single pass, but reusing the previous
-   hour's result would still remove most of it. Nothing is kept between runs, and pods move
-   between nodes, so it would need somewhere to live.
+1. **RTMA rebuilds its 48 hours every hour.** URMA no longer does (see "The common
+   pipeline"): it rolls the previous published store forward. RTMA could do the same, for
+   a smaller gain.
 2. **MOSMIX** was about five times slower before #891, which rewrote its gap filling and station
    matching. Profile it again before spending more time there.
 3. **ECMWF works in sequence**: download all the ensemble files, then reduce them one lead
