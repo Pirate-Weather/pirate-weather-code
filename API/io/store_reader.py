@@ -67,6 +67,8 @@ TS_CONTEXT = ts.Context(
 FORECAST_STORES = (
     ("GFS_Zarr", "GFS"),
     ("URMA_Zarr", "URMA_Hist"),
+    # The last 48 hourly RTMA analyses, read for Time Machine only (like URMA)
+    ("RTMA_Zarr", "RTMA"),
     ("SubH_Zarr", "SubH"),
     ("HRRR_6H_Zarr", "HRRR_6H"),
     ("ECMWF_Zarr", "ECMWF"),
@@ -101,7 +103,11 @@ ALERT_STORES = (
     ("WMO_Alerts_Zarr", "WMO_Alerts"),
 )
 # TimeMachine only needs the stores that hold history.
-TIMEMACHINE_STORES = (("GFS_Zarr", "GFS"), ("URMA_Zarr", "URMA_Hist"))
+TIMEMACHINE_STORES = (
+    ("GFS_Zarr", "GFS"),
+    ("URMA_Zarr", "URMA_Hist"),
+    ("RTMA_Zarr", "RTMA"),
+)
 # Static elevation grid, synced once and never versioned.
 ETOPO_STORE_NAME = "ETOPO_DA_C"
 # (ZarrStores attribute, file name) of the pickles the ingests publish next to
@@ -283,6 +289,7 @@ class ZarrStores:
     HRRR_6H_Zarr: ModelStore | None = None
     GFS_Zarr: ModelStore | None = None
     URMA_Zarr: ModelStore | None = None
+    RTMA_Zarr: ModelStore | None = None
     ECMWF_Zarr: ModelStore | None = None
     NBM_Zarr: ModelStore | None = None
     GEFS_Zarr: ModelStore | None = None

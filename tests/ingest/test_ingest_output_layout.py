@@ -246,6 +246,9 @@ LAYOUTS = [
     pytest.param("RTMA-RU_Local_Ingest", "RTMA_RU", _ANALYSIS_LAYOUT, id="rtma_ru"),
     pytest.param("URMA_Local_Ingest", "URMA", _ANALYSIS_LAYOUT, id="urma"),
     pytest.param(
+        "RTMA_Local_Ingest", "RTMA", {**_ANALYSIS_LAYOUT, "accum": "tp"}, id="rtma"
+    ),
+    pytest.param(
         "DWD_Mosmix_Local_Ingest",
         "DWD_MOSMIX",
         {
