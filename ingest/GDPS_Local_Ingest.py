@@ -22,6 +22,7 @@ import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
+import zarr
 from dotenv import find_dotenv, load_dotenv
 
 from API.constants.shared_const import INGEST_VERSION_STR
@@ -42,12 +43,12 @@ from API.ingest_utils import (
     deaccumulate_to_hourly_rate,
     interp_time_take_blend,
     make_herbie_save_dir,
-    mask_invalid_data,
     open_remote,
     pad_to_chunk_size,
     positive_int_env,
     publish_ingest_run,
     read_published_run_time,
+    stack_process_tiles,
     validate_stacked_time_alignment,
     write_final_zarr,
 )
@@ -449,38 +450,23 @@ def main() -> None:
     ).compute()
     validate_stacked_time_alignment(stacked_timesUnix, npForecastTimes)
 
-    daskVarArrayList = []
-    for dask_var in zarr_vars:
-        daskForecastArray = da.from_zarr(
-            forecast_process_path + "_.zarr", component=dask_var, inline_array=True
-        )
-        daskVarArrayList.append(
-            daskForecastArray.rechunk(
-                (len(stacked_timesUnix), process_chunk, process_chunk)
-            ).astype("float32")
-        )
-
     # CIN and the K index are valid far below the global VALID_DATA_MIN (-100):
     # CIN reaches about -1700 J/kg and the K index about -175 in cold, dry polar
     # air. Masking them would publish gaps in real model output (and drop the
     # strong caps the thunderstorm suppressor relies on), so both are exempt;
     # the API bounds them with CLIP_CIN and CLIP_K_INDEX.
-    daskVarArrayListMergeNaN = mask_invalid_data(
-        da.stack(daskVarArrayList, axis=0),
-        ignoreAxis=[zarr_vars.index("CIN_surface"), zarr_vars.index("KX_surface")],
+    forecast_group = zarr.open_group(forecast_process_path + "_.zarr", mode="r")
+    daskVarArrayStack = stack_process_tiles(
+        [[forecast_group[dask_var]] for dask_var in zarr_vars],
+        process_chunk,
+        unmasked_variables=[
+            zarr_vars.index("CIN_surface"),
+            zarr_vars.index("KX_surface"),
+        ],
     )
 
-    # Write the stacked array to disk before interpolating; doing both in one
-    # graph overflows memory
-    with dask.config.set(scheduler="threads", num_workers=zarr_store_workers):
-        daskVarArrayListMergeNaN.to_zarr(
-            forecast_process_path + "_stack.zarr", overwrite=True, compute=True
-        )
-    daskVarArrayStackDisk = da.from_zarr(forecast_process_path + "_stack.zarr")
-
-    # %% Interpolate to hourly and write the final store
     daskVarArrayStackDiskInterp = interp_lead_groups(
-        daskVarArrayStackDisk, stacked_timesUnix, hourly_timesUnix
+        daskVarArrayStack, stacked_timesUnix, hourly_timesUnix
     )
     daskVarArrayStackDiskInterpPad = pad_to_chunk_size(
         daskVarArrayStackDiskInterp, final_chunk
