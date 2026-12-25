@@ -629,6 +629,10 @@ def main() -> None:
             # shard) must not fail every run until the daily rebuild.
             logger.exception("Rolling forward failed; merging every hourly store")
             reused_hours = 0
+            # Frees 12 GB of scratch for the merge. Late threads of the roll may
+            # still write to the rolled store, which nothing reads from here on.
+            shutil.rmtree(previous_dir, ignore_errors=True)
+            shutil.rmtree(rolled_store_path, ignore_errors=True)
     else:
         logger.info("Full merge of the hourly stores: %s", reason)
     if not reused_hours:

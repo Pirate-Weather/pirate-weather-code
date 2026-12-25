@@ -14,9 +14,9 @@ import zarr
 urma = importlib.import_module("ingest.URMA_Local_Ingest")
 
 HISTORY_HOURS = 11
-# 1 x 3 final shards and 1 x 2 full-merge tiles, so a tile is never the whole grid.
-# Whole shards, as the real grid is: dask drops rows on a grid just over one shard.
-GRID = (100, 300)
+# 2 x 2 final shards, so a roll reads tiles in both directions. Whole shards, as
+# the real grid is: dask drops rows on a grid just over one shard.
+GRID = (200, 200)
 
 
 def archive_hour(history_dir: Path, hour: pd.Timestamp) -> None:
@@ -33,7 +33,7 @@ def archive_hour(history_dir: Path, hour: pd.Timestamp) -> None:
             values[:] = unix_time
         else:
             values[:5, :5] = np.nan
-            values[:, 100:200] = np.nan
+            values[100:200, :100] = np.nan
         array = group.create_array(
             var, shape=(1, *GRID), chunks=(1, 200, 200), dtype="float32"
         )
@@ -106,78 +106,112 @@ def store_digest(root: Path) -> str:
 def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run_urma):
     """URMA builds most stores from the one it published before. Whatever a run
     does (roll forward, the daily rebuild, or a fallback because the previous
-    store is too old, damaged, incomplete or not what this code writes), the
-    published store must be exactly the full merge of the hourly stores, or
-    readers would get values that depend on the history of runs.
+    store is too old, damaged or incomplete), the published store must be
+    exactly the full merge of the hourly stores, or readers would get values that
+    depend on the history of runs. A roll that quietly fell back would publish
+    the right store too, so each run must also take the path it is expected to.
     """
-    # (newest analysis hour, what to do to the previous store, expected log text)
+    full = "Full merge of the hourly stores: "
+    # (newest analysis hour, damage to the previous store, expected log, roll fails)
     runs = [
-        ("2026-12-24 10:00", None, "Full merge of the hourly stores: no readable"),
-        ("2026-12-24 17:00", None, "previous store is 7 h behind"),
-        ("2026-12-24 18:00", None, "reusing 11 hours"),
-        ("2026-12-24 20:00", None, "reusing 10 hours"),
-        ("2026-12-25 00:00", None, "first analysis hour of a UTC day"),
-        ("2026-12-25 06:00", None, "reusing 6 hours"),
-        ("2026-12-25 12:00", None, "reusing 6 hours"),
-        ("2026-12-25 13:00", "truncate shard", "Rolling forward failed"),
-        (
-            "2026-12-25 14:00",
-            "delete shard",
-            "shards of the previous store are missing",
-        ),
-        ("2026-12-25 15:00", "other precision", "rounded to a different precision"),
-        ("2026-12-25 16:00", "bad times", "Full merge of the hourly stores: previous"),
-        ("2026-12-25 17:00", "other chunks", "different dtype, chunk or shard layout"),
-        ("2026-12-25 18:00", "other shards", "different dtype, chunk or shard layout"),
-        ("2026-12-25 19:00", "other dtype", "different dtype, chunk or shard layout"),
-        (
-            "2026-12-25 20:00",
-            "other hours",
-            "Full merge of the hourly stores: previous",
-        ),
-        ("2026-12-25 21:00", "other grid", "Rolling forward failed"),
+        ("2026-12-24 10:00", None, full + "no readable previous store", False),
+        ("2026-12-24 17:00", None, full + "previous store is 7 h behind", False),
+        ("2026-12-24 18:00", None, "reusing 11 hours", False),
+        ("2026-12-25 00:00", None, full + "first analysis hour of a UTC day", False),
+        ("2026-12-25 06:00", None, "reusing 6 hours", False),
+        ("2026-12-25 12:00", None, "reusing 6 hours", False),
+        ("2026-12-25 13:00", "truncate shard", "reusing 11 hours", True),
+        ("2026-12-25 14:00", "delete shard", "shards of the previous store are", True),
+        ("2026-12-25 15:00", "other grid", "Previous URMA store grid", True),
     ]
     previous_store = None
-    for newest_hour, change, expected_log in runs:
-        if change in ("truncate shard", "delete shard"):
-            shard = previous_store / "c" / "0" / "0" / "0" / "2"
-            if change == "delete shard":
-                shard.unlink()
-            else:
-                shard.write_bytes(shard.read_bytes()[: shard.stat().st_size // 2])
-        elif change is not None:
-            metadata = json.loads((previous_store / "zarr.json").read_text())
-            if change == "other precision":
-                metadata["attributes"]["keepbits"][0] += 1
-            elif change == "bad times":
-                metadata["attributes"]["time"] = "not a list of times"
-            elif change == "other chunks":
-                metadata["codecs"][0]["configuration"]["chunk_shape"][-1] = 10
-            elif change == "other shards":
-                metadata["chunk_grid"]["configuration"]["chunk_shape"][-1] = 300
-            elif change == "other dtype":
-                metadata["data_type"] = "float64"
-            elif change == "other hours":
-                metadata["shape"][1] += 1
-            elif change == "other grid":
-                metadata["shape"][-1] = 200
-            (previous_store / "zarr.json").write_text(json.dumps(metadata))
+    for newest_hour, damage, expected_log, roll_fails in runs:
+        shard = previous_store / "c" / "0" / "0" / "1" / "1" if damage else None
+        if damage == "truncate shard":
+            shard.write_bytes(shard.read_bytes()[: shard.stat().st_size // 2])
+        elif damage == "delete shard":
+            shard.unlink()
+        elif damage == "other grid":
+            tamper(
+                previous_store, lambda metadata: metadata["shape"].__setitem__(3, 100)
+            )
 
         previous_store, log = run_urma(newest_hour)
+
         assert expected_log in log, (newest_hour, log)
+        assert ("Rolling forward failed" in log) == roll_fails, (newest_hour, log)
         assert store_digest(previous_store) == full_merge_digest(
             tmp_path, newest_hour
         ), newest_hour
 
-    # An hour inside the reused window that this run had to archive again was
-    # lost and rebuilt, so the previous store's copy of it must not be reused.
+
+def tamper(store: Path, change) -> None:
+    """Edit a published store's zarr.json in place."""
+    metadata = json.loads((store / "zarr.json").read_text())
+    change(metadata)
+    (store / "zarr.json").write_text(json.dumps(metadata))
+
+
+def test_previous_store_that_this_code_would_not_write_is_not_reused(
+    tmp_path, run_urma
+):
+    """A published store with other variables' precision, times, layout or hours
+    must lead to a full merge, never to a store that mixes the two. So must an
+    hour inside the reused window that the run had to archive again, because it
+    was lost and rebuilt.
+    """
+    published, _ = run_urma("2026-12-25 10:00")
     next_times = (
-        pd.Timestamp("2026-12-25 22:00").timestamp()
+        pd.Timestamp("2026-12-25 11:00").timestamp()
         - 3600 * np.arange(HISTORY_HOURS, -1, -1)
     ).astype("int64")
-    published = zarr.open_array(previous_store, mode="r")
-    assert urma.reusable_hours(published, next_times, [next_times[-1]])[0] == 11
-    assert urma.reusable_hours(published, next_times, [next_times[4]]) == (
+
+    def decision(change=None, archived=()):
+        copy = tmp_path / "tampered"
+        shutil.rmtree(copy, ignore_errors=True)
+        copy.mkdir()
+        shutil.copy(published / "zarr.json", copy / "zarr.json")
+        if change:
+            tamper(copy, change)
+        return urma.reusable_hours(
+            zarr.open_array(copy, mode="r"), next_times, list(archived)
+        )
+
+    def attributes(key, value):
+        return lambda metadata: metadata["attributes"].__setitem__(key, value)
+
+    assert decision(archived=[next_times[-1]]) == (11, "previous store is 1 h behind")
+    assert decision(archived=[next_times[-2]]) == (
         0,
         "an hour the previous store covers was archived again by this run",
     )
+    times = json.loads((published / "zarr.json").read_text())["attributes"]["time"]
+    shifted = [*times[:5], times[5] + 1, *times[6:]]
+    layout = "previous store has a different dtype, chunk or shard layout"
+    for change, reason in (
+        (attributes("keepbits", [1] * 9), "rounded to a different precision"),
+        (attributes("variables", ["a"]), "holds different variables"),
+        (attributes("time", shifted), "hours do not line up"),
+        (attributes("time", times[1:]), "different number of times"),
+        (lambda m: m.__setitem__("data_type", "float64"), layout),
+        (
+            lambda m: m["codecs"][0]["configuration"]["chunk_shape"].__setitem__(3, 10),
+            layout,
+        ),
+        (
+            lambda m: m["chunk_grid"]["configuration"]["chunk_shape"].__setitem__(
+                3, 200
+            ),
+            layout,
+        ),
+        (
+            lambda m: m["shape"].__setitem__(1, 13),
+            "previous store is (9, 13, 200, 200)",
+        ),
+    ):
+        hours, why = decision(change)
+        assert hours == 0 and reason in why, (reason, why)
+
+    # A malformed attribute is one of the errors main() turns into a full merge
+    with pytest.raises(urma.PREVIOUS_STORE_ERRORS):
+        decision(attributes("time", "not a list of times"))
