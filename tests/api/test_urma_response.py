@@ -1,4 +1,4 @@
-"""Regression tests for URMA as a recent Time Machine source."""
+"""Regression tests for URMA and the hourly RTMA as recent Time Machine sources."""
 
 import datetime
 import logging
@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 import tensorstore as ts
 
+from API.constants.api_const import PRECIP_IDX
 from API.constants.forecast_const import DATA_HOURLY
-from API.constants.model_const import GFS, URMA
+from API.constants.model_const import GEFS, GFS, RTMA, URMA
 from API.current.metrics import (
     InterpolationState,
     _get_feels_like,
@@ -19,10 +20,18 @@ from API.current.metrics import (
     _urma_with_gfs_fallback,
 )
 from API.data_inputs import prepare_data_inputs
-from API.forecast_sources import SourceMetadata, _merge_urma_source, merge_hourly_models
-from API.hourly.block import _calculate_derived_metrics
+from API.forecast_sources import (
+    USED_SOURCE_KEYS,
+    SourceMetadata,
+    _merge_urma_source,
+    merge_hourly_models,
+    select_used_sources,
+)
+from API.hourly.block import _calculate_derived_metrics, build_hourly_block
 from API.io.store_reader import ModelStore, WeatherParallel
 from API.request.grid_indexing import ZarrSources, calculate_grid_indexing
+from tests.helpers.hourly import hourly_block_kwargs
+from tests.helpers.model_arrays import hourly_inputs, model_array
 
 
 def _model_data(hours: int = 3) -> tuple[np.ndarray, np.ndarray]:
@@ -43,6 +52,20 @@ def _model_data(hours: int = 3) -> tuple[np.ndarray, np.ndarray]:
     return urma, gfs
 
 
+def _merge_kwargs(**overrides):
+    """``merge_hourly_models`` arguments with every source missing."""
+    sources = (
+        *("hrrrh", "h2", "nbm", "gfs", "ecmwf", "gefs", "hrdps", "gdps", "geps"),
+        *("reps", "dwd_mosmix", "aigfs", "aigefs", "aifs"),
+    )
+    return {
+        **{f"data_{source}": None for source in sources},
+        "logger": logging.getLogger(__name__),
+        "loc_tag": "test",
+        **overrides,
+    }
+
+
 def test_urma_merge_aligns_by_timestamp_and_reports_only_contributing_data():
     """URMA analyses are irregular hourly observations: each must land on its own
     hour (within the tolerance), and URMA is listed in flags.sources with its
@@ -60,29 +83,13 @@ def test_urma_merge_aligns_by_timestamp_and_reports_only_contributing_data():
 
     raw, _ = _model_data(1)
     raw[0, 0] = base
-    args = {
-        "metadata": SourceMetadata([], {}, {}),
-        "num_hours": 2,
-        "base_day_utc_grib": base,
-        "data_hrrrh": None,
-        "data_h2": None,
-        "data_nbm": None,
-        "data_gfs": None,
-        "data_ecmwf": None,
-        "data_gefs": None,
-        "data_hrdps": None,
-        "data_gdps": None,
-        "data_geps": None,
-        "data_reps": None,
-        "data_dwd_mosmix": None,
-        "data_aigfs": None,
-        "data_aigefs": None,
-        "data_aifs": None,
-        "data_urma": raw,
-        "urma_min_timestamp": base - 3600,
-        "logger": logging.getLogger(__name__),
-        "loc_tag": "test",
-    }
+    args = _merge_kwargs(
+        metadata=SourceMetadata([], {}, {}),
+        num_hours=2,
+        base_day_utc_grib=base,
+        data_urma=raw,
+        urma_min_timestamp=base - 3600,
+    )
     result = merge_hourly_models(**args)
     assert "urma" in result.metadata.source_list
     assert result.metadata.source_times["urma"] == "2026-09-20 00Z"
@@ -176,6 +183,186 @@ def test_hourly_feels_like_uses_selected_conditions_on_urma_hours():
     assert hourly[1, DATA_HOURLY["feels_like"]] == 25
 
 
+def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
+    """NOAA posts each URMA hour about 7 hours late, so the newest hours of a US
+    Time Machine day come from the hourly RTMA, then GFS (#883). Losing the per-hour
+    and per-field order puts forecast values next to analysed ones (a 2 C step on
+    the day it was measured), and a precipitation type stack that no longer lines up
+    with the intensity stack types an hour by another model.
+    """
+    num_hours = 8
+    base = datetime.datetime(2026, 12, 24, tzinfo=datetime.UTC).timestamp()
+
+    def raw(index_map, hours, **columns):
+        data = model_array(index_map, len(hours), **columns)
+        data[:, 0] = base + 3600 * np.asarray(hours)
+        return data
+
+    analysis = {"humidity": 0.8, "wind_u": 3, "wind_v": 4}
+    # Cold and dry enough for snow at hour 2, warm elsewhere.
+    # URMA has hours 0-3, without hour 2's gust
+    urma = raw(URMA, range(4), dew=5, gust=11, pressure=90000, **analysis)
+    urma[:, URMA["temp"]] = [10, 11, 0, 13]
+    urma[2, URMA["dew"]] = -1
+    urma[2, URMA["gust"]] = np.nan
+    # RTMA has hours 1-5; hour 4 has no precipitation analysis
+    rtma = raw(RTMA, range(1, 6), dew=5, gust=22, pressure=90500, **analysis)
+    rtma[:, RTMA["temp"]] = [21, 22, 23, 24, 25]
+    rtma[:, RTMA["accum"]] = [0, 1.5, 2, np.nan, 0.8]
+    # GFS has every hour: 3.6 mm/h of rain, freezing rain at hour 5, dry at hour 2
+    gfs = raw(
+        GFS,
+        range(num_hours),
+        temp=30,
+        dew=5,
+        apparent=9,
+        humidity=40,
+        wind_u=6,
+        wind_v=8,
+        gust=33,
+        pressure=101000,
+        station_pressure=91000,
+        intensity=0.001,
+        accum=3.6,
+        snow=0,
+        ice=0,
+        freezing_rain=0,
+        rain=1,
+    )
+    gfs[5, [GFS["rain"], GFS["freezing_rain"]]] = [0, 1]
+    gfs[2, [GFS["rain"], GFS["intensity"], GFS["accum"]]] = 0
+    # GEFS leads GFS's type with snow, and gives hours 2 and 3, wet in RTMA, no
+    # chance of precipitation
+    gefs = model_array(GEFS, num_hours, snow=1, ice=0, freezing_rain=0, rain=0)
+    gefs[2:4, GEFS["prob"]] = 0
+
+    def merge(data_urma):
+        return merge_hourly_models(
+            **_merge_kwargs(
+                metadata=SourceMetadata(["gfs"], {"gfs": "2026-12-24 00Z"}, {}),
+                num_hours=num_hours,
+                base_day_utc_grib=base,
+                data_gfs=gfs,
+                data_urma=data_urma,
+                data_rtma=rtma,
+                urma_min_timestamp=base - 86400,
+            )
+        )
+
+    def build(merged, source_list):
+        hourly = np.zeros((num_hours, max(DATA_HOURLY.values()) + 1))
+        used_hours = np.zeros((num_hours, len(USED_SOURCE_KEYS)), dtype=bool)
+        inputs = hourly_inputs(
+            lat=40,
+            lon=-105,
+            source_list=source_list,
+            extra_vars=["stationPressure"],
+            gefs=gefs,
+            gfs=merged.gfs if "gfs" in source_list else None,
+            urma=merged.urma,
+            rtma=merged.rtma,
+        )
+        build_hourly_block(
+            **hourly_block_kwargs(
+                num_hours,
+                InterPhour=hourly,
+                timeMachine=True,
+                humidUnit=0.01,
+                extraVars=["stationPressure"],
+                urma_hour_mask=np.isfinite(merged.urma[:, URMA["temp"]]),
+                used_hours=used_hours,
+                **inputs,
+            )
+        )
+        return hourly, used_hours
+
+    result = merge(urma)
+    hourly, used_hours = build(result, [*result.metadata.source_list, "gefs"])
+
+    def column(name):
+        return hourly[:, DATA_HOURLY[name]]
+
+    np.testing.assert_array_equal(column("temp"), [10, 11, 0, 13, 24, 25, 30, 30])
+    np.testing.assert_array_equal(column("gust"), [11, 11, 22, 11, 22, 22, 33, 33])
+    np.testing.assert_array_equal(column("pressure"), [101000] * num_hours)
+    np.testing.assert_array_equal(
+        column("station_pressure"), [90000] * 4 + [90500] * 2 + [91000] * 2
+    )
+    np.testing.assert_array_equal(column("feels_like")[:6], column("apparent")[:6])
+    np.testing.assert_array_equal(column("feels_like")[6:], [9, 9])
+
+    # RTMA's precipitation wherever it has any, over URMA's hours too, a dry hour
+    # included; GFS at hour 4
+    amounts = [3.6, 0, 1.5, 2, 3.6, 0.8, 3.6, 3.6]
+    np.testing.assert_allclose(column("accum"), amounts)
+    np.testing.assert_allclose(column("intensity"), amounts)
+    # RTMA's wet hours take GFS's type, not that of GEFS, which leads the stack;
+    # hour 2, dry in GFS, is snow by the analysed wet bulb
+    none, rain, snow, ice = (
+        PRECIP_IDX[name] for name in ("none", "rain", "snow", "ice")
+    )
+    np.testing.assert_array_equal(
+        column("type"), [rain, none, snow, rain, rain, ice, rain, rain]
+    )
+    # The hours at 0 % still count, with one type for amount and intensity
+    np.testing.assert_allclose(column("rain"), [3.6, 0, 0, 2, 3.6, 0, 3.6, 3.6])
+    np.testing.assert_allclose(column("rain_intensity"), column("rain"))
+    assert column("snow")[2] > 0
+    np.testing.assert_allclose(column("snow_intensity")[2], 15)
+    np.testing.assert_allclose(column("ice")[5], 0.8)
+
+    # exclude=gfs: every wet RTMA hour is typed by the analysed wet bulb
+    without_gfs, _ = build(result, ["urma", "rtma", "gefs"])
+    np.testing.assert_array_equal(
+        without_gfs[[1, 2, 3, 5], DATA_HOURLY["type"]], [none, snow, rain, rain]
+    )
+    np.testing.assert_allclose(without_gfs[[3, 5], DATA_HOURLY["rain"]], [2, 0.8])
+
+    # Currently at 03:30, between a URMA hour and an RTMA hour
+    state = InterpolationState(idx1=3, idx2=4, fac1=0.5, fac2=0.5)
+    model_data = {"URMA_Merged": _urma_with_gfs_fallback(result.urma, result.gfs)}
+    assert _get_temp(["urma"], model_data, state, 40, -105) == pytest.approx(18.5)
+
+    def used(merged, *, hourly_used=used_hours, **options):
+        kwargs = {
+            "minutely_used": set(),
+            "current_used": {"urma"},
+            "daily_used": set(),
+            "ai_blends": {"urma": merged.urma_blend},
+            "ex_currently": False,
+            "ex_minutely": True,
+            "ex_hourly": False,
+            "ex_daily": False,
+            "day_night": False,
+            "time_machine": True,
+            "base_time_offset": 0,
+            "current_hour_offset": 4,
+            "output_hours": 24,
+            "rrfs_grid": None,
+        }
+        return select_used_sources(
+            merged.metadata, hourly_used, **{**kwargs, **options}
+        )
+
+    assert used(result) == ["gfs", "urma", "rtma"]
+    assert result.metadata.used_source_times == {
+        "gfs": "2026-12-24 00Z",
+        "urma": "2026-12-24 03Z",
+        "rtma": "2026-12-24 05Z",
+    }
+    # Currently alone, at 04:00: credited to its own hour's analysis, not midnight's
+    assert used(result, ex_hourly=True, ex_daily=True) == ["rtma"]
+
+    # No URMA hour yet: RTMA serves alone, and URMA is not reported
+    rtma_only = merge(None)
+    np.testing.assert_array_equal(
+        rtma_only.urma[:, URMA["temp"]],
+        [np.nan, 21, 22, 23, 24, 25, np.nan, np.nan],
+    )
+    assert "urma" not in rtma_only.metadata.source_times
+    assert used(rtma_only) == ["gfs", "rtma"]
+
+
 class _Weather:
     def __init__(self, data):
         self.data = data
@@ -209,21 +396,27 @@ async def test_urma_reader_keeps_missing_observations_for_gfs_fallback():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lat", "lon", "time_machine", "excluded", "age_days", "read_urma"),
+    ("lat", "lon", "time_machine", "excluded", "age_days", "read"),
     [
-        pytest.param(40, -105, True, 0, 2, True, id="recent-timemachine"),
-        pytest.param(40, -105, True, 1, 2, False, id="excluded"),
-        pytest.param(40, -105, False, 0, 2, False, id="forecast-request"),
-        pytest.param(0, 0, True, 0, 2, False, id="outside-domain"),
-        pytest.param(40, -105, True, 0, 20, False, id="too-old"),
-        pytest.param(40, -105, True, 0, -2, False, id="future"),
+        pytest.param(40, -105, True, "", 1, {"URMA", "RTMA"}, id="recent-timemachine"),
+        pytest.param(40, -105, True, "urma", 1, {"RTMA"}, id="urma-excluded"),
+        pytest.param(40, -105, True, "rtma", 1, {"URMA"}, id="rtma-excluded"),
+        # The requested day ends before the first of RTMA's 48 hours
+        pytest.param(40, -105, True, "", 4, {"URMA"}, id="older-than-rtma"),
+        pytest.param(40, -105, False, "", 1, set(), id="forecast-request"),
+        pytest.param(0, 0, True, "", 1, set(), id="outside-domain"),
+        # Where the grid's projection divides by zero
+        pytest.param(-90, 0, True, "", 1, set(), id="south-pole"),
+        pytest.param(40, -105, True, "", 20, set(), id="too-old"),
+        pytest.param(40, -105, True, "", -2, set(), id="future"),
     ],
 )
-async def test_urma_grid_read_requires_recent_history_inside_domain(
-    lat, lon, time_machine, excluded, age_days, read_urma, monkeypatch
+async def test_urma_and_rtma_reads_require_recent_history_inside_domain(
+    lat, lon, time_machine, excluded, age_days, read, monkeypatch
 ):
-    """URMA is only read for recent Time Machine requests inside its domain
-    and when not excluded; reading it elsewhere wastes I/O or serves no data.
+    """URMA and the hourly RTMA are only read for recent Time Machine requests inside
+    their domain, and each only when not itself excluded; reading them elsewhere
+    (above all in forecast requests) wastes I/O or serves no data.
     """
     monkeypatch.setattr(
         "API.request.grid_indexing._load_era5_slice", lambda *args, **kwargs: False
@@ -243,6 +436,12 @@ async def test_urma_grid_read_requires_recent_history_inside_domain(
         ecmwf=None,
         gefs=None,
         urma=object(),
+        rtma=ModelStore(
+            array=None,
+            times=now.replace(tzinfo=datetime.UTC).timestamp()
+            - 3600 * np.arange(48, 0, -1),
+            version="test",
+        ),
     )
     result = await calculate_grid_indexing(
         lat=lat,
@@ -254,7 +453,8 @@ async def test_urma_grid_read_requires_recent_history_inside_domain(
         ex_hrrr=1,
         ex_nbm=1,
         ex_gfs=1,
-        ex_urma=excluded,
+        ex_urma=int(excluded == "urma"),
+        ex_rtma=int(excluded == "rtma"),
         ex_ecmwf=1,
         ex_gefs=1,
         ex_rtma_ru=1,
@@ -269,5 +469,6 @@ async def test_urma_grid_read_requires_recent_history_inside_domain(
         weather=weather,
         logger=logging.getLogger(__name__),
     )
-    assert isinstance(result.dataOut_urma, np.ndarray) is read_urma
-    assert bool(weather.calls) is read_urma
+    assert {model for model, _, _ in weather.calls} == read
+    assert isinstance(result.dataOut_urma, np.ndarray) is ("URMA" in read)
+    assert isinstance(result.dataOut_rtma, np.ndarray) is ("RTMA" in read)

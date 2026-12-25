@@ -131,6 +131,21 @@ ERA5 is read only for Time Machine requests (and requests more than ten days
 old). There it leads GFS, and GFS's history fills the hours ERA5 does not have
 yet, so ERA5's place in these orders does not affect forecasts.
 
+Time Machine requests on the URMA grid (the contiguous US and nearby Canada and
+Mexico) put analyses ahead of these orders for recent hours, per hour and per field:
+
+- Temperature, dew point, humidity, wind, gust, cloud cover, visibility and station
+  pressure come from URMA (last 10 days, about 7 hours behind), then the hourly RTMA
+  (last 48 hours, 1 to 2 hours behind), then the usual order. Feels-like is computed
+  from them.
+- Precipitation amounts come from the hourly RTMA for the 48 hours it covers, then the
+  usual order where it has none (its precipitation grid stops near 52 N). RTMA has no
+  precipitation type: GFS's is used, or rain or snow by the analysed wet bulb where GFS
+  has none. The probability is unchanged.
+
+`exclude=urma` and `exclude=rtma` switch each off; `exclude=rtma_ru` is the separate
+15-minute RTMA-RU. Forecast requests read neither URMA nor the hourly RTMA.
+
 When `include=aimodels` is enabled, the CMC sources are excluded and the order
 changes so the AI-backed schemas come first. Canada uses the North America
 order in this mode.

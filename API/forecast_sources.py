@@ -20,6 +20,7 @@ from API.constants.model_const import (
     HRDPS,
     REPS,
     RRFS,
+    RTMA,
     URMA,
 )
 from API.constants.shared_const import (
@@ -42,6 +43,7 @@ USED_SOURCE_KEYS = (
     "rrfs",
     "rrfssubh",
     "urma",
+    "rtma",
     "rtma_ru",
     "hrrrsubh",
     "librewxr",
@@ -124,7 +126,12 @@ class MergeResult:
     aigefs: np.ndarray | None
     aifs: np.ndarray | None
     metadata: SourceMetadata
+    # URMA, with the hourly RTMA in the cells URMA has no value for yet
     urma: np.ndarray | None = None
+    # The hourly RTMA alone, for its precipitation
+    rtma: np.ndarray | None = None
+    # select_used_sources's ai_blends entry for "urma" when RTMA was read
+    urma_blend: tuple | None = None
     rrfs: np.ndarray | None = None
     cfs: np.ndarray | None = None
 
@@ -477,6 +484,7 @@ def select_used_sources(
     base_time_offset: int,
     output_hours: int,
     rrfs_grid: str | None,
+    current_hour_offset: int = 0,
 ) -> list[str]:
     """Pick the sources that supplied at least one returned value (#554).
 
@@ -503,11 +511,14 @@ def select_used_sources(
             the conventional model ``key``: the hours where each of the two
             supplied values, so each is listed only if it supplied a counted
             hour. Minutely and currently selections count as the current hour
-            and the next.
+            and the next. In time machine, ``"urma": ("rtma", rtma_hours,
+            urma_hours)`` does the same for the hourly RTMA filling URMA's array.
         ex_currently, ex_minutely, ex_hourly, ex_daily: The blocks excluded.
         day_night: Whether the day_night block is returned.
         time_machine: Whether this is a time machine request.
         base_time_offset: The current hour's row (forecast requests).
+        current_hour_offset: The requested time's row, which is ``currently``'s
+            in a time machine request, whose hourly rows start at midnight.
         output_hours: The hourly rows returned (48, or 168 with extend=hourly).
         rrfs_grid: The RRFS grid read ("rrfs" or "rrfs_na"), if any.
 
@@ -515,7 +526,8 @@ def select_used_sources(
         The used sources (also set on ``metadata``).
     """
     hourly_start = 0 if time_machine else base_time_offset
-    current_rows = slice(hourly_start, hourly_start + 2)
+    current_start = current_hour_offset if time_machine else hourly_start
+    current_rows = slice(current_start, current_start + 2)
     counted = np.zeros_like(used_hours)
     if not ex_daily or day_night:
         counted[:] = used_hours
@@ -698,10 +710,16 @@ def _merge_rrfs_blocks(
 
 
 def _merge_urma_source(
-    data: np.ndarray, base_timestamp: float, num_hours: int, min_timestamp: float
+    data: np.ndarray,
+    base_timestamp: float,
+    num_hours: int,
+    min_timestamp: float,
+    *,
+    columns: int = max(URMA.values()) + 1,
 ) -> tuple[np.ndarray | None, float | None]:
-    """Align hourly analyses by their valid time without filling missing observations."""
-    merged = np.full((num_hours, max(URMA.values()) + 1), MISSING_DATA)
+    """Align hourly analyses (URMA, RTMA) by their valid time without filling missing
+    observations."""
+    merged = np.full((num_hours, columns), MISSING_DATA)
     latest_time = None
     for row in data:
         timestamp = float(row[0])
@@ -745,6 +763,7 @@ def merge_hourly_models(
     logger: logging.Logger,
     loc_tag: str,
     data_urma: np.ndarray | None = None,
+    data_rtma: np.ndarray | None = None,
     urma_min_timestamp: float | None = None,
     data_rrfs: np.ndarray | None = None,
     data_rrfs_6h: np.ndarray | None = None,
@@ -765,6 +784,8 @@ def merge_hourly_models(
     aigefs_merged = None
     aifs_merged = None
     urma_merged = None
+    rtma_merged = None
+    urma_blend = None
     rrfs_merged = None
     cfs_merged = None
 
@@ -785,6 +806,32 @@ def merge_hourly_models(
         )
         if urma_merged is not None:
             metadata.add("urma", run_time=_rounded_run_time(latest_urma_time))
+
+    if isinstance(data_rtma, np.ndarray) and urma_min_timestamp is not None:
+        rtma_merged, latest_rtma_time = _merge_urma_source(
+            data_rtma,
+            base_day_utc_grib,
+            num_hours,
+            urma_min_timestamp,
+            columns=max(RTMA.values()) + 1,
+        )
+    if rtma_merged is not None:
+        metadata.add("rtma", run_time=_rounded_run_time(latest_rtma_time))
+        # RTMA is the same kind of analysis as URMA about 6 hours sooner, on the
+        # same grid and in the same columns, so it stands in per hour and per field
+        # where URMA has no value yet. It goes in URMA's own array because currently
+        # interpolates between two hours, which at the seam are one of each. Its
+        # precipitation, which URMA lacks, is read from rtma_merged.
+        rtma_fields = rtma_merged[:, : max(URMA.values()) + 1]
+        if urma_merged is None:
+            urma_merged = np.full(rtma_fields.shape, MISSING_DATA)
+            # The selections read the array under "urma". Without a run time, which
+            # is how the version 1 flags tell that URMA itself supplied nothing.
+            metadata.add("urma")
+        urma_hours = np.isfinite(urma_merged[:, 1:]).any(axis=1)
+        from_rtma = ~np.isfinite(urma_merged) & np.isfinite(rtma_fields)
+        urma_merged[from_rtma] = rtma_fields[from_rtma]
+        urma_blend = ("rtma", from_rtma[:, 1:].any(axis=1), urma_hours)
 
     try:
         if (
@@ -926,6 +973,8 @@ def merge_hourly_models(
         aifs=aifs_merged,
         metadata=metadata,
         urma=urma_merged,
+        rtma=rtma_merged,
+        urma_blend=urma_blend,
         rrfs=rrfs_merged,
         cfs=cfs_merged,
     )

@@ -58,6 +58,7 @@ from API.constants.model_const import (
     NBM,
     RRFS,
     RRFS_SUBH,
+    RTMA,
     RTMA_RU,
     URMA,
 )
@@ -199,6 +200,7 @@ def convert_data_to_celsius(
     dataOut_hrdps,
     dataOut_gdps,
     dataOut_urma=None,
+    dataOut_rtma=None,
     dataOut_rrfs=None,
     dataOut_rrfs_6h=None,
     dataOut_rrfs_subh=None,
@@ -236,6 +238,7 @@ def convert_data_to_celsius(
         (dataOut_hrdps, HRDPS, ["temp", "dew"]),
         (dataOut_gdps, GDPS, ["temp", "dew"]),
         (dataOut_urma, URMA, ["temp", "dew"]),
+        (dataOut_rtma, RTMA, ["temp", "dew"]),
         (dataOut_rrfs, RRFS, ["temp", "dew"]),
         (dataOut_rrfs_6h, RRFS, ["temp", "dew"]),
         (dataOut_rrfs_subh, RRFS_SUBH, ["temp", "dew"]),
@@ -490,6 +493,7 @@ async def PW_Forecast(
     exGEFS = initial.ex_gefs
     exGFS = initial.ex_gfs
     exURMA = initial.ex_urma
+    exRTMA = initial.ex_rtma
     exRTMA_RU = initial.ex_rtma_ru
     exECMWF = initial.ex_ecmwf
     exDWD_MOSMIX = initial.ex_dwd_mosmix
@@ -563,6 +567,7 @@ async def PW_Forecast(
         nbm=stores.NBM_Zarr,
         gfs=stores.GFS_Zarr,
         urma=stores.URMA_Zarr,
+        rtma=stores.RTMA_Zarr,
         ecmwf=stores.ECMWF_Zarr,
         gefs=stores.GEFS_Zarr,
         hrdps=stores.HRDPS_Zarr,
@@ -603,6 +608,7 @@ async def PW_Forecast(
         ex_nbm=exNBM,
         ex_gfs=exGFS,
         ex_urma=exURMA,
+        ex_rtma=exRTMA,
         ex_ecmwf=exECMWF,
         ex_gefs=exGEFS,
         ex_rtma_ru=exRTMA_RU,
@@ -638,6 +644,7 @@ async def PW_Forecast(
     dataOut_nbm = grid_result.dataOut_nbm
     dataOut_gfs = grid_result.dataOut_gfs
     dataOut_urma = grid_result.dataOut_urma
+    dataOut_rtma = grid_result.dataOut_rtma
     dataOut_ecmwf = grid_result.dataOut_ecmwf
     dataOut_gefs = grid_result.dataOut_gefs
     dataOut_hrdps = grid_result.dataOut_hrdps
@@ -678,6 +685,7 @@ async def PW_Forecast(
         dataOut_hrdps,
         dataOut_gdps,
         dataOut_urma,
+        dataOut_rtma,
         dataOut_rrfs=dataOut_rrfs,
         dataOut_rrfs_6h=dataOut_rrfs_6h,
         dataOut_rrfs_subh=dataOut_rrfs_subh,
@@ -749,6 +757,7 @@ async def PW_Forecast(
         data_nbm=dataOut_nbm if isinstance(dataOut_nbm, np.ndarray) else None,
         data_gfs=dataOut_gfs if isinstance(dataOut_gfs, np.ndarray) else None,
         data_urma=dataOut_urma if isinstance(dataOut_urma, np.ndarray) else None,
+        data_rtma=dataOut_rtma if isinstance(dataOut_rtma, np.ndarray) else None,
         urma_min_timestamp=(nowTime - datetime.timedelta(days=10))
         .replace(tzinfo=datetime.UTC)
         .timestamp(),
@@ -779,14 +788,17 @@ async def PW_Forecast(
     RRFS_Merged = merge_result.rrfs
     NBM_Merged = merge_result.nbm
     GFS_Merged = merge_result.gfs
+    # URMA, with the hourly RTMA filling what it lacks: one grid, so one cell. Each
+    # is in source_times only if it supplied an hour itself.
     URMA_Merged = merge_result.urma
-    if URMA_Merged is not None:
-        source_metadata.source_idx["urma"] = {
-            "x": int(grid_result.x_urma),
-            "y": int(grid_result.y_urma),
-            "lat": round(float(grid_result.urma_lat), 2),
-            "lon": round(((float(grid_result.urma_lon) + 180) % 360) - 180, 2),
-        }
+    for analysis in ("urma", "rtma"):
+        if analysis in source_metadata.source_times:
+            source_metadata.source_idx[analysis] = {
+                "x": int(grid_result.x_urma),
+                "y": int(grid_result.y_urma),
+                "lat": round(float(grid_result.urma_lat), 2),
+                "lon": round(((float(grid_result.urma_lon) + 180) % 360) - 180, 2),
+            }
     ECMWF_Merged = merge_result.ecmwf
     GEFS_Merged = merge_result.gefs
     HRDPS_Merged = merge_result.hrdps
@@ -799,6 +811,9 @@ async def PW_Forecast(
     # stands in for, under that model's name; the hours each supplied decide
     # which of the two flags.sources lists ({key: (ai name, ai hours, base hours)})
     ai_blends = {}
+    if merge_result.urma_blend is not None:
+        # Not an AI model, but the same case: RTMA hours in URMA's array
+        ai_blends["urma"] = merge_result.urma_blend
     if incAIModels:
         if is_na:
             if merge_result.aigfs is not None:
@@ -989,6 +1004,7 @@ async def PW_Forecast(
         gefs_merged=GEFS_Merged,
         gfs_merged=GFS_Merged,
         urma_merged=URMA_Merged,
+        rtma_merged=merge_result.rtma,
         era5_merged=ERA5_MERGED,
         extra_vars=extraVars,
         num_hours=numHours,
@@ -1526,6 +1542,7 @@ async def PW_Forecast(
                 day_night=inc_day_night == 1 and not timeMachine,
                 time_machine=timeMachine,
                 base_time_offset=int(baseTimeOffset),
+                current_hour_offset=int(requestedHourOffset),
                 output_hours=ouputHours,
                 rrfs_grid=grid_result.rrfs_grid,
             )
@@ -1540,7 +1557,13 @@ async def PW_Forecast(
                 if next_update is not None:
                     returnOBJ["flags"]["nextUpdate"] = next_update
         else:
-            returnOBJ["flags"]["sources"] = sourceList
+            # "urma" is also the key the RTMA hours are read under; list it only
+            # when URMA itself supplied an hour
+            returnOBJ["flags"]["sources"] = [
+                source
+                for source in sourceList
+                if source != "urma" or "urma" in sourceTimes
+            ]
             returnOBJ["flags"]["sourceTimes"] = sourceTimes
 
         # Calculate distance to nearest station if stations are available

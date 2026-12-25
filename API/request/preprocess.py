@@ -140,6 +140,7 @@ class InitialRequestContext:
     ex_gefs: int
     ex_gfs: int
     ex_urma: int
+    ex_rtma: int
     ex_rtma_ru: int
     ex_ecmwf: int
     ex_dwd_mosmix: int
@@ -463,6 +464,8 @@ def _parse_parameters(
     ex_gefs = int("gefs" in excluded)
     ex_gfs = int("gfs" in excluded)
     ex_urma = int("urma" in excluded)
+    # The hourly RTMA; "rtma_ru" contains the name but is another model
+    ex_rtma = int("rtma" in excluded)
     ex_rtma_ru = int("rtma_ru" in exclude_params)
     ex_ecmwf = int("ecmwf_ifs" in exclude_params)
     ex_dwd_mosmix = int("dwd_mosmix" in exclude_params)
@@ -555,6 +558,7 @@ def _parse_parameters(
         ex_geps,
         ex_reps,
         ex_urma,
+        ex_rtma,
         ex_librewxr,
         inc_rrfs,
         ex_cfs,
@@ -764,6 +768,7 @@ async def prepare_initial_request(
         ex_geps,
         ex_reps,
         ex_urma,
+        ex_rtma,
         ex_librewxr,
         inc_rrfs,
         ex_cfs,
@@ -955,6 +960,7 @@ async def prepare_initial_request(
         ex_gefs=ex_gefs,
         ex_gfs=ex_gfs,
         ex_urma=ex_urma,
+        ex_rtma=ex_rtma,
         ex_rtma_ru=ex_rtma_ru,
         ex_ecmwf=ex_ecmwf,
         ex_dwd_mosmix=ex_dwd_mosmix,

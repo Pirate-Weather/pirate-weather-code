@@ -299,8 +299,9 @@ async def test_current_hour_during_the_repeated_hour(location, request_time, row
 
 @pytest.mark.asyncio
 async def test_urma_exclusion_is_independent_of_gfs():
-    """URMA (#746) fills recent Time Machine hours and falls back to GFS per hour,
-    so exclude=urma and exclude=gfs must each switch off only their own model.
+    """URMA (#746) fills recent Time Machine hours and falls back to the hourly RTMA,
+    then GFS, per hour, so exclude=urma, rtma and gfs must each switch off only their
+    own model. RTMA-RU is another model again, though its name contains "rtma".
     """
     two_days_ago = FORCE_NOW - 2 * 86400
     location = f"{NEW_YORK},{two_days_ago}"
@@ -310,6 +311,14 @@ async def test_urma_exclusion_is_independent_of_gfs():
 
     assert (exclude_urma.ex_urma, exclude_urma.ex_gfs) == (1, 0)
     assert (exclude_gfs.ex_urma, exclude_gfs.ex_gfs) == (0, 1)
+
+    # Now, as RTMA-RU is switched off for requests this old
+    exclude_rtma = await _prepare(NEW_YORK, exclude="rtma")
+    exclude_rtma_ru = await _prepare(NEW_YORK, exclude="rtma_ru")
+
+    assert exclude_urma.ex_rtma == 0
+    assert (exclude_rtma.ex_rtma, exclude_rtma.ex_rtma_ru) == (1, 0)
+    assert (exclude_rtma_ru.ex_rtma, exclude_rtma_ru.ex_rtma_ru) == (0, 1)
 
 
 @pytest.mark.asyncio

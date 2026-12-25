@@ -110,7 +110,8 @@ missed.
 
 - **NWS alerts** is measured after its memory fix (#886), from one run. Before it, the peak
   was 9.8 GiB. **World alerts** is measured before the matching fix (#889).
-- **RTMA** isn't read by the API yet. It stays, for the hours before URMA arrives (#883).
+- **RTMA** is read for Time Machine requests: it fills the hours before URMA arrives and
+  supplies the last 48 hours' precipitation (#883).
 - `LibreWXR_Local_Ingest.py` runs inside the radar pipeline container after each nowcast,
   not as a CronJob.
 

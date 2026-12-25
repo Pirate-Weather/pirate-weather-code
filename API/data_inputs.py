@@ -14,6 +14,7 @@ from API.api_utils import (
     map_ensemble_member_votes_to_ptype,
     map_wmo4677_to_ptype,
     relative_humidity_from_dewpoint_c,
+    wet_bulb_snow_mask,
     wet_bulb_temperature_stull_c,
 )
 from API.constants.api_const import PRECIP_IDX, WET_BULB_RAIN_SNOW_THRESHOLD_C
@@ -34,6 +35,7 @@ from API.constants.model_const import (
     RDAQA,
     REPS,
     RRFS,
+    RTMA,
     SILAM,
     URMA,
 )
@@ -381,6 +383,10 @@ def _stack_precip_with_priority(
         prioritize_ai_models=prioritize_ai_models,
         has_rrfs=source_data.get("rrfs") is not None,
     )
+    # RTMA's precipitation is an analysis, so it leads every forecast (Time Machine
+    # only). It is NaN outside its grid, where the next source keeps the hour.
+    if source_data.get("rtma") is not None:
+        order = ("rtma", *order)
     return _stack_in_order(num_hours, order, source_data)
 
 
@@ -471,6 +477,7 @@ def prepare_data_inputs(
     gdps_merged=None,
     geps_merged=None,
     urma_merged=None,
+    rtma_merged=None,
     rrfs_merged=None,
     cfs_merged=None,
 ):
@@ -485,6 +492,10 @@ def prepare_data_inputs(
             every element it provides.
         cfs_merged: CFS merged data array (future days past the GFS store
             only), last in every element it provides.
+        urma_merged: URMA merged data array (Time Machine only), with the hourly
+            RTMA in the cells URMA lacks; leads every element it provides.
+        rtma_merged: Hourly RTMA merged data array (Time Machine only). Only its
+            precipitation is read here; its other fields are in urma_merged.
         dwd_mosmix_merged: DWD MOSMIX merged data array.
         ecmwf_merged: ECMWF merged data array.
         gefs_merged: GEFS merged data array.
@@ -503,6 +514,8 @@ def prepare_data_inputs(
     era5_valid = isinstance(era5_merged, np.ndarray)
     dwd_valid = isinstance(dwd_mosmix_merged, np.ndarray)
     urma_valid = isinstance(urma_merged, np.ndarray) and "urma" in source_list
+    # mm over the hour ending at the row's time, so also its mean rate in mm/h
+    rtma_precip = rtma_merged[:, RTMA["accum"]] if rtma_merged is not None else None
     # Each stack's column sources, for flags.sources (see _stack_in_order)
     input_sources = {}
 
@@ -551,6 +564,7 @@ def prepare_data_inputs(
 
     # --- prcipIntensity_inputs ---
     prcip_intensity_source_data = {
+        "rtma": rtma_precip,
         "rrfs": rrfs_merged[:, RRFS["intensity"]] * 3600
         if rrfs_merged is not None
         else None,
@@ -752,6 +766,16 @@ def prepare_data_inputs(
         )
 
     # --- prcipType_inputs ---
+    gfs_precip_type = (
+        _component_precip_type(
+            gfs_merged[:, GFS["snow"]],
+            gfs_merged[:, GFS["ice"]],
+            gfs_merged[:, GFS["freezing_rain"]],
+            gfs_merged[:, GFS["rain"]],
+        )
+        if "gfs" in source_list and gfs_merged is not None
+        else None
+    )
     prcip_type_inputs, input_sources["prcipType_inputs"] = _stack_precip_with_priority(
         num_hours,
         lat,
@@ -824,14 +848,7 @@ def prepare_data_inputs(
             )
             if "gefs" in source_list and gefs_merged is not None
             else None,
-            "gfs": _component_precip_type(
-                gfs_merged[:, GFS["snow"]] if gfs_merged is not None else None,
-                gfs_merged[:, GFS["ice"]] if gfs_merged is not None else None,
-                gfs_merged[:, GFS["freezing_rain"]] if gfs_merged is not None else None,
-                gfs_merged[:, GFS["rain"]] if gfs_merged is not None else None,
-            )
-            if "gfs" in source_list and gfs_merged is not None
-            else None,
+            "gfs": gfs_precip_type,
             "era5": _map_grib_precip_type(
                 era5_merged[:, ERA5["precipitation_type"]] if era5_valid else None
             )
@@ -841,6 +858,45 @@ def prepare_data_inputs(
         },
         prioritize_ai_models=prioritize_ai_models,
     )
+    if rtma_precip is not None:
+        # RTMA analyses the amount, not the type. Its wet hours take GFS's type,
+        # whichever model leads the type stack: GFS keeps history for all of RTMA's
+        # hours, and can say freezing rain or sleet, which surface data cannot show.
+        # Where GFS has no type (excluded, missing, or dry there) the hour is rain or
+        # snow by the analysed wet bulb. That is done here because the hourly block's
+        # own wet-bulb fallback skips an hour whose model probability is 0 %, which
+        # would drop its amount from the rain and snow totals. The block still types
+        # an hour without an analysed temperature or dew point.
+        gfs_type = (
+            gfs_precip_type
+            if gfs_precip_type is not None
+            else np.full(num_hours, np.nan)
+        )
+        analysed_temp = urma_merged[:, URMA["temp"]]
+        analysed_dew = urma_merged[:, URMA["dew"]]
+        rtma_precip_type = np.select(
+            [
+                np.isnan(rtma_precip),
+                rtma_precip <= 0,
+                gfs_type > PRECIP_IDX["none"],
+                np.isnan(analysed_temp) | np.isnan(analysed_dew),
+                wet_bulb_snow_mask(analysed_temp, analysed_dew),
+            ],
+            [
+                np.nan,
+                PRECIP_IDX["none"],
+                gfs_type,
+                PRECIP_IDX["none"],
+                PRECIP_IDX["snow"],
+            ],
+            default=PRECIP_IDX["rain"],
+        )
+        # First, as in the intensity stack, whose columns this stack must match
+        prcip_type_inputs = np.column_stack((rtma_precip_type, prcip_type_inputs))
+        input_sources["prcipType_inputs"] = (
+            USED_SOURCE_COLUMN["rtma"],
+            *input_sources["prcipType_inputs"],
+        )
 
     # --- temperature_inputs ---
     temperature_inputs, input_sources["temperature_inputs"] = _stack_with_priority(
@@ -1245,6 +1301,7 @@ def prepare_data_inputs(
         lat,
         lon,
         source_data={
+            "rtma": rtma_precip,
             "nbm": nbm_merged[:, NBM["accum"]] if nbm_merged is not None else None,
             "rrfs": rrfs_merged[:, RRFS["accum"]] if rrfs_merged is not None else None,
             "hrrr": hrrr_merged[:, HRRR["accum"]] if hrrr_merged is not None else None,
