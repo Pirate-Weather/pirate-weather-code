@@ -859,14 +859,20 @@ def prepare_data_inputs(
         prioritize_ai_models=prioritize_ai_models,
     )
     if rtma_precip is not None:
-        # RTMA analyses the amount, not the type. Its wet hours take GFS's type,
-        # whichever model leads the type stack: GFS keeps history for all of RTMA's
-        # hours, and can say freezing rain or sleet, which surface data cannot show.
-        # Where GFS has no type (excluded, missing, or dry there) the hour is rain or
-        # snow by the analysed wet bulb. That is done here because the hourly block's
-        # own wet-bulb fallback skips an hour whose model probability is 0 %, which
-        # would drop its amount from the rain and snow totals. The block still types
-        # an hour without an analysed temperature or dew point.
+        # RTMA analyses the amount, not the type, so its wet hours are typed here:
+        # 1. GFS's type, whichever model leads the type stack: GFS keeps history for
+        #    all of RTMA's hours, and can say freezing rain or sleet, which surface
+        #    data cannot show.
+        # 2. But rain where GFS says snow, sleet or freezing rain and the analysed
+        #    wet bulb is too warm for snow (wet_bulb_snow_mask).
+        # 3. Where GFS has no type (excluded, missing, or dry there), rain or snow by
+        #    the analysed wet bulb.
+        # Against 26,790 station reports from last winter this is right 94.8% of the
+        # time; without step 2 it is 93.3% (docs/forecast-source-selection).
+        # Step 3 is done here because the hourly block's own wet-bulb fallback skips
+        # an hour whose model probability is 0 %, which would drop its amount from the
+        # rain and snow totals. Without an analysed temperature or dew point, GFS's
+        # type stands, and the block types an hour GFS has none for.
         gfs_type = (
             gfs_precip_type
             if gfs_precip_type is not None
@@ -874,22 +880,24 @@ def prepare_data_inputs(
         )
         analysed_temp = urma_merged[:, URMA["temp"]]
         analysed_dew = urma_merged[:, URMA["dew"]]
+        analysed = np.isfinite(analysed_temp) & np.isfinite(analysed_dew)
+        cold_enough = wet_bulb_snow_mask(analysed_temp, analysed_dew)
         rtma_precip_type = np.select(
             [
                 np.isnan(rtma_precip),
                 rtma_precip <= 0,
+                analysed & ~cold_enough,
                 gfs_type > PRECIP_IDX["none"],
-                np.isnan(analysed_temp) | np.isnan(analysed_dew),
-                wet_bulb_snow_mask(analysed_temp, analysed_dew),
+                analysed & cold_enough,
             ],
             [
                 np.nan,
                 PRECIP_IDX["none"],
+                PRECIP_IDX["rain"],
                 gfs_type,
-                PRECIP_IDX["none"],
                 PRECIP_IDX["snow"],
             ],
-            default=PRECIP_IDX["rain"],
+            default=PRECIP_IDX["none"],
         )
         # First, as in the intensity stack, whose columns this stack must match
         prcip_type_inputs = np.column_stack((rtma_precip_type, prcip_type_inputs))

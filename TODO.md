@@ -20,6 +20,18 @@ then move the entry to Done.
 - Check the extra disk on the response nodes once the sync copies it (1.1 GB, twice that
   while the previous version is still held).
 
+### Better precipitation analyses for past hours
+Time Machine takes the last 48 hours of US precipitation from RTMA, and its type from GFS
+with a wet-bulb check: right for 94.8% of station reports, but only 43% of freezing rain
+(`docs/forecast-source-selection`, "Precipitation type of RTMA hours"). Worth looking for
+something better:
+- **Type:** an analysed one, instead of a forecast corrected by surface temperature. A source
+  with past hours would also help freezing rain and sleet, which need the air aloft.
+- **Amount:** past the 48 hours, and outside RTMA's precipitation grid, it is still a GFS
+  forecast. In normal forecasts so are today's past hours (`currentDay*`).
+- `currently` in Time Machine takes its precipitation from GFS, so it can disagree with the
+  hourly row beside it.
+
 ## Plan (2026-11-09)
 
 Work through the open items in this order, small ones first:
@@ -59,8 +71,9 @@ peak of the largest shards (GFS, NBM, ECMWF) in the next end-to-end run.
 URMA hour about 7 h late, so the newest hours of a US Time Machine day fell back to GFS.
 They now come from `RTMA.zarr` (48 hourly analyses on URMA's grid, 1 to 2 h behind when
 read), per hour and per field: URMA, RTMA, then the usual order. RTMA's precipitation
-leads for all 48 hours, as URMA has none; it takes GFS's precipitation type, or rain or
-snow by the analysed wet bulb where GFS has none or is dry. `exclude=rtma` turns it off.
+leads for all 48 hours, as URMA has none. Its type is GFS's, except rain where the analysed
+wet bulb is too warm for anything frozen, and rain or snow by that wet bulb where GFS has
+none (`docs/forecast-source-selection`). `exclude=rtma` turns it off.
 - Seattle, 2026-12-24, asked at 02:26Z the next day: the step from the last URMA hour (19Z,
   7.1 C) to the next was to 4.85 C (GFS) and is now to 6.85 C; RTMA supplies 20Z to 01Z and
   GFS the rest. The day's rain is 3.41 cm (31.1 mm of it analysed), was 2.23 cm.

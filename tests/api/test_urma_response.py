@@ -199,7 +199,7 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
         return data
 
     analysis = {"humidity": 0.8, "wind_u": 3, "wind_v": 4}
-    # Cold and dry enough for snow at hour 2, warm elsewhere.
+    # Cold enough for snow at hours 2 and 5, warm elsewhere.
     # URMA has hours 0-3, without hour 2's gust
     urma = raw(URMA, range(4), dew=5, gust=11, pressure=90000, **analysis)
     urma[:, URMA["temp"]] = [10, 11, 0, 13]
@@ -207,9 +207,11 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
     urma[2, URMA["gust"]] = np.nan
     # RTMA has hours 1-5; hour 4 has no precipitation analysis
     rtma = raw(RTMA, range(1, 6), dew=5, gust=22, pressure=90500, **analysis)
-    rtma[:, RTMA["temp"]] = [21, 22, 23, 24, 25]
+    rtma[:, RTMA["temp"]] = [21, 22, 23, 24, -0.5]
+    rtma[4, RTMA["dew"]] = -2
     rtma[:, RTMA["accum"]] = [0, 1.5, 2, np.nan, 0.8]
-    # GFS has every hour: 3.6 mm/h of rain, freezing rain at hour 5, dry at hour 2
+    # GFS has every hour: 3.6 mm/h of rain, snow at hour 3, where it is 13 C, freezing
+    # rain at hour 5, dry at hour 2
     gfs = raw(
         GFS,
         range(num_hours),
@@ -229,6 +231,7 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
         freezing_rain=0,
         rain=1,
     )
+    gfs[3, [GFS["rain"], GFS["snow"]]] = [0, 1]
     gfs[5, [GFS["rain"], GFS["freezing_rain"]]] = [0, 1]
     gfs[2, [GFS["rain"], GFS["intensity"], GFS["accum"]]] = 0
     # GEFS leads GFS's type with snow, and gives hours 2 and 3, wet in RTMA, no
@@ -282,7 +285,7 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
     def column(name):
         return hourly[:, DATA_HOURLY[name]]
 
-    np.testing.assert_array_equal(column("temp"), [10, 11, 0, 13, 24, 25, 30, 30])
+    np.testing.assert_array_equal(column("temp"), [10, 11, 0, 13, 24, -0.5, 30, 30])
     np.testing.assert_array_equal(column("gust"), [11, 11, 22, 11, 22, 22, 33, 33])
     np.testing.assert_array_equal(column("pressure"), [101000] * num_hours)
     np.testing.assert_array_equal(
@@ -296,8 +299,9 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
     amounts = [3.6, 0, 1.5, 2, 3.6, 0.8, 3.6, 3.6]
     np.testing.assert_allclose(column("accum"), amounts)
     np.testing.assert_allclose(column("intensity"), amounts)
-    # RTMA's wet hours take GFS's type, not that of GEFS, which leads the stack;
-    # hour 2, dry in GFS, is snow by the analysed wet bulb
+    # RTMA's wet hours take GFS's type, not that of GEFS, which leads the stack. Hour
+    # 2, dry in GFS, is snow by the analysed wet bulb, and hour 3 rain, too warm for
+    # GFS's snow
     none, rain, snow, ice = (
         PRECIP_IDX[name] for name in ("none", "rain", "snow", "ice")
     )
@@ -314,9 +318,9 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
     # exclude=gfs: every wet RTMA hour is typed by the analysed wet bulb
     without_gfs, _ = build(result, ["urma", "rtma", "gefs"])
     np.testing.assert_array_equal(
-        without_gfs[[1, 2, 3, 5], DATA_HOURLY["type"]], [none, snow, rain, rain]
+        without_gfs[[1, 2, 3, 5], DATA_HOURLY["type"]], [none, snow, rain, snow]
     )
-    np.testing.assert_allclose(without_gfs[[3, 5], DATA_HOURLY["rain"]], [2, 0.8])
+    np.testing.assert_allclose(without_gfs[[3, 5], DATA_HOURLY["rain"]], [2, 0])
 
     # Currently at 03:30, between a URMA hour and an RTMA hour
     state = InterpolationState(idx1=3, idx2=4, fac1=0.5, fac2=0.5)
@@ -357,7 +361,7 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
     rtma_only = merge(None)
     np.testing.assert_array_equal(
         rtma_only.urma[:, URMA["temp"]],
-        [np.nan, 21, 22, 23, 24, 25, np.nan, np.nan],
+        [np.nan, 21, 22, 23, 24, -0.5, np.nan, np.nan],
     )
     assert "urma" not in rtma_only.metadata.source_times
     assert used(rtma_only) == ["gfs", "rtma"]
