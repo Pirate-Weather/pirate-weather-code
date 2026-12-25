@@ -5,10 +5,11 @@ per hour, published several hours after its valid time) for 2 m temperature,
 dew point and specific humidity, 10 m wind and gust, surface pressure,
 visibility and total cloud cover. Each hour is transformed like RTMA-RU
 (derived 2 m relative humidity, earth-relative winds) and archived as its own
-``URMA_Hist_<time>.zarr``; the last ``HISTORY_PERIODS["URMA"]`` hours are then
-merged into ``URMA_Hist.zarr`` and published with ``URMA_Hist.time.pickle``. The
-store runs from the newest analysis minus the history period up to the newest
-analysis.
+``URMA_Hist_<time>.zarr``. ``URMA_Hist.zarr`` holds the last
+``HISTORY_PERIODS["URMA"]`` hours up to the newest analysis and is published with
+``URMA_Hist.time.pickle``. Most runs build it from the store published before,
+adding the new hours; the first run on a new UTC day of analyses, and any run
+that cannot trust the previous store, merges every hourly store instead.
 
 Alexander Rey, August 2026
 """
@@ -91,13 +92,26 @@ HOURLY_STORE_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 # before the final store moved to 5 x 5 chunks, so stores already on the history
 # remote still stack with new ones.
 URMA_HOURLY_PAD = 25
-# Tiles merged at once: each holds every variable and hour of 200 x 200 cells
+# Tiles merged at once. In a full merge each holds every variable and hour of
+# 200 x 200 cells (410 MB); rolling the previous store forward uses one shard.
 URMA_MERGE_WORKERS = 4
 # The previous published store is reused only this many hours back. A longer gap
 # means runs were missed, and a full merge is the safer way to catch up.
 URMA_MAX_ROLL_HOURS = 6
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_DAY = 86400
+# What reading the previous published store can raise: a missing or malformed
+# pointer or attribute, a failed transfer, or a shard that does not decode. Each
+# means "merge every hourly store", never a failed run.
+PREVIOUS_STORE_ERRORS = (
+    OSError,
+    obstore.exceptions.BaseError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    TypeError,
+    IndexError,
+)
 
 # Variables in the published store (cfgrib short names). The API reader puts the
 # valid times (the store's time attribute) in column 0, so zarr_vars[i] is
@@ -180,30 +194,27 @@ def open_previous_published_store(forecast_remote, local_dir: str):
         array = zarr.open_array(
             zarr.storage.LocalStore(local_path, read_only=True), mode="r"
         )
-    except (
-        OSError,
-        obstore.exceptions.BaseError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-    ) as exc:
+    except PREVIOUS_STORE_ERRORS as exc:
         return None, None, f"no readable previous store ({exc})"
     return array, store_name, None
 
 
-def reusable_hours(previous_store, hourly_times_unix: np.ndarray) -> tuple[int, str]:
+def reusable_hours(
+    previous_store, hourly_times_unix: np.ndarray, archived_this_run: list[float]
+) -> tuple[int, str]:
     """How many leading hours of this run the previous published store can supply.
 
     Returns ``(hours, reason)``; 0 hours means a full merge from the hourly
     stores. The previous store is this run's stack a few hours earlier, already
     rounded, and rounding a rounded value changes nothing, so reusing it gives
     the same store as a full merge. It is reused only when it is exactly what
-    this code would have written, and never across a UTC midnight: the first run
-    of each day merges every hourly store again, so a wrong value in a published
-    store is not carried for the 12 days it would otherwise take to age out.
-    That rule needs no record of the last rebuild. A run that is skipped, fails
-    or finds nothing new publishes nothing, so the next run still sees a store
-    from the day before and rebuilds.
+    this code would have written, and never across a UTC midnight of analysis
+    hours: the first run whose newest analysis is on a new UTC day (about 07 UTC,
+    as URMA arrives 7 h late) merges every hourly store again, so a wrong value
+    in a published store is not carried for the 12 days it would otherwise take
+    to age out. That rule needs no record of the last rebuild. A run that is
+    skipped, fails or finds nothing new publishes nothing, so the next run still
+    sees a store that ends on the day before and rebuilds.
     """
     final_chunk = FINAL_CHUNK_SIZES["URMA"]
     shard = FINAL_SHARD_SIZES["URMA"]
@@ -235,8 +246,34 @@ def reusable_hours(previous_store, hourly_times_unix: np.ndarray) -> tuple[int, 
         previous_times[-1] // SECONDS_PER_DAY
         != hourly_times_unix[-1] // SECONDS_PER_DAY
     ):
-        return 0, "first run of the UTC day rebuilds from the hourly stores"
+        return 0, "first analysis hour of a UTC day rebuilds from the hourly stores"
+    # An hour this run archived that the previous store already covers was
+    # missing from the archive and has just been rebuilt: take the rebuilt hour.
+    if any(hour < hourly_times_unix[-hours_behind] for hour in archived_this_run):
+        return 0, "an hour the previous store covers was archived again by this run"
     return hours - hours_behind, f"previous store is {hours_behind} h behind"
+
+
+def missing_shards(previous_store, local_path: str) -> list[str]:
+    """Shard files of the previous store that were not downloaded.
+
+    zarr reads a missing shard as its fill value, 0.0, without an error, which
+    would publish 0 K for that block. A shard is only left out when every value
+    in it is exactly 0.0, which URMA's temperature and pressure rule out, so
+    every shard of the grid must be there.
+    """
+    shard_counts = [
+        -(-size // shard)
+        for size, shard in zip(previous_store.shape, previous_store.shards, strict=True)
+    ]
+    return [
+        key
+        for key in (
+            "c/" + "/".join(str(index) for index in indices)
+            for indices in np.ndindex(*shard_counts)
+        )
+        if not os.path.isfile(os.path.join(local_path, key))
+    ]
 
 
 def write_merged_store(
@@ -387,6 +424,7 @@ def main() -> None:
     logger.info("Processing URMA run %s", base_time)
 
     # %% Download, transform and archive every history hour not archived yet
+    archived_this_run = []
     for i in range(his_period, -1, -1):
         analysis_time = pd.Timestamp(base_time - pd.Timedelta(hours=i))
         timestamp_str = analysis_time.strftime(HOURLY_STORE_TIMESTAMP_FORMAT)
@@ -396,6 +434,7 @@ def main() -> None:
             continue
 
         logger.info("Downloading URMA historic timestep: %s", timestamp_str)
+        archived_this_run.append(analysis_time.timestamp())
         download_urma_analysis(analysis_time, herbie_save_dir)
 
         # Herbie reuses the subset file downloaded above instead of fetching it again
@@ -548,7 +587,12 @@ def main() -> None:
     )
     reused_hours = 0
     if previous_store is not None:
-        reused_hours, reason = reusable_hours(previous_store, hourly_times_unix)
+        try:
+            reused_hours, reason = reusable_hours(
+                previous_store, hourly_times_unix, archived_this_run
+            )
+        except PREVIOUS_STORE_ERRORS as exc:
+            reason = f"previous store could not be checked ({exc})"
 
     final_store_path = historic_process_dir + "/URMA_Hist.zarr"
     if reused_hours:
@@ -557,33 +601,34 @@ def main() -> None:
             reason,
             reused_hours,
         )
+        # Written under its own name and moved into place once complete: when a
+        # tile fails, dask returns while other threads are still writing, and
+        # their late shards must not land in the store the full merge writes.
+        rolled_store_path = historic_process_dir + "/URMA_Hist_rolled.zarr"
         try:
-            download_history_stores(forecast_remote, [previous_name], previous_dir)
+            previous_path = download_history_stores(
+                forecast_remote, [previous_name], previous_dir
+            )[0]
+            missing = missing_shards(previous_store, previous_path)
+            if missing:
+                raise RuntimeError(
+                    f"{len(missing)} shards of the previous store are missing, "
+                    f"first {missing[0]}"
+                )
             merge_hourly_stores(
                 history_remote,
                 hourly_store_names[reused_hours:],
                 hourly_times_unix,
                 previous_store,
-                final_store_path,
+                rolled_store_path,
                 zarr_store_workers,
             )
-        except (
-            OSError,
-            obstore.exceptions.BaseError,
-            RuntimeError,
-            ValueError,
-            KeyError,
-        ):
-            # A previous store that cannot be read back (a damaged shard) must not
-            # fail every run until the daily rebuild: merge everything instead.
+            os.rename(rolled_store_path, final_store_path)
+        except PREVIOUS_STORE_ERRORS:
+            # A previous store that cannot be read back (a damaged or missing
+            # shard) must not fail every run until the daily rebuild.
             logger.exception("Rolling forward failed; merging every hourly store")
             reused_hours = 0
-            for partial in (
-                final_store_path,
-                previous_dir,
-                historic_process_dir + "/History",
-            ):
-                shutil.rmtree(partial, ignore_errors=True)
     else:
         logger.info("Full merge of the hourly stores: %s", reason)
     if not reused_hours:
@@ -607,7 +652,9 @@ def main() -> None:
     )
 
     # %% Clean up
-    shutil.rmtree(historic_process_dir)
+    # After a failed roll its threads may still be writing; the next run starts
+    # by emptying this directory anyway.
+    shutil.rmtree(historic_process_dir, ignore_errors=True)
     logger.info("URMA run %s published in %.1f s", base_time, time.time() - T0)
 
 

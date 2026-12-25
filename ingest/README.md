@@ -72,13 +72,15 @@ store, drops its oldest hours and reads only the new ones from the hourly stores
 (`reusable_hours`, `write_merged_store`). Rounding a rounded value changes nothing, so the
 result is the same store a full merge gives. It merges every hourly store instead when:
 
-- it is the first run of a UTC day, so a wrong value in a published store lasts a day at
-  most. The rule compares the previous store's newest hour with this run's, so it needs
-  no record of the last rebuild, and a skipped or failed run only moves the rebuild to
-  the next run;
+- its newest analysis hour is the first of a UTC day that the published store reaches
+  (about 07 UTC, as URMA arrives 7 h late), so a wrong value in a published store lasts
+  a day at most. The rule compares the previous store's newest hour with this run's, so
+  it needs no record of the last rebuild, and a skipped or failed run only moves the
+  rebuild to the next run;
 - there is no previous store, or it is not what this code would write: other variables,
   precision (`KEEPBITS`), chunks, shards, grid or hours, or more than six hours behind;
-- reading the previous store fails part-way.
+- a shard of the previous store is missing or fails to read, or an hour it covers had to
+  be archived again by this run.
 
 The log says which path ran and why. A hand-rebuilt hourly store reaches the published
 store at the next full merge, not the next run.

@@ -75,11 +75,12 @@ three rolls in a row and after a two-hour gap. On a b3-16 with production limits
 local stores: 296-299 s to 93-127 s, CPU 600 s to 305 s, peak process memory 4.1-6.1 GiB
 to 1.8-4.0 GiB (it varies with Python's hash seed).
 
-The first run of each UTC day still merges every hourly store (about 340 s), so a wrong
-value in a published store lasts a day at most; the rule compares the previous store's
-newest hour with this run's, so a skipped or failed run moves the rebuild to the next
-run. Anything unexpected about the previous store (missing, other variables, `KEEPBITS`,
-layout, hours, more than 6 h behind, or a shard that fails to read) also gives a full
+The first run whose newest analysis hour is on a new UTC day (about 07 UTC) still merges
+every hourly store (about 340 s), so a wrong value in a published store lasts a day at
+most; the rule compares the previous store's newest hour with this run's, so a skipped or
+failed run moves the rebuild to the next run. Anything unexpected about the previous store
+(missing, other variables, `KEEPBITS`, layout, hours, more than 6 h behind, a shard that
+is missing or fails to read, or an hour it covers archived again) also gives a full
 merge. The store's attributes now record `keepbits`. Not measured: fetching the previous
 store (5.8 GB, 385 objects) from object storage instead of the hourly stores (18 GB,
 5,943 objects, 44-54 s in production).
