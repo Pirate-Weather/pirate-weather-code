@@ -15,6 +15,7 @@ import os
 import shutil
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import dask
 import dask.array as da
@@ -189,9 +190,17 @@ def main() -> None:
     )
 
     # %% Download, convert and correct each member
+    # Downloading waits on the network and converting on the CPU, so the next member
+    # downloads while this one converts. One ahead, to bound the scratch disk.
     member_zarr_paths = []
+    downloader = ThreadPoolExecutor(max_workers=1)
+    next_download = downloader.submit(download_gefs_member, base_time, 1)
     for member in range(1, GEFS_MEMBER_COUNT + 1):
-        grib_list = download_gefs_member(base_time, member)
+        grib_list = next_download.result()
+        if member < GEFS_MEMBER_COUNT:
+            next_download = downloader.submit(
+                download_gefs_member, base_time, member + 1
+            )
 
         member_nc_path = forecast_process_path + f"_wgrib2_merged_m{member}.nc"
         run_checked(
@@ -246,6 +255,8 @@ def main() -> None:
 
         # The merged NetCDF is large and no longer needed
         os.remove(member_nc_path)
+
+    downloader.shutdown()
 
     # %% Ensemble statistics across members
     unix_epoch = np.datetime64(0, "s")

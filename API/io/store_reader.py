@@ -45,18 +45,19 @@ STORE_POLL_SECONDS = float(os.getenv("STORE_POLL_SECONDS", "10"))
 # container on the same volume) can see which versions are still open.
 READERS_DIR_NAME = ".readers"
 
-# One tensorstore context per worker, shared by every store. The cache pool
-# keeps the shard indexes (~35 MB for all stores) and hot chunks decoded;
-# recheck_cached_data="open" (set at open) trusts that cache because a version
-# never changes once published. Two I/O and copy threads were as fast as the
-# defaults with 4 workers per host and keep each worker's thread count bounded.
+# One tensorstore context per worker, shared by every store. The chunk cache is off:
+# the page cache already holds the compressed files, 256 MB held a worker's last ~130
+# requests, too few for a place to be asked for again, and churning through it
+# fragmented the heap (a worker grew from 0.4 to 1.5 GiB in 10,000 requests; without
+# it, it stays at 0.4). Set TS_CACHE_BYTES when reading stores over the network
+# (TESTING), where it saves re-reading shard indexes; recheck_cached_data="open" (set
+# at open) then trusts it, because a version never changes once published. Four I/O and
+# copy threads make up for the cache; eight were no faster.
 TS_CONTEXT = ts.Context(
     {
-        "cache_pool": {
-            "total_bytes_limit": int(os.getenv("TS_CACHE_BYTES", str(256 << 20)))
-        },
-        "data_copy_concurrency": {"limit": 2},
-        "file_io_concurrency": {"limit": 2},
+        "cache_pool": {"total_bytes_limit": int(os.getenv("TS_CACHE_BYTES", "0"))},
+        "data_copy_concurrency": {"limit": 4},
+        "file_io_concurrency": {"limit": 4},
     }
 )
 
@@ -614,8 +615,8 @@ async def load_stores(
     else:
         root = local_store_root(save_dir)
 
-    # ETOPO is only read in PROD and DEV (responseLocal).
-    if use_etopo and stage in ("DEV", "PROD"):
+    # The TESTING stages read stores remotely and go without the elevation grid.
+    if use_etopo and stage in ("DEV", "PROD", "TIMEMACHINE"):
         try:
             stores.ETOPO_f = await open_etopo(root)
             logger.info("Loaded ETOPO")

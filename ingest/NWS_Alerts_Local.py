@@ -273,8 +273,28 @@ def main() -> None:
         NWS_ALERT_DISPLAY_KEY, dropna=False, sort=False
     ).ngroup()
 
-    # Convert to geodataframe
-    nws_alert_merged_gdf = gp.GeoDataFrame(nws_alert_merged, geometry="geometry_x")
+    # The text the API reads for each alert, built once per alert. Heavy winter
+    # weather puts alerts on ~900,000 grid cells, and a copy of the text in every
+    # cell took 9.8 GiB (evicted three times on 2026-12-23).
+    nws_alert_merged = nws_alert_merged.reset_index(drop=True)
+    alert_text = nws_alert_merged["event"].astype(str)
+    for column in (
+        "description",
+        "areaDesc",
+        "effective",
+        "EXPIRATION",
+        "severity",
+        "URL",
+    ):
+        alert_text = alert_text + "}{" + nws_alert_merged[column].astype(str)
+    # An alert with a missing field has no text, and is left out below
+    alert_text = alert_text.fillna("").astype(str).tolist()
+
+    # Convert to geodataframe. Only the geometry goes into the join: its rows point
+    # back at the alerts, so no alert field is repeated per cell.
+    nws_alert_merged_gdf = gp.GeoDataFrame(
+        nws_alert_merged[["geometry_x"]], geometry="geometry_x"
+    )
 
     # %% Create grid of points
     xs = np.arange(-127, -65, 0.025)
@@ -290,6 +310,11 @@ def main() -> None:
     points_in_polygons = gp.sjoin(
         gridPointsSeries, nws_alert_merged_gdf, predicate="within", how="inner"
     )
+    points_in_polygons = (
+        points_in_polygons[["INDEX", "index_right"]]
+        .rename(columns={"index_right": "alert"})
+        .reset_index(drop=True)
+    )
 
     # Collapse messages that look the same to a user. Offices resend products
     # ("RESENT", a new CAP_ID with the same text), and separate VTEC events can
@@ -298,12 +323,9 @@ def main() -> None:
     # effective time), so a correction wins over the message it corrects. This
     # is per cell, not per message: a newer message with the same text can cover
     # different polygons, and cells only the older one covers keep its alert.
-    # Only the key columns are sorted, so the join (millions of rows with every
-    # alert field) is not copied a second time.
-    points_in_polygons = points_in_polygons.reset_index(drop=True)
-    newest_first = points_in_polygons[
-        ["INDEX", "display_id", "sent_utc", "effective_utc"]
-    ].sort_values(["sent_utc", "effective_utc"], ascending=False, na_position="last")
+    newest_first = points_in_polygons.join(
+        nws_alert_merged[["display_id", "sent_utc", "effective_utc"]], on="alert"
+    ).sort_values(["sent_utc", "effective_utc"], ascending=False, na_position="last")
     repeated_in_cell = newest_first.duplicated(subset=["INDEX", "display_id"])
     n_joined = len(points_in_polygons)
     # sort_index restores the join order, which the cell strings below keep.
@@ -315,68 +337,52 @@ def main() -> None:
         n_joined,
     )
 
-    # Create a formatted string to save all relevant fields in the zarr array.
-    points_in_polygons["string"] = (
-        points_in_polygons["event"].astype(str) + "}"
-        "{"
-        + points_in_polygons["description"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["areaDesc"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["effective"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["EXPIRATION"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["severity"].astype(str)
-        + "}"
-        + "{"
-        + points_in_polygons["URL"].astype(str)
-    )
-
-    # Normalize possible null/non-string values before joining grouped strings.
-    points_in_polygons["string"] = points_in_polygons["string"].fillna("").astype(str)
-    points_in_polygons = points_in_polygons[points_in_polygons["string"] != ""]
-
-    # Combine formatted strings using "|" as a separator. Drop exact repeats
+    # Combine each cell's alerts using "|" as a separator. Drop exact repeats
     # (dict.fromkeys keeps the first, in order): the API rebuilds the alert URI
     # from the request location, so repeated entries would be identical alerts.
-    df = points_in_polygons.groupby("INDEX", as_index=False)["string"].agg(
-        lambda values: "|".join(dict.fromkeys(v for v in values if v))
+    # Neighbouring cells mostly have the same alerts, so each combination is
+    # joined once and its cells share the one string.
+    alerts_in_cell = points_in_polygons.groupby("INDEX")["alert"].agg(tuple)
+    combined_text = {
+        cell_alerts: "|".join(
+            dict.fromkeys(
+                alert_text[alert] for alert in cell_alerts if alert_text[alert]
+            )
+        )
+        for cell_alerts in set(alerts_in_cell)
+    }
+
+    # Every grid cell, in grid order; cells without an alert are blank. dtype=object
+    # keeps references to the shared strings: pandas' own string type copies them.
+    grid_text = (
+        pd.Series(
+            [combined_text[cell_alerts] for cell_alerts in alerts_in_cell],
+            index=alerts_in_cell.index,
+            dtype=object,
+        )
+        .reindex(range(lons.size), fill_value="")
+        .to_numpy(dtype=object)
+        .reshape(lons.shape)
     )
-
-    # Merge back into primary geodataframe
-    gridPointsSeries = gridPointsSeries.merge(df, on="INDEX", how="left")
-
-    # Set empty data as blank
-    gridPointsSeries["string"] = gridPointsSeries["string"].fillna("")
-
-    # Concert to string
-    gridPointsSeries["string"] = gridPointsSeries["string"].astype(str)
-
-    # %% XR approach
-    gridPoints_XR = gridPointsSeries["string"].to_xarray()
-
-    # Reshape to 2D
-    gridPoints_XR2 = gridPoints_XR.values.astype(VariableLengthUTF8).reshape(lons.shape)
 
     # Write to zarr
     zarr_store = zarr.storage.LocalStore(forecast_process_dir + "/NWS_Alerts.zarr")
     zarr_array = zarr.create_array(
         store=zarr_store,
-        shape=gridPoints_XR2.shape,
+        shape=grid_text.shape,
         dtype=zarr.dtype.VariableLengthUTF8(),
         # The API reads this with zarr-python: tensorstore cannot read
-        # variable-length strings. The whole grid is written in one call below.
+        # variable-length strings.
         chunks=(FINAL_CHUNK_SIZES["ALERTS"],) * 2,
         shards=(FINAL_SHARD_SIZES["ALERTS"],) * 2,
         config={"write_empty_chunks": True},
         overwrite=True,
     )
-    zarr_array[:] = gridPoints_XR2
+    # The write needs a real copy of each cell's text, so do one row of shards at a time
+    shard_rows = FINAL_SHARD_SIZES["ALERTS"]
+    for row in range(0, grid_text.shape[0], shard_rows):
+        rows = slice(row, row + shard_rows)
+        zarr_array[rows] = grid_text[rows].astype(VariableLengthUTF8)
     close_store(zarr_store)
 
     # Publish to S3 or the local publish directory

@@ -27,6 +27,8 @@ what loses alerts at that step.
 Of the 156 catalog sources: 34 had alerts ingested, 105 had no current alerts,
 4 are excluded, and 13 had current alerts but none reached the API. Among the 34,
 three lose some or most areas to missing geocodes, and two lose alerts to catalog lag.
+Canada loses any alert whose latest message is older than its feed's rolling window
+(found on 2026-12-22; see below).
 
 ## Agencies with current alerts that ingest nothing
 
@@ -76,6 +78,32 @@ A fix would relax matching for these agencies: for example, match MET Norway on
 the id without its issue time, and accept the newer message when the catalog lists
 an earlier version of it. This weakens the "only current catalog alerts" guarantee,
 so it needs care and a per-agency rule.
+
+### Canada: rolling feed window
+
+`ca-msc-xx` reads the NAAD feed (`https://rss.naad-adna.pelmorex.com/`), which
+lists the newest ~220 messages rather than the alerts in effect. On 2026-12-22 that
+covered only 20:03–01:37 UTC, and the window is shorter when many alerts are issued.
+An alert drops out of the API once its latest message scrolls out of the feed, even
+if it is valid for days, and comes back when ECCC issues an update (a new message at
+the top of the feed).
+
+The WMO catalog loses these alerts too. Its oldest current Canadian alert was sent
+at 19:58 UTC, minutes before the feed's oldest message, which suggests WMO builds its
+Canadian list from the same rolling feed. Example: ECCC had two special weather
+statements for Ottawa North – Kanata – Orléans, a freezing-rain statement sent at
+22:49 UTC and a rain and wind statement sent at 18:50 UTC and valid through Thursday.
+Only the first was in the feed or the catalog, so only it was served.
+
+Because the catalog drops these alerts as well, matching against it can't recover
+them. NAAD's CAP links follow a fixed pattern
+(`https://capcp2.naad-adna.pelmorex.com/<date>/<sent>I<identifier>.xml`, with `-`, `:`
+and the time zone written with `_`), so a catalog alert that has just left the feed
+can be fetched directly. That covers only the few minutes between the two windows,
+though. A real fix needs a source that lists every Canadian alert in effect, such as
+ECCC's MSC Datamart (every CAP file ECCC issues) or its regional ATOM feeds. Canada
+would then get its own ingest path, as the US has, with its own rule for which alerts
+are still current (expiry times and which messages replace which).
 
 ## Excluded sources
 

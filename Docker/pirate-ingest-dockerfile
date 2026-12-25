@@ -60,9 +60,10 @@ RUN git clone https://github.com/Deutsches-Klimarechenzentrum/libaec.git && \
 # ----------------------------------------------------------------------
 WORKDIR /tmp
 
-RUN wget https://confluence.ecmwf.int/download/attachments/45757960/eccodes-2.47.0-Source.tar.gz && \
-    tar xzf eccodes-2.47.0-Source.tar.gz && \
-    rm eccodes-2.47.0-Source.tar.gz
+# From ECMWF's GitHub: confluence.ecmwf.int answers scripted downloads with 403 since
+# 2026-12-23. Unlike the release tarball this needs ecbuild, which CMake finds beside it.
+RUN git clone --depth 1 --branch 2.47.0 https://github.com/ecmwf/eccodes.git && \
+    git clone --depth 1 --branch 3.13.0 https://github.com/ecmwf/ecbuild.git
 
 RUN mkdir /tmp/eccodes-build
 WORKDIR /tmp/eccodes-build
@@ -72,7 +73,7 @@ RUN cmake \
     -DENABLE_AEC=ON \
     -DENABLE_JPG=ON \
     -DENABLE_JPG_LIBOPENJPEG=ON \
-    ../eccodes-2.47.0-Source && \
+    ../eccodes && \
     make -j4 && \
     ctest -j4 && \
     make install && \

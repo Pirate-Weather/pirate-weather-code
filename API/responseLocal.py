@@ -16,8 +16,8 @@ import sys
 import threading
 from contextlib import asynccontextmanager
 
+import meteorjson
 import numpy as np
-import orjson
 from astral import LocationInfo, moon
 from fastapi import FastAPI, HTTPException, Request, Response
 from pirateweather_translations.dynamic_loader import load_all_translations
@@ -72,7 +72,7 @@ from API.current.metrics import (
     build_current_section,
     use_hourly_precip_for_first_minute,
 )
-from API.daily.builder import build_daily_section
+from API.daily.builder import DailySection, build_daily_section
 from API.data_inputs import prepare_aq_inputs, prepare_data_inputs
 from API.forecast_sources import (
     USED_SOURCE_COLUMN,
@@ -117,7 +117,8 @@ save_dir = os.getenv("save_dir", default="/tmp")
 use_etopo = str(os.getenv("use_etopo", "True")).lower() not in {"0", "false", "no"}
 TIMING = str(os.environ.get("TIMING", "0")).lower() not in {"0", "false", "no"}
 
-force_now = os.getenv("force_now", "").lower() in {"1", "true", "yes", "on"}
+# Unix time to answer requests as if it were now (development only)
+force_now = os.getenv("force_now") or None
 
 
 def setup_logging():
@@ -1193,63 +1194,69 @@ async def PW_Forecast(
         ]
     )
 
+    # The daily section only feeds the daily and day_night blocks. The condition is
+    # select_used_sources' own, so flags.sources counts the same selections.
+    need_daily = exDaily != 1 or (inc_day_night == 1 and not timeMachine)
+
     # The daily, half-day and next-24-hour summaries each aggregate a window
     # of the same hours; their values and per-hour flags are gathered once.
     # The legacy summaries (no summary text) don't aggregate hours.
     hour_columns = (
         HourColumns.from_interphour(InterPhour, hour_array_grib, PTypeHour)
-        if summaryText
+        if summaryText and (need_daily or exHourly != 1)
         else None
     )
 
     # 13. Generate the daily forecast section
     # This aggregates hourly data to create daily summaries (high/low temps, total precip, etc.)
+    daily_section = DailySection([], [], [], [], [])
     with timing_tracker.track("Daily block"):
-        daily_section = build_daily_section(
-            InterPhour=InterPhour,
-            hourlyDayIndex=hourlyDayIndex,
-            hourlyDay6amIndex=hourlyDay6amIndex,
-            hourlyHalfDayIndex=hourlyHalfDayIndex,
-            hourlyHalfNightIndex=hourlyHalfNightIndex,
-            hourlyHighIndex=hourlyHighIndex,
-            hourlyLowIndex=hourlyLowIndex,
-            daily_days=daily_days,
-            prepAccumUnit=prepAccumUnit,
-            prepIntensityUnit=prepIntensityUnit,
-            windUnit=windUnit,
-            visUnits=visUnits,
-            tempUnits=tempUnits,
-            extraVars=extraVars,
-            summaryText=summaryText,
-            translation=translation,
-            is_all_night=is_all_night,
-            is_all_day=is_all_day,
-            tz_name=tz_name,
-            icon=icon,
-            unitSystem=unitSystem,
-            version=version,
-            timeMachine=timeMachine,
-            tmExtra=tmExtra,
-            day_array_grib=day_array_grib,
-            day_array_6am_grib=day_array_6am_grib,
-            day_array_6pm_grib=day_array_6pm_grib,
-            InterSday=InterSday,
-            hourList_si=hourList_si,
-            pTypeMap=pTypeMap,
-            pTextMap=pTextMap,
-            logger=logger,
-            loc_tag=loc_tag,
-            aq_inputs=aq_inputs,
-            inc_airqualitydetails=incAirQualityDetails,
-            include_day_night=inc_day_night == 1 and not singleDay,
-            hour_columns=hour_columns,
-            current_hour_time=None
-            if singleDay
-            else int(hour_array_grib[int(baseTimeOffset)]),
-            precip_member_masks=inputs["precip_member_masks"],
-            used_sources=daily_used,
-            singleDay=singleDay,
-        )
+        if need_daily:
+            daily_section = build_daily_section(
+                InterPhour=InterPhour,
+                hourlyDayIndex=hourlyDayIndex,
+                hourlyDay6amIndex=hourlyDay6amIndex,
+                hourlyHalfDayIndex=hourlyHalfDayIndex,
+                hourlyHalfNightIndex=hourlyHalfNightIndex,
+                hourlyHighIndex=hourlyHighIndex,
+                hourlyLowIndex=hourlyLowIndex,
+                daily_days=daily_days,
+                prepAccumUnit=prepAccumUnit,
+                prepIntensityUnit=prepIntensityUnit,
+                windUnit=windUnit,
+                visUnits=visUnits,
+                tempUnits=tempUnits,
+                extraVars=extraVars,
+                summaryText=summaryText,
+                translation=translation,
+                is_all_night=is_all_night,
+                is_all_day=is_all_day,
+                tz_name=tz_name,
+                icon=icon,
+                unitSystem=unitSystem,
+                version=version,
+                timeMachine=timeMachine,
+                tmExtra=tmExtra,
+                day_array_grib=day_array_grib,
+                day_array_6am_grib=day_array_6am_grib,
+                day_array_6pm_grib=day_array_6pm_grib,
+                InterSday=InterSday,
+                hourList_si=hourList_si,
+                pTypeMap=pTypeMap,
+                pTextMap=pTextMap,
+                logger=logger,
+                loc_tag=loc_tag,
+                aq_inputs=aq_inputs,
+                inc_airqualitydetails=incAirQualityDetails,
+                include_day_night=inc_day_night == 1 and not singleDay,
+                hour_columns=hour_columns,
+                current_hour_time=None
+                if singleDay
+                else int(hour_array_grib[int(baseTimeOffset)]),
+                precip_member_masks=inputs["precip_member_masks"],
+                used_sources=daily_used,
+                singleDay=singleDay,
+            )
     dayList = daily_section.day_list
     dayList_si = daily_section.day_list_si
     dayIconList = daily_section.day_icon_list
@@ -1275,96 +1282,99 @@ async def PW_Forecast(
 
     # 15. Generate the current weather conditions section
     # This builds the 'currently' block of the API response, representing the weather right now
+    # The minutely summary falls back to the current icon
+    current_section = None
     with timing_tracker.track("Current block"):
-        if futureDay:
-            # A future day's `currently` takes its precipitation from the hourly
-            # row of the hour holding the requested time, not the first minute
-            # (see use_hourly_precip_for_first_minute).
-            requested_hour_row = int(requestedHourOffset)
-            use_hourly_precip_for_first_minute(
-                InterPminute,
-                minuteItems,
-                InterPhour,
-                hourList[requested_hour_row],
-                requested_hour_row,
+        if exCurrently != 1 or exMinutely != 1:
+            if futureDay:
+                # A future day's `currently` takes its precipitation from the hourly
+                # row of the hour holding the requested time, not the first minute
+                # (see use_hourly_precip_for_first_minute).
+                requested_hour_row = int(requestedHourOffset)
+                use_hourly_precip_for_first_minute(
+                    InterPminute,
+                    minuteItems,
+                    InterPhour,
+                    hourList[requested_hour_row],
+                    requested_hour_row,
+                )
+                if current_used is not None:
+                    # The minutely selections no longer reach the response (a
+                    # future day has no minutely block, and its first minute is now
+                    # the hourly row), so flags.sources (#554) takes the sources of
+                    # that row's precipitation instead.
+                    minutely_used.clear()
+                    for name in (
+                        "prcipIntensity_inputs",
+                        "prcipProbability_inputs",
+                        "error_inputs",
+                    ):
+                        row = inputs[name][requested_hour_row]
+                        columns = input_sources.get(name)
+                        finite = np.flatnonzero(np.isfinite(row))
+                        if columns and finite.size:
+                            current_used.add(USED_SOURCE_KEYS[columns[finite[0]]])
+            current_section = build_current_section(
+                sourceList=sourceList,
+                hour_array_grib=hour_array_grib,
+                minute_array_grib=minute_array_grib,
+                InterPminute=InterPminute,
+                minuteItems=minuteItems,
+                minuteRainIntensity=minuteRainIntensity,
+                minuteSnowIntensity=minuteSnowIntensity,
+                minuteSleetIntensity=minuteSleetIntensity,
+                InterSday=InterSday,
+                dayZeroRain=dayZeroRain,
+                dayZeroSnow=dayZeroSnow,
+                dayZeroIce=dayZeroIce,
+                prepAccumUnit=prepAccumUnit,
+                prepIntensityUnit=prepIntensityUnit,
+                windUnit=windUnit,
+                visUnits=visUnits,
+                tempUnits=tempUnits,
+                humidUnit=humidUnit,
+                extraVars=extraVars,
+                summaryText=summaryText,
+                translation=translation,
+                icon=icon,
+                unitSystem=unitSystem,
+                aqiSystem=aqiSystem,
+                version=version,
+                timeMachine=timeMachine,
+                tmExtra=tmExtra,
+                lat=lat,
+                lon_IN=lon_IN,
+                tz_name=tz_name,
+                tz_offset=tz_offset,
+                ETOPO=ETOPO,
+                elevUnit=elevUnit,
+                dataOut_rtma_ru=dataOut_rtma_ru,
+                hrrrSubHInterpolation=hrrrSubHInterpolation,
+                HRRR_Merged=HRRR_Merged,
+                rrfsSubHInterpolation=rrfsSubHInterpolation,
+                RRFS_Merged=RRFS_Merged,
+                NBM_Merged=NBM_Merged,
+                DWD_MOSMIX_Merged=DWD_MOSMIX_Merged,
+                ECMWF_Merged=ECMWF_Merged,
+                GFS_Merged=GFS_Merged,
+                URMA_Merged=URMA_Merged,
+                ERA5_MERGED=ERA5_MERGED,
+                HRDPS_Merged=HRDPS_Merged,
+                GDPS_Merged=GDPS_Merged,
+                CFS_Merged=merge_result.cfs,
+                librewxr_data=grid_result.dataOut_librewxr
+                if "librewxr" in sourceList
+                and isinstance(grid_result.dataOut_librewxr, np.ndarray)
+                else None,
+                librewxr_lightning_time=grid_result.librewxrLightningTime,
+                logger=logger,
+                loc_tag=loc_tag,
+                include_currently=exCurrently != 1,
+                prioritize_ai_models=bool(incAIModels),
+                aq_inputs=aq_inputs,
+                inc_airqualitydetails=incAirQualityDetails,
+                used_sources=current_used,
             )
-            if current_used is not None:
-                # The minutely selections no longer reach the response (a
-                # future day has no minutely block, and its first minute is now
-                # the hourly row), so flags.sources (#554) takes the sources of
-                # that row's precipitation instead.
-                minutely_used.clear()
-                for name in (
-                    "prcipIntensity_inputs",
-                    "prcipProbability_inputs",
-                    "error_inputs",
-                ):
-                    row = inputs[name][requested_hour_row]
-                    columns = input_sources.get(name)
-                    finite = np.flatnonzero(np.isfinite(row))
-                    if columns and finite.size:
-                        current_used.add(USED_SOURCE_KEYS[columns[finite[0]]])
-        current_section = build_current_section(
-            sourceList=sourceList,
-            hour_array_grib=hour_array_grib,
-            minute_array_grib=minute_array_grib,
-            InterPminute=InterPminute,
-            minuteItems=minuteItems,
-            minuteRainIntensity=minuteRainIntensity,
-            minuteSnowIntensity=minuteSnowIntensity,
-            minuteSleetIntensity=minuteSleetIntensity,
-            InterSday=InterSday,
-            dayZeroRain=dayZeroRain,
-            dayZeroSnow=dayZeroSnow,
-            dayZeroIce=dayZeroIce,
-            prepAccumUnit=prepAccumUnit,
-            prepIntensityUnit=prepIntensityUnit,
-            windUnit=windUnit,
-            visUnits=visUnits,
-            tempUnits=tempUnits,
-            humidUnit=humidUnit,
-            extraVars=extraVars,
-            summaryText=summaryText,
-            translation=translation,
-            icon=icon,
-            unitSystem=unitSystem,
-            aqiSystem=aqiSystem,
-            version=version,
-            timeMachine=timeMachine,
-            tmExtra=tmExtra,
-            lat=lat,
-            lon_IN=lon_IN,
-            tz_name=tz_name,
-            tz_offset=tz_offset,
-            ETOPO=ETOPO,
-            elevUnit=elevUnit,
-            dataOut_rtma_ru=dataOut_rtma_ru,
-            hrrrSubHInterpolation=hrrrSubHInterpolation,
-            HRRR_Merged=HRRR_Merged,
-            rrfsSubHInterpolation=rrfsSubHInterpolation,
-            RRFS_Merged=RRFS_Merged,
-            NBM_Merged=NBM_Merged,
-            DWD_MOSMIX_Merged=DWD_MOSMIX_Merged,
-            ECMWF_Merged=ECMWF_Merged,
-            GFS_Merged=GFS_Merged,
-            URMA_Merged=URMA_Merged,
-            ERA5_MERGED=ERA5_MERGED,
-            HRDPS_Merged=HRDPS_Merged,
-            GDPS_Merged=GDPS_Merged,
-            CFS_Merged=merge_result.cfs,
-            librewxr_data=grid_result.dataOut_librewxr
-            if "librewxr" in sourceList
-            and isinstance(grid_result.dataOut_librewxr, np.ndarray)
-            else None,
-            librewxr_lightning_time=grid_result.librewxrLightningTime,
-            logger=logger,
-            loc_tag=loc_tag,
-            include_currently=exCurrently != 1,
-            prioritize_ai_models=bool(incAIModels),
-            aq_inputs=aq_inputs,
-            inc_airqualitydetails=incAirQualityDetails,
-            used_sources=current_used,
-        )
     ### RETURN ###
     # 16. Construct and return the final JSON response
 
@@ -1611,9 +1621,12 @@ async def PW_Forecast(
 
     timer.log("Replace NaN Time")
 
-    # orjson writes the same JSON as FastAPI's default (pydantic) serializer at
-    # about a third of the cost; OPT_SERIALIZE_NUMPY covers any numpy scalars.
-    body = orjson.dumps(returnOBJ, option=orjson.OPT_SERIALIZE_NUMPY)
+    # meteorjson (Trail of Bits' patched fork of orjson 3.13, used because the
+    # orjson CVEs disclosed in December 2026 have no upstream fix) writes the
+    # same JSON as FastAPI's default (pydantic) serializer at about a third of
+    # the cost; OPT_SERIALIZE_NUMPY covers any numpy scalars. The fork is only
+    # maintained until 2027-05-31, so this needs a permanent replacement by then.
+    body = meteorjson.dumps(returnOBJ, option=meteorjson.OPT_SERIALIZE_NUMPY)
 
     handler_ms = (
         datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - T_Start

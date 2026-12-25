@@ -184,7 +184,7 @@ docker compose -f pirate-compose_oph.local.yml --profile librewxr up -d librewxr
 **Filesystem note (Ubuntu/Linux):** prefer `ext4` for all three roots. Large ingest runs are significantly faster and more reliable on `ext4` than `NTFS` mounts.
 
 ## Development
-For additional details on contributing to this project, check out the [docs folder](https://github.com/Pirate-Weather/pirate-weather-code/docs). There, we have specific guides on adding a model, adjusting variables, or editing the text summaries. If you're new to NumPy (used extensively throughout the codebase), see the [NumPy Guide](docs/NUMPY_GUIDE.md) for common patterns and operations.
+For additional details on contributing to this project, check out the [docs folder](https://github.com/Pirate-Weather/pirate-weather-code/docs). There, we have specific guides on adding a model, adjusting variables, or editing the text summaries. If you're new to NumPy (used extensively throughout the codebase), see the [NumPy Guide](docs/NUMPY_GUIDE.md) for common patterns and operations. To work on speed or memory use, start with the [ingest guide](ingest/README.md) or the [response API guide](API/README.md): how each works, what it runs on, and where its time goes.
 
 ### Requirements
 Running a weather API for the entire planet isn't a trivial task, and accordingly, this service requires a pretty hefty set of resources, although I hope to reduce this in the future! At least 32 GB of free (not total) memory are required for the ingest processing, as well as at least 200 GB of working disk space. The docker images are also ARM only at the moment, but there's no technical reason why they shouldn't generate on x64 machines as well. 
@@ -221,7 +221,7 @@ This setup disables all the file updating processes within the response script a
 The other alternative is to setup a Python environment following the same process the dockerfile does. There's now a [handy script for this](https://github.com/Pirate-Weather/pirate-weather-code/blob/dev/scripts/setup_ingest_test_env) in the repository. On Debian/Ubuntu it installs any missing system packages via `apt-get` (using `sudo` when not run as root), including `python3.14-dev`, `python3.14-venv`, `build-essential`, `cmake`, `gfortran`, BLAS/LAPACK, NetCDF, and OpenJPEG; set `PW_INGEST_SKIP_SYSTEM_PACKAGES=1` to skip this step and manage them yourself. It's been tested on Ubuntu, but should work on other distributions. 
 
 **Notes:**
-- The `force_now` environmental variable tells the script to pretend that it is currently this time in order to avoid switching to historic mode;
+- The `force_now` environmental variable tells the script to pretend that it is currently this time (Unix seconds) in order to avoid switching to historic mode;
 - The `TIMING=True` environmental variable enables detailed timing outputs;
 - Eagle eyed observes will note that the script has the capacity to read the sharded Zarr stores directly from S3. This is used internally for testing, since it's too slow for the production API.
 

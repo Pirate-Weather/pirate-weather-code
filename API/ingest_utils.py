@@ -101,8 +101,12 @@ FINAL_CHUNK_SIZES = {
     "REPS": 5,
     "GDPS": 5,
     "GEPS": 5,
-    "RAQDPS": 25,
-    "RDAQA": 25,
+    # A request decodes the whole chunk for one cell (RDAQA) or a 3 x 3 square
+    # (RAQDPS, up to four chunks). At 25 cells that was 0.9 and 0.6 MB a request,
+    # more than any weather model; 5 cells reads in a fifth of the time for 9%
+    # (30 MB) more disk.
+    "RAQDPS": 5,
+    "RDAQA": 5,
     "SILAM": 5,
     # Same layout as the other models; with ~283 hours one chunk is 283 KB
     "URMA": 5,
@@ -535,7 +539,16 @@ def configure_zarr_limits(
     # Local import keeps helper lightweight for non-zarr callers.
     import zarr
 
-    zarr.config.set({"async.concurrency": async_concurrency})
+    zarr.config.set(
+        {
+            "async.concurrency": async_concurrency,
+            # Encodes a whole shard in one thread. The default pipeline passes every
+            # inner chunk through asyncio on its own, and a store has 10^5 of them.
+            "codec_pipeline.path": "zarr.core.codec_pipeline.FusedCodecPipeline",
+            # Its own default is the node's core count
+            "codec_pipeline.max_workers": DASK_NUM_WORKERS,
+        }
+    )
     logger.info(
         "Configured zarr write parallelism: workers=%s, async_concurrency=%s",
         workers,
@@ -2261,7 +2274,7 @@ def interpolate_temporal_gaps_efficiently(
 
     Logic:
     1. Re-chunks data to be contiguous in time ('pencils').
-    2. Short-circuits empty (all-NaN) spatial chunks.
+    2. Works only on the cells that have a gap.
     3. Interpolates internal gaps (Linear by default, Nearest for specific vars).
     4. Extends short edges (Nearest neighbor / Forward & Back fill) for ALL vars.
 
@@ -2285,14 +2298,16 @@ def interpolate_temporal_gaps_efficiently(
 
     # Helper function applied to each Dask block
     def _interpolate_block(block, time_coords, method):
-        # OPTIMIZATION: Short-circuit empty blocks
-        # If the entire spatial chunk is NaN, return immediately.
-        if np.all(np.isnan(block)):
+        # interpolate_na makes a Python call per cell, so pass it only the cells with
+        # a gap. Most are entirely NaN (no station) or already complete.
+        missing = np.isnan(block)
+        has_gap = missing.any(axis=0) & ~missing.all(axis=0)
+        if not has_gap.any():
             return block
 
         # Wrap numpy block in DataArray for convenient Xarray methods
         da_temp = xr.DataArray(
-            block, dims=(time_dim, "y", "x"), coords={time_dim: time_coords}
+            block[:, has_gap], dims=(time_dim, "cell"), coords={time_dim: time_coords}
         )
 
         # 1. Interpolate Internal Gaps, leaving gaps longer than max_gap_hours alone.
@@ -2319,7 +2334,9 @@ def interpolate_temporal_gaps_efficiently(
         )
         filled = filled.where(~short_edge, filled.ffill(time_dim).bfill(time_dim))
 
-        return filled.values
+        result = block.copy()
+        result[:, has_gap] = filled.values
+        return result
 
     # Function to map over every variable
     def _process_variable(da_var):

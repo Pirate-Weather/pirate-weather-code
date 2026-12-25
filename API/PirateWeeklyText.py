@@ -4,7 +4,6 @@ import datetime
 from itertools import groupby
 
 import numpy as np
-from dateutil import tz
 
 from API.constants.api_const import PRECIP_TYPES
 from API.constants.shared_const import MISSING_DATA
@@ -14,6 +13,7 @@ from API.constants.text_const import (
     DEFAULT_POP,
     PRECIP_PROB_THRESHOLD,
 )
+from API.PirateDailyText import get_zone
 from API.PirateTextHelper import (
     PRECIPITATION_ICONS,
     calculate_precip_text,
@@ -574,7 +574,7 @@ def calculate_weekly_text(
     week_days = []
     tempSummary = ""
     max_pop = max_rain_intensity = max_snow_intensity = max_ice_intensity = 0
-    zone = tz.gettz(timeZone)
+    zone = get_zone(timeZone)
 
     # Loop through the week array
     for idx, day in enumerate(weekArr):

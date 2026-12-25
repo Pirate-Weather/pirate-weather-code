@@ -146,7 +146,8 @@ FIRST_FORECAST_LEAD_HOURS = {
 # from the publish stamps of the 2026-10-31 to 11-04 local stack runs (store
 # version stamp minus run time) and the durations in TODO.md's Done log. Every
 # ingest takes the newest complete cycle, so a late one is caught at its next
-# scheduled start. This table must move with the schedules.
+# scheduled start: the 6- and 12-hourly ones check again 1 and 2 h after their
+# first start (ECMWF IFS only after 2 h). The delays are for the first start. This table must move with the schedules.
 PUBLISH_SCHEDULE_HOURS = {
     # Hourly HRRR (and its 15-minute store) start at :45 and take the cycle
     # from 1 h 45 min before: published 1.78-1.79 h after the cycle.
@@ -155,8 +156,9 @@ PUBLISH_SCHEDULE_HOURS = {
     # HRRR 18-48 h starts at 02:30/08:30/14:30/20:30 for the 00/06/12/18Z
     # cycles: published 2.54 h after.
     "hrrr_18-48": (6, 2.6),
-    # NBM starts at :45 with the same hour's cycle: published 1.2 h after.
-    "nbm": (1, 1.25),
+    # NBM starts at :58: NOAA posted 64% of the cycles of 2026-12-17 to 12-24 by
+    # then (5% by :45), and the rest are taken an hour later. A run takes ~21 min.
+    "nbm": (1, 1.35),
     # RTMA-RU starts at :10/:25/:40/:55 with the analysis 25 min before:
     # published 25 min after the valid time.
     "rtma_ru": (0.25, 0.42),
@@ -203,4 +205,26 @@ PUBLISH_SCHEDULE_HOURS = {
     "rrfssubh": (1, 2.0),
     "rrfs_18-83": (6, 3.5),
     "rrfs_na_18-83": (6, 3.5),
+}
+
+# Hours after its first start that an ingest checks again for a run posted late.
+# This table must move with the schedules too.
+RETRY_START_HOURS = {
+    "ecmwf_ifs": (2,),
+    **dict.fromkeys(
+        (
+            "hrrr_18-48",
+            "gfs",
+            "aigfs",
+            "gefs",
+            "aigefs",
+            "ecmwf_aifs",
+            "hrdps",
+            "reps",
+            "gdps",
+            "geps",
+            "raqdps",
+        ),
+        (1, 2),
+    ),
 }
