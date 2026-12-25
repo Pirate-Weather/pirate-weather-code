@@ -37,6 +37,7 @@ loaded = load_dotenv(dotenv_path, override=True)
 import numpy as np
 import pandas as pd
 import xarray as xr
+import zarr
 from herbie import HerbieLatest
 
 from API.constants.shared_const import HISTORY_PERIODS, INGEST_VERSION_STR
@@ -53,7 +54,6 @@ from API.ingest_utils import (
     interp_time_take_blend,
     make_herbie_save_dir,
     map_history_stores,
-    mask_invalid_data,
     mask_invalid_refc,
     open_history_arrays,
     open_remote,
@@ -63,6 +63,7 @@ from API.ingest_utils import (
     publish_ingest_run,
     read_published_run_time,
     shard_whole_variables,
+    stack_process_tiles,
     validate_stacked_time_alignment,
     write_final_zarr,
 )
@@ -637,72 +638,42 @@ def main() -> None:
     validate_stacked_time_alignment(stacked_timesUnix, stored_timesUnix)
 
     # %% Stack history and forecast into the (variable, time, y, x) layout
-    dask_var_arrays_list = []
-    dask_interp_arrays = []
-
-    for dask_var in zarr_vars:
-        for historic_store in historic_stores:
-            dask_var_arrays_list.append(
-                da.from_zarr(historic_store[dask_var], inline_array=True)
-            )
-
-        dask_var_arrays_stacked = da.stack(
-            dask_var_arrays_list, allow_unknown_chunksizes=True
-        )
-
-        if dask_var == "Storm_Distance":
-            dask_forecast_array = da.from_zarr(
-                forecast_process_path + "_stormDist.zarr"
-            )
-        elif dask_var == "Storm_Direction":
-            dask_forecast_array = da.from_zarr(forecast_process_path + "_stormDir.zarr")
-        else:
-            dask_forecast_array = da.from_zarr(
-                forecast_process_path + "_.zarr", component=dask_var, inline_array=True
-            )
-
-        dask_var_arrays_reshaped = da.reshape(
-            dask_var_arrays_stacked,
-            (
-                dask_var_arrays_stacked.shape[0] * dask_var_arrays_stacked.shape[1],
-                *GFS_GRID_SHAPE,
-            ),
-            merge_chunks=False,
-        )
-        output_array = da.concatenate(
-            (dask_var_arrays_reshaped, dask_forecast_array), axis=0
-        )
-        dask_interp_arrays.append(
-            output_array.rechunk(
-                (len(stacked_timesUnix), process_chunk, process_chunk)
-            ).astype("float32")
-        )
-
-        dask_var_arrays_list = []
-        logger.info("Processed variable: %s", dask_var)
+    # Each variable is its history stores in time order, then the forecast
+    forecast_group = zarr.open_group(forecast_process_path + "_.zarr", mode="r")
+    forecast_arrays = {
+        dask_var: forecast_group[dask_var]
+        for dask_var in zarr_vars
+        if dask_var not in ("Storm_Distance", "Storm_Direction")
+    }
+    forecast_arrays["Storm_Distance"] = zarr.open_array(
+        forecast_process_path + "_stormDist.zarr", mode="r"
+    )
+    forecast_arrays["Storm_Direction"] = zarr.open_array(
+        forecast_process_path + "_stormDir.zarr", mode="r"
+    )
 
     # Storm distance can reach very high values that are still correct. CIN is
     # negative by convention and routinely below VALID_DATA_MIN (-100 J/kg);
     # masking it would drop the strong caps the thunderstorm suppressor relies
     # on, so the API bounds it with CLIP_CIN instead.
-    merged_arrays_masked = mask_invalid_data(
-        da.stack(dask_interp_arrays, axis=0),
-        ignoreAxis=[zarr_vars.index("Storm_Distance"), zarr_vars.index("CIN_surface")],
+    stacked_array = stack_process_tiles(
+        [
+            [
+                *(historic_store[dask_var] for historic_store in historic_stores),
+                forecast_arrays[dask_var],
+            ]
+            for dask_var in zarr_vars
+        ],
+        process_chunk,
+        unmasked_variables=[
+            zarr_vars.index("Storm_Distance"),
+            zarr_vars.index("CIN_surface"),
+        ],
     )
-
-    # Write the stacked array to disk before interpolating; doing both in one
-    # graph overflows memory
-    with dask.config.set(scheduler="threads", num_workers=zarr_store_workers):
-        merged_arrays_masked.to_zarr(
-            forecast_process_path + "_stack.zarr",
-            overwrite=True,
-            compute=True,
-        )
-    stacked_array_disk = da.from_zarr(forecast_process_path + "_stack.zarr")
 
     # %% Interpolate to hourly and write the final store
     stacked_array_interp = interp_time_take_blend(
-        stacked_array_disk,
+        stacked_array,
         stacked_timesUnix=stacked_timesUnix,
         hourly_timesUnix=hourly_timesUnix,
         dtype="float32",

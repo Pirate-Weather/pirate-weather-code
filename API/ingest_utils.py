@@ -1759,6 +1759,55 @@ def mask_invalid_refc(xrArr: "xr.DataArray") -> "xr.DataArray":
     return xrArr.where(xrArr >= REFC_THRESHOLD, 0)
 
 
+def stack_process_tiles(
+    variable_arrays: Sequence[Sequence],
+    process_chunk: int,
+    unmasked_variables: Iterable[int] = (),
+) -> da.Array:
+    """Stack per-variable ``(time, y, x)`` arrays into the ``(variable, time, y, x)``
+    layout, as float32 with out-of-range values set to NaN (``mask_invalid_data``).
+
+    ``variable_arrays[i]`` lists the arrays that hold variable ``i``, in time
+    order: one process zarr array, or the history stores followed by the
+    forecast. They are zarr arrays chunked in ``process_chunk`` tiles, or anything
+    else sliced the same way. ``unmasked_variables`` are indices kept as they are.
+
+    One task reads one tile of one variable straight from those arrays, so the
+    result can go into the interpolation and the final write. The ingests used
+    to build the stack as a dask graph and write it to a ``_stack.zarr`` first,
+    a copy of the whole run that took NBM a minute. A block holds one variable,
+    as the blocks read back from that copy did: with every variable in a block,
+    NBM's interpolation peaked at 8 GiB instead of 2.5.
+    """
+    time_steps = [sum(part.shape[0] for part in parts) for parts in variable_arrays]
+    grid_shape = variable_arrays[0][0].shape[1:]
+    if len(set(time_steps)) != 1:
+        raise ValueError(f"Variables have different time step counts: {time_steps}")
+    unmasked = set(unmasked_variables)
+
+    def read_tile(block_info=None):
+        (var_index, _), _, rows, columns = block_info[None]["array-location"]
+        y, x = slice(*rows), slice(*columns)
+        tile = np.empty(block_info[None]["chunk-shape"], dtype="float32")
+        step = 0
+        for part in variable_arrays[var_index]:
+            tile[0, step : step + part.shape[0]] = part[:, y, x]
+            step += part.shape[0]
+        if var_index not in unmasked:
+            valid = (tile >= VALID_DATA_MIN) & (tile <= VALID_DATA_MAX)
+            tile[~valid] = MISSING_DATA
+        return tile
+
+    return da.map_blocks(
+        read_tile,
+        chunks=da.core.normalize_chunks(
+            (1, time_steps[0], process_chunk, process_chunk),
+            shape=(len(variable_arrays), time_steps[0], *grid_shape),
+        ),
+        dtype="float32",
+    )
+
+
 # Function to get the list of GRIB files from the forecast subscription, used by NBM
 def validate_grib_stats(gribCheck, excluded_variables: Iterable[str] | None = None):
     """
