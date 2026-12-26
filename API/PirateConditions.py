@@ -294,10 +294,6 @@ def is_severe(sentence):
     return any(condition.seriousness == SEVERE for condition in sentence)
 
 
-# How many sentences a summary has, apart from severe ones
-SUMMARY_SENTENCES = 2
-
-
 def _most_serious(sentences, room):
     """The ``room`` most serious sentences, the earlier one on a tie, and every severe
     one, in their own order."""
@@ -310,7 +306,7 @@ def _most_serious(sentences, room):
     return [sentence for sentence in sentences if sentence in kept]
 
 
-def choose_sentences(conditions, num_periods):
+def choose_sentences(conditions, num_periods, room=2):
     """
     Joins the conditions of the same periods into sentences and keeps the most serious.
 
@@ -321,6 +317,7 @@ def choose_sentences(conditions, num_periods):
     Parameters:
     - conditions (list): The Conditions, in the order a sentence names them.
     - num_periods (int): The number of periods of the window.
+    - room (int): How many sentences there are, apart from severe and lasting ones.
 
     Returns:
     - list: The sentences, each a list of Conditions: those of the whole window first,
@@ -341,10 +338,10 @@ def choose_sentences(conditions, num_periods):
             by_periods, key=lambda periods: (len(periods) < num_periods, periods[0])
         )
     ]
-    if len(sentences) <= SUMMARY_SENTENCES:
+    if len(sentences) <= room:
         return sentences
 
-    kept = _most_serious(sentences, SUMMARY_SENTENCES)
+    kept = _most_serious(sentences, room)
     shortest_severe = min(
         (len(sentence[0].periods) for sentence in kept if is_severe(sentence)),
         default=num_periods,

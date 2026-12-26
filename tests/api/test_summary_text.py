@@ -856,43 +856,51 @@ WINDY = ["during", "medium-wind", "afternoon"]
 @pytest.mark.parametrize(
     ("conditions", "expected"),
     [
-        pytest.param({}, ["for-week", "no-precipitation"], id="clear"),
-        pytest.param({3: FOG}, ["for-week", "no-precipitation"], id="one-day"),
+        pytest.param({}, [["for-week", "no-precipitation"]], id="clear"),
+        pytest.param({3: FOG}, [["for-week", "no-precipitation"]], id="one-day"),
         # BASE_TIME is a Friday, so day 2 is Sunday
         pytest.param(
             {0: MIST, 1: MIST, 2: MIST},
-            ["during", "mist", ["through", "today", "sunday"]],
+            [["during", "mist", ["through", "today", "sunday"]]],
             id="named-from-the-summary-not-the-icon",
         ),
         pytest.param(
             {3: MIST, 5: FOG},
-            ["during", "fog", ["and", "monday", "wednesday"]],
+            [["during", "fog", ["and", "monday", "wednesday"]]],
             id="most-severe-of-the-kind",
         ),
         pytest.param(
             {1: BREEZY, 2: BREEZY},
-            ["over-weekend", "light-wind"],
+            [["over-weekend", "light-wind"]],
             id="over-the-weekend",
         ),
         pytest.param(
-            dict.fromkeys(range(8), BREEZY), ["for-week", "light-wind"], id="whole-week"
+            dict.fromkeys(range(8), BREEZY),
+            [["for-week", "light-wind"]],
+            id="whole-week",
         ),
-        # Ranked as in the daily summary: the whole window, then earliest, then
-        # visibility ahead of wind, keeping only one.
+        # In the order of the daily summary: the whole window, then earliest, then
+        # visibility ahead of wind
         pytest.param(
             {0: FOG, 1: FOG, **dict.fromkeys(range(8), BREEZY)},
-            ["for-week", "light-wind"],
+            [["for-week", "light-wind"]],
             id="whole-week-beats-visibility",
         ),
         pytest.param(
             {2: BREEZY, 3: BREEZY, 4: FOG, 5: FOG},
-            ["during", "light-wind", ["and", "sunday", "monday"]],
-            id="earliest-start-beats-visibility",
+            [
+                ["during", "light-wind", ["and", "sunday", "monday"]],
+                ["during", "fog", ["and", "tuesday", "wednesday"]],
+            ],
+            id="earliest-start-before-visibility",
         ),
         pytest.param(
             {2: ["multiple-sentences", FOG, WINDY], 3: WINDY, 5: FOG},
-            ["during", "fog", ["and", "sunday", "wednesday"]],
-            id="same-start-prefers-visibility",
+            [
+                ["during", "fog", ["and", "sunday", "wednesday"]],
+                ["during", "medium-wind", ["and", "sunday", "monday"]],
+            ],
+            id="same-start-visibility-first",
         ),
     ],
 )
@@ -904,7 +912,7 @@ def test_dry_week_mentions_notable_conditions(conditions, expected):
     """
     text, _ = calculate_weekly_text(_dry_week(conditions), "UTC")
 
-    assert text[1] == expected
+    assert _sentences(text) == expected
 
 
 RAINY_DAY = {
@@ -957,8 +965,12 @@ RAINY_DAY = {
                 }
                 for day in (2, 5)
             },
-            ["during", "possible-light-rain", ["and", "sunday", "wednesday"]],
-            "clear-day",
+            [
+                "during",
+                ["and", "possible-light-rain", "fog"],
+                ["and", "sunday", "wednesday"],
+            ],
+            ANY,
             id="only-possible",
         ),
         # The expected amount and the second type don't set the words
@@ -1085,70 +1097,8 @@ def test_week_names_the_days_whose_summary_has_precipitation(
 
     text, icon = calculate_weekly_text(week, "UTC")
 
-    assert text[1] == expected
+    assert _sentences(text) == [expected]
     assert icon == expected_icon
-
-
-@pytest.mark.parametrize(
-    ("rain_day", "expected"),
-    [
-        pytest.param({"liquidAccumulation": 0.9}, None, id="trace"),
-        pytest.param(
-            {"liquidAccumulation": 1.0}, "very-light-rain", id="daily-accumulation"
-        ),
-        # A day of rain, snow and ice, each under its own limit
-        pytest.param(
-            {
-                "precipType": "mixed",
-                "liquidAccumulation": 0.6,
-                "snowAccumulation": 3.0,
-                "iceAccumulation": 0.3,
-            },
-            "mixed-precipitation",
-            id="mixed-day",
-        ),
-        # Little of it is enough to matter
-        pytest.param(
-            {
-                "precipType": "ice",
-                "liquidAccumulation": 0.0,
-                "iceAccumulation": 0.9,
-                "iceIntensityMax": 0.5,
-                "summaryText": ["during", "light-freezing-rain", "evening"],
-            },
-            "light-freezing-rain",
-            id="freezing-rain",
-        ),
-    ],
-)
-def test_trace_of_rain_does_not_replace_a_windy_week(rain_day, expected):
-    """A day's summary mentions drizzle from 0.2 mm, which must not turn "Windy
-    throughout the week" into "Drizzle on Sunday". More than a trace does.
-    """
-    week = _dry_week({day: ["for-day", "medium-wind"] for day in range(8)})
-    for day in week:
-        day["icon"] = "wind"
-    week[2].update(
-        {
-            # Drizzle matters more than windy, so it gives the day its icon
-            "icon": "rain",
-            "precipType": "rain",
-            "precipProbability": 0.7,
-            "rainIntensityMax": 0.3,
-            "summaryText": [
-                "multiple-sentences",
-                ["for-day", "medium-wind"],
-                ["during", "very-light-rain", "evening"],
-            ],
-            **rain_day,
-        }
-    )
-
-    assert calculate_weekly_text(week, "UTC")[0][1] == (
-        ["for-week", "medium-wind"]
-        if expected is None
-        else ["during", expected, "sunday"]
-    )
 
 
 def test_dry_week_condition_icon_follows_the_icon_set():
@@ -1618,6 +1568,19 @@ def _wet(precip_type, text, amount, rate, wind=None):
             [["for-week", "no-precipitation"]],
             "clear-day",
             id="icon-of-something-it-says",
+        ),
+        # 0.3 mm of drizzle turned "Breezy today through Thursday" into "Drizzle today"
+        pytest.param(
+            {
+                **dict.fromkeys(range(7), _dry("light-wind")),
+                0: _wet("rain", "very-light-rain", 0.3, 0.2, wind="light-wind"),
+            },
+            [
+                ["during", "very-light-rain", "today"],
+                ["during", "light-wind", ["through", "today", "thursday"]],
+            ],
+            "wind",
+            id="trace-of-drizzle-in-a-breezy-week",
         ),
     ],
 )

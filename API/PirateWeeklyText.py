@@ -397,18 +397,24 @@ def _summarise_conditions(week, icon):
         return _on_days(text, [week[index] for index in sentence[0].periods])
 
     precipitation = _precipitation(week, icon)
-    fog_and_wind = _wind_and_fog(week, icon)
-    # A week says one thing: its precipitation, but "Windy throughout the week" rather
-    # than "Drizzle on Sunday"
-    if fog_and_wind and (precipitation == [] or all(day.is_trace for day in week)):
-        sentence = choose_sentences(fog_and_wind, len(week))[0]
-    elif precipitation:
-        sentence = precipitation
-    elif precipitation is None:
+    if precipitation is None:
         return [["for-week", "unavailable"]], _week_icon(week, [])
-    else:
+    fog_and_wind = _wind_and_fog(week, icon)
+    # Beside more than a trace of precipitation a breeze, mist or haze is only worth a
+    # sentence all week
+    if precipitation and not all(day.is_trace for day in week):
+        fog_and_wind = [
+            condition
+            for condition in fog_and_wind
+            if condition.seriousness > MILD or len(condition.periods) == len(week)
+        ]
+    conditions = [*precipitation, *fog_and_wind]
+    if not conditions:
         return [["for-week", "no-precipitation"]], _week_icon(week, [])
-    return [say(sentence)], _week_icon(week, [sentence])
+
+    # Unlike a day, a week has room for everything: its precipitation is always said
+    sentences = choose_sentences(conditions, len(week), room=len(conditions))
+    return [say(sentence) for sentence in sentences], _week_icon(week, sentences)
 
 
 def _week_icon(week, sentences):
