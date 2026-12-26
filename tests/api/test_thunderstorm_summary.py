@@ -154,6 +154,45 @@ def test_daily_thunderstorms_accompany_precipitation():
     assert icon == "thunderstorm"
 
 
+@pytest.mark.parametrize(
+    ("rain", "expected"),
+    [
+        # A 90% chance of rain isn't only possible because its storms are
+        pytest.param(
+            {"precipProbability": 0.9},
+            [
+                "accompanied-by",
+                ["during", ["and", "medium-rain", "light-wind"], "afternoon"],
+                "possible-thunderstorm",
+            ],
+            id="likely-rain",
+        ),
+        # Too light to be more than possible: hedge once
+        pytest.param(
+            {
+                "precipProbability": 0.9,
+                "rainIntensity": 0.01,
+                "liquidAccumulation": 0.05,
+            },
+            ["during", ["and", "possible-thunderstorm", "light-wind"], "afternoon"],
+            id="possible-rain",
+        ),
+    ],
+)
+def test_possible_storms_do_not_replace_likely_rain(rain, expected):
+    """Possible storms in the same periods as the rain replaced it, so a day with
+    a 96% chance of rain only read "Possible thunderstorms in the afternoon".
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for hour in hours[6:12]:
+        hour.update({**RAIN, "liquidAccumulation": 1.0, "windSpeed": 8.0, "cape": 1500})
+        hour.update(rain)
+
+    _, summary = calculate_day_text(hours, True, "UTC", "day")
+
+    assert summary[-1] == expected
+
+
 def test_daily_storms_need_an_hour_with_storms():
     """Storms are only certain when one of the hours is. The highest CAPE of one
     hour and the lowest lifted index of another used to be scored together, so a
@@ -361,7 +400,14 @@ def test_daily_storm_ignores_cape_from_low_pop_hours():
 
     assert summary == [
         "multiple-sentences",
-        ["sentence", ["for-day", "possible-thunderstorm"]],
+        [
+            "sentence",
+            [
+                "accompanied-by",
+                ["for-day", ["intermittent", "medium-rain"]],
+                "possible-thunderstorm",
+            ],
+        ],
         [
             "sentence",
             ["of-expected", ["millimeters", 40], "medium-rain"],

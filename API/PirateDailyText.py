@@ -1681,6 +1681,7 @@ def calculate_day_text(
     thunderstorm_summary_text = None
     thunderstorm_icon = None
     thunderstorms_match_precip = False
+    add_possible_storms = False
 
     if has_thunderstorm:
         # Certain only when one of the hours is. Scoring the window's strongest
@@ -1691,10 +1692,17 @@ def calculate_day_text(
             thunderstorm_summary_text = thunderstorm_icon = "thunderstorm"
         else:
             thunderstorm_summary_text = "possible-thunderstorm"
-        # Thunderstorms in exactly the precipitation periods replace the precipitation text
+        # Thunderstorms in exactly the precipitation periods replace the precipitation
+        # text, unless they are only possible and the precipitation is likely:
+        # "possible thunderstorms" alone would hedge the rain as well
         if sorted(thunderstorm_periods) == sorted(precip_periods):
             thunderstorms_match_precip = True
-            if precip_summary_text:
+            add_possible_storms = (
+                has_precip
+                and thunderstorm_summary_text == "possible-thunderstorm"
+                and not _is_possible_text(precip_summary_text)
+            )
+            if precip_summary_text and not add_possible_storms:
                 precip_summary_text = thunderstorm_summary_text
                 if thunderstorm_icon:
                     precip_icon = thunderstorm_icon
@@ -1874,6 +1882,14 @@ def calculate_day_text(
         # precipitation icon
         if thunderstorm_summary_text == "thunderstorm" and thunderstorm_icon:
             precip_icon = thunderstorm_icon
+    elif add_possible_storms:
+        # In the same periods, so the time phrase isn't repeated: "Light rain in
+        # the afternoon, with possible thunderstorms."
+        precip_only_summary = [
+            "accompanied-by",
+            precip_only_summary,
+            thunderstorm_summary_text,
+        ]
     elif has_thunderstorm and not has_precip:
         # Without a precipitation summary the thunderstorms stand on their own
         (
