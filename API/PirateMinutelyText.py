@@ -147,7 +147,9 @@ def calculate_minutely_text(minuteArr, currentIcon, icon):
     else:
         # One or two types are summarised by the type that starts first
         # and described by its own intensity, not that of the other
-        first_type = min(max_intensity, key=lambda t: type_minutes[t][0])
+        first_type = min(
+            max_intensity, key=lambda precip_type: type_minutes[precip_type][0]
+        )
         rain, snow, frozen = (
             max_intensity[first_type] if first_type in types else 0
             for types in (

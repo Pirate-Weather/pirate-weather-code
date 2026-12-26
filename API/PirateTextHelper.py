@@ -1,17 +1,15 @@
 # %% Script to contain the shared decisions behind the text summaries of the
-# forecast data for Pirate Weather. Each decision is made here once, whichever
-# summary (now, hour, next hour, half-day, day, next 24 hours or week) needs it:
+# forecast data for Pirate Weather that need more than a limit. Each is made here once,
+# whichever summary (now, hour, next hour, half-day, day, next 24 hours or week) needs it:
 #
 #   what falls and how hard      calculate_precip_text, dominant_precip_type
-#   fog, mist, haze or smoke     calculate_vis_text
-#   breezy, windy, very windy    calculate_wind_text
-#   sky cover                    sky_level, SKY_LEVELS
 #   thunderstorms                calculate_thunderstorm_text
-#   icon and seriousness         CONDITIONS, PRECIPITATION_TEXT_ICONS
+#   snow depth                   estimate_snow_height
+#
+# The words, their limits, icons and importance are in PirateConditions.
 import math
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import Counter
-from typing import NamedTuple
 
 import numpy as np
 
@@ -20,25 +18,19 @@ from API.constants.shared_const import KELVIN_TO_CELSIUS
 from API.constants.text_const import (
     CAPE_THRESHOLDS,
     CIN_THRESHOLDS,
-    CLOUD_COVER_THRESHOLDS,
     DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM,
     DEWPOINT_DEPRESSION_FOR_STORM,
-    FOG_THRESHOLD_METERS,
     HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     HOURLY_SNOW_ACCUM_ICON_THRESHOLD_MM,
     KI_THRESHOLDS,
     LI_THRESHOLDS,
     LIQUID_DENSITY_CONVERSION,
-    MIST_THRESHOLD_METERS,
     PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
-    SMOKE_CONCENTRATION_THRESHOLD_UGM3,
     SNOW_DENSITY_CONST,
     SNOW_INTENSITY_THRESHOLDS,
     SNOW_TO_LIQUID_RATIO,
-    TEMP_DEWPOINT_SPREAD_FOR_FOG,
-    TEMP_DEWPOINT_SPREAD_FOR_MIST,
     THUNDERSTORM_DRY_AIR_REDUCTION,
     THUNDERSTORM_FULL_POP,
     THUNDERSTORM_MIN_POINTS,
@@ -48,109 +40,16 @@ from API.constants.text_const import (
     THUNDERSTORM_SCORE,
     THUNDERSTORM_STRONG_CAP_SHARE,
     VV_THRESHOLDS,
-    WIND_THRESHOLDS,
 )
+from API.PirateConditions import PRECIP_TEXTS, icon_of
 
-
-class Condition(NamedTuple):
-    """How serious a condition is (see SEVERE), and its icon in either icon set."""
-
-    severity: int
-    darksky_icon: str
-    pirate_icon: str
-
-
-# When a summary has three conditions and room for two, the least serious goes.
-# Severe ones are never left out.
-SEVERE = 4
-
-# Fog and wind, mildest first within each kind. The Dark Sky set only has "fog"
-# and "wind".
-CONDITIONS = {
-    "haze": Condition(1, "fog", "haze"),
-    "mist": Condition(1, "fog", "mist"),
-    "smoke": Condition(2, "fog", "smoke"),
-    "fog": Condition(SEVERE, "fog", "fog"),
-    "light-wind": Condition(1, "wind", "breezy"),
-    "medium-wind": Condition(2, "wind", "wind"),
-    "heavy-wind": Condition(SEVERE, "wind", "dangerous-wind"),
-}
-VISIBILITY_TEXTS = ("haze", "mist", "smoke", "fog")
-WIND_TEXTS = ("light-wind", "medium-wind", "heavy-wind")
-WIND_LIMITS = tuple(WIND_THRESHOLDS[level] for level in ("light", "mid", "heavy"))
-
-# Sky cover from clear to overcast: text, Dark Sky icon and Pirate icon. An icon
-# ending in "-" has a day and a night version.
-SKY_LEVELS = (
-    ("clear", "clear-", "clear-"),
-    ("very-light-clouds", "clear-", "mostly-clear-"),
-    ("light-clouds", "partly-cloudy-", "partly-cloudy-"),
-    ("medium-clouds", "partly-cloudy-", "mostly-cloudy-"),
-    ("heavy-clouds", "cloudy", "cloudy"),
-)
-SKY_LIMITS = tuple(
-    CLOUD_COVER_THRESHOLDS[level]
-    for level in ("mostly_clear", "partly_cloudy", "mostly_cloudy", "cloudy")
-)
-
-# Intensity wording, lightest first, used for every precipitation type.
-INTENSITY_LEVELS = ("very-light", "light", "medium", "heavy")
+# The rates at which precipitation becomes light, plain and heavy (mm/h)
 LIQUID_LIMITS = tuple(
     PRECIP_INTENSITY_THRESHOLDS[level] for level in ("light", "mid", "heavy")
 )
 SNOW_LIMITS = tuple(
     SNOW_INTENSITY_THRESHOLDS[level] for level in ("light", "mid", "heavy")
 )
-
-# Per-type wording and Pirate icon set icons for each entry in INTENSITY_LEVELS.
-# Medium precipitation keeps the generic type icon. "none" is precipitation of an
-# unknown type.
-PRECIP_LEVEL_TEXT = {
-    PRECIP_TYPES["rain"]: ("rain", ("drizzle", "light-rain", "rain", "heavy-rain")),
-    PRECIP_TYPES["snow"]: ("snow", ("flurries", "light-snow", "snow", "heavy-snow")),
-    PRECIP_TYPES["sleet"]: (
-        "sleet",
-        ("very-light-sleet", "light-sleet", "sleet", "heavy-sleet"),
-    ),
-    PRECIP_TYPES["ice"]: (
-        "freezing-rain",
-        (
-            "freezing-drizzle",
-            "light-freezing-rain",
-            "sleet",
-            "heavy-freezing-rain",
-        ),
-    ),
-    PRECIP_TYPES["none"]: ("precipitation", ("precipitation",) * 4),
-}
-# The generic icon of each precipitation type, Dark Sky and Pirate
-PRECIP_TYPE_ICONS = {
-    PRECIP_TYPES["rain"]: ("rain", "rain"),
-    PRECIP_TYPES["snow"]: ("snow", "snow"),
-    PRECIP_TYPES["sleet"]: ("sleet", "sleet"),
-    PRECIP_TYPES["ice"]: ("sleet", "sleet"),
-    PRECIP_TYPES["mixed"]: ("sleet", "mixed"),
-    PRECIP_TYPES["none"]: ("rain", "rain"),
-}
-# The icons of each text that states precipitation, Dark Sky and Pirate,
-# strongest intensity first
-PRECIPITATION_TEXT_ICONS = {
-    **{
-        f"{INTENSITY_LEVELS[level]}-{text}": (
-            PRECIP_TYPE_ICONS[precip_type][0],
-            level_icons[level],
-        )
-        for level in (3, 2, 1, 0)
-        for precip_type, (text, level_icons) in (
-            (PRECIP_TYPES["none"], PRECIP_LEVEL_TEXT[PRECIP_TYPES["none"]]),
-            *PRECIP_LEVEL_TEXT.items(),
-        )
-    },
-    "mixed-precipitation": PRECIP_TYPE_ICONS[PRECIP_TYPES["mixed"]],
-    "thunderstorm": ("thunderstorm", "thunderstorm"),
-}
-# Icons that mean precipitation is expected (not just "possible-..."), in either set
-PRECIPITATION_ICONS = frozenset().union(*PRECIPITATION_TEXT_ICONS.values())
 
 # For each stability index: its points, the value that gives none and the value that gives
 # all of them. The score is normalised by the points of the indices actually available.
@@ -190,27 +89,6 @@ def fill_missing(value, default):
     return default if math.isnan(value) else value
 
 
-def sky_level(cloud_cover):
-    """The index in SKY_LEVELS of a cloud cover (0.0 to 1.0), clear when missing."""
-    return bisect_left(SKY_LIMITS, cloud_cover)
-
-
-def calculate_sky_icon(level, is_day, icon="darksky"):
-    """The icon of an entry of SKY_LEVELS, for the day or the night."""
-    sky_icon = SKY_LEVELS[level][2 if icon == "pirate" else 1]
-    if sky_icon.endswith("-"):
-        sky_icon += "day" if is_day else "night"
-    return sky_icon
-
-
-def condition_icon(text, icon="darksky"):
-    """The icon of a fog or wind text in CONDITIONS, None without a text."""
-    if text is None:
-        return None
-    condition = CONDITIONS[text]
-    return condition.pirate_icon if icon == "pirate" else condition.darksky_icon
-
-
 def calculate_precip_text(
     precipType,
     type,
@@ -239,19 +117,29 @@ def calculate_precip_text(
     - pop (float): The current probability of precipitation defaulting to 1
     - icon (str): Which icon set to use - Dark Sky or Pirate Weather
     - isDayTime (bool): Whether its currently day or night
-    - eff_rain_intensity (float | None): The effective rain intensity in mm/h
-    - eff_snow_intensity (float | None): The effective snow intensity in mm/h
-    - eff_ice_intensity (float | None): The effective ice intensity in mm/h
+    - eff_rain_intensity (float): The effective rain intensity in mm/h
+    - eff_snow_intensity (float): The effective snow intensity in mm/h
+    - eff_ice_intensity (float): The effective ice intensity in mm/h
 
     Returns:
     - tuple: The summary text and the icon of the precipitation, None for each it
       doesn't have. Precipitation that is only possible has no Dark Sky icon.
     """
+    rain_rate = eff_rain_intensity
+    snow_rate = eff_snow_intensity
+    ice_rate = eff_ice_intensity
+    if math.isnan(
+        rainAccum + snowAccum + sleetAccum + rain_rate + snow_rate + ice_rate
+    ):
+        # A missing amount counts as none, a missing intensity as what falls in the hour
+        rainAccum = fill_missing(rainAccum, 0.0)
+        snowAccum = fill_missing(snowAccum, 0.0)
+        sleetAccum = fill_missing(sleetAccum, 0.0)
+        rain_rate = fill_missing(rain_rate, rainAccum)
+        snow_rate = fill_missing(snow_rate, snowAccum)
+        ice_rate = fill_missing(ice_rate, sleetAccum)
     # Nothing at all (most hours)
-    rain_rate = eff_rain_intensity or 0
-    snow_rate = eff_snow_intensity or 0
-    ice_rate = eff_ice_intensity or 0
-    if rainAccum == snowAccum == sleetAccum == rain_rate == snow_rate == ice_rate == 0:
+    if not (rainAccum or snowAccum or sleetAccum or rain_rate or snow_rate or ice_rate):
         return None, None
 
     # Some past dates have no type for the current conditions
@@ -260,10 +148,9 @@ def calculate_precip_text(
     # Without a chance of precipitation it is taken as certain
     if math.isnan(pop):
         pop = 1
-    likely = pop >= PRECIP_PROB_THRESHOLD
 
-    # Accumulations (mm) and intensities (mm/h) from which precipitation has an
-    # icon. Intensities always use the hourly values.
+    # Accumulations (mm) and intensities (mm/h) under which it is a trace. Intensities
+    # always use the hourly values.
     snow_rate_limit = HOURLY_SNOW_ACCUM_ICON_THRESHOLD_MM
     liquid_rate_limit = HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM
     if type == "week":
@@ -279,7 +166,7 @@ def calculate_precip_text(
     # Several small accumulations of different types can add up
     adds_up = total >= liquid_limit and num_types > 1
 
-    # What the type is judged by: accumulation, intensity and their icon limits.
+    # What the type is judged by: accumulation, intensity and their limits.
     # Sleet and freezing rain share theirs, and a mixed hour can hold any type.
     rain = (rainAccum, rain_rate, liquid_limit, liquid_rate_limit)
     ice = (sleetAccum, ice_rate, liquid_limit, liquid_rate_limit)
@@ -293,21 +180,20 @@ def calculate_precip_text(
         PRECIP_TYPES["mixed"]: everything,
     }
     amount, rate, limit, rate_limit = judged_by.get(precipType, (0, 0, 0, 0))
-    if precipType in PRECIP_LEVEL_TEXT and not (amount or rate) and type != "week":
+    if precipType in judged_by and not (amount or rate) and type != "week":
         # The source files it under another type: the freezing rain of an ice storm has
         # the type "ice" but a rain rate in the current conditions of past dates
         amount, rate, limit, rate_limit = everything
 
-    # Precipitation is only possible at a low chance, or when there is too little
-    # for an icon. Weekly summaries only describe days already chosen as having
-    # precipitation, so for them it depends on the chance alone.
-    possible = not likely or (
+    # Precipitation is only possible at a low chance, or when it is a trace. Weekly
+    # summaries only describe days already chosen as having precipitation, so for them it
+    # depends on the chance alone.
+    possible = pop < PRECIP_PROB_THRESHOLD or (
         type != "week" and (0 < amount < limit or 0 < rate < rate_limit) and not adds_up
     )
 
-    is_pirate = icon == "pirate"
     c_icon = None
-    if likely and (
+    if pop >= PRECIP_PROB_THRESHOLD and (
         rainAccum > liquid_limit
         or rain_rate > liquid_rate_limit
         or snowAccum >= snow_limit
@@ -316,12 +202,12 @@ def calculate_precip_text(
         or ice_rate > liquid_rate_limit
         or adds_up
     ):
-        c_icon = PRECIP_TYPE_ICONS.get(precipType, (precipType, precipType))[is_pirate]
+        c_icon = icon_of(PRECIP_TEXTS[precipType][2], icon)
 
-    if num_types > 2 or precipType == PRECIP_TYPES["mixed"]:
-        # There is no possible-mixed icon, so it uses the possible sleet icon
-        c_text, type_text = "mixed-precipitation", "sleet"
-    else:
+    level = 0
+    if num_types > 2:
+        precipType = PRECIP_TYPES["mixed"]
+    if precipType != PRECIP_TYPES["mixed"]:
         falls = amount > 0 or rate > 0
         if precipType == PRECIP_TYPES["none"]:
             # An unknown type goes by everything that falls
@@ -329,18 +215,14 @@ def calculate_precip_text(
             falls = total > 0 or rain_rate > 0 or snow_rate > 0 or ice_rate > 0
         if not falls:
             return None, c_icon
-        type_text, level_icons = PRECIP_LEVEL_TEXT[precipType]
         limits = SNOW_LIMITS if precipType == PRECIP_TYPES["snow"] else LIQUID_LIMITS
         level = bisect_right(limits, rate)
-        c_text = f"{INTENSITY_LEVELS[level]}-{type_text}"
-        if is_pirate:
-            c_icon = level_icons[level]
-
+    text = PRECIP_TEXTS[precipType][level]
     if possible:
-        c_text = "possible-" + c_text
-        if is_pirate:
-            c_icon = f"possible-{type_text}-{'day' if isDayTime else 'night'}"
-    return c_text, c_icon
+        text = f"possible-{text}"
+    if icon == "pirate" and (possible or precipType != PRECIP_TYPES["mixed"]):
+        c_icon = icon_of(text, icon, isDayTime)
+    return text, c_icon
 
 
 def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set):
@@ -375,7 +257,7 @@ def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set
         if entry[0] > 0
     ]
     if len(falling) == 3:
-        return PRECIP_TYPES["sleet" if icon_set != "pirate" else "mixed"], None
+        return PRECIP_TYPES["mixed" if icon_set == "pirate" else "sleet"], None
 
     if len(falling) == 2:
         # On a tie the most common hourly type leads
@@ -394,55 +276,17 @@ def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set
     return falling[0][1], None
 
 
-def calculate_wind_text(wind):
-    """The text of a wind speed in m/s, None when it is light or missing."""
-    level = 0 if math.isnan(wind) else bisect_right(WIND_LIMITS, wind)
-    return WIND_TEXTS[level - 1] if level else None
-
-
-def calculate_vis_text(vis, temp, dewPoint, wind_speed, smoke=0):
-    """
-    Calculates the visibility text.
-    All inputs are expected in SI units (meters for visibility, Celsius for temperature).
-
-    Parameters:
-    - vis (float) - The visibility in meters
-    - temp (float) - The ambient temperature in Celsius
-    - dewPoint (float) - The dew point temperature in Celsius
-    - wind_speed (float) - Wind speed in m/s
-    - smoke (float) - Surface smoke concentration in ug/m3, missing as no smoke
-
-    Returns:
-    - str | None: One of VISIBILITY_TEXTS. None in clear air, or when the
-      visibility, temperature or dew point is missing.
-    """
-    if not vis < MIST_THRESHOLD_METERS or math.isnan(temp) or math.isnan(dewPoint):
-        return None
-    # Strong winds mix out fog and mist
-    calm = not wind_speed >= WIND_THRESHOLDS["light"]
-    spread = temp - dewPoint
-    if calm and vis < FOG_THRESHOLD_METERS and spread <= TEMP_DEWPOINT_SPREAD_FOR_FOG:
-        return "fog"
-    if smoke >= SMOKE_CONCENTRATION_THRESHOLD_UGM3:
-        return "smoke"
-    if spread > TEMP_DEWPOINT_SPREAD_FOR_MIST:
-        return "haze"
-    return "mist" if calm else None
-
-
 def calculate_thunderstorm_text(
     cape: float,
     pop: float | None = None,
-    icon: str = "darksky",
-    is_day: bool = True,
     lifted_index: float | None = None,
     cin: float | None = None,
     vertical_velocity: float | None = None,
     k_index: float | None = None,
     dewpoint: float | None = None,
     temperature: float | None = None,
-) -> tuple[str | None, str | None]:
-    """Calculates thunderstorm text and icon using atmospheric stability indices and PoP.
+) -> str | None:
+    """Calculates the thunderstorm text using atmospheric stability indices and PoP.
 
     Every index that is available (not None or NaN) gives points on a sliding
     scale (THUNDERSTORM_INDICES); a strong cap, dry air and a low chance of
@@ -451,8 +295,6 @@ def calculate_thunderstorm_text(
     Args:
         cape (float): Convective Available Potential Energy in J/kg.
         pop (float | None): Probability of Precipitation (0.0 to 1.0).
-        icon (str): Icon set to use — "darksky" or "pirate".
-        is_day (bool): Whether it is currently daytime (controls pirate icon variants).
         lifted_index (float | None): Lifted Index in K.
         cin (float | None): Convective Inhibition in J/kg (negative by convention).
         vertical_velocity (float | None): Vertical velocity (omega) in Pa/s.
@@ -461,8 +303,12 @@ def calculate_thunderstorm_text(
         temperature (float | None): 2 m air temperature in °C.
 
     Returns:
-        tuple[str | None, str | None]: Thunderstorm text and icon.
+        str | None: "thunderstorm", "possible-thunderstorm" or None.
     """
+    # Below the lowest chance the score would be a fifth at most
+    if pop is not None and pop <= THUNDERSTORM_POP["low"]:
+        return None
+
     earned = available = 0.0
     values = (cape, lifted_index, k_index, vertical_velocity)
     for value, (points, none_at, all_at) in zip(values, THUNDERSTORM_INDICES):
@@ -473,11 +319,11 @@ def calculate_thunderstorm_text(
                 earned += points * min(share, 1.0)
 
     if available < THUNDERSTORM_MIN_POINTS:
-        return None, None
+        return None
     score = (earned / available) * 100.0
     # What follows only lowers the score
     if score < THUNDERSTORM_SCORE["possible"]:
-        return None, None
+        return None
 
     suppressor = 1.0
     if cin is not None and cin <= CIN_THRESHOLDS["high"]:
@@ -496,11 +342,7 @@ def calculate_thunderstorm_text(
                 depression, DEWPOINT_DEPRESSION_FOR_STORM
             )
 
-    if pop is not None and pop <= PRECIP_PROB_THRESHOLD:
-        suppressor *= (
-            THUNDERSTORM_MIN_POP_SHARE  # Heavy penalty for low PoP environments
-        )
-    elif pop is not None and pop < THUNDERSTORM_POP["high"]:
+    if pop is not None and pop < THUNDERSTORM_POP["high"]:
         # Smooth ramp-up to the full score
         suppressor *= THUNDERSTORM_MIN_POP_SHARE + (
             1 - THUNDERSTORM_MIN_POP_SHARE
@@ -508,14 +350,10 @@ def calculate_thunderstorm_text(
 
     score *= suppressor
     if score >= THUNDERSTORM_SCORE["thunderstorm"]:
-        return "thunderstorm", "thunderstorm"
-    if score < THUNDERSTORM_SCORE["possible"]:
-        return None, None
-    if icon != "pirate":
-        return "possible-thunderstorm", None
-    return "possible-thunderstorm", (
-        f"possible-thunderstorm-{'day' if is_day else 'night'}"
-    )
+        return "thunderstorm"
+    if score >= THUNDERSTORM_SCORE["possible"]:
+        return "possible-thunderstorm"
+    return None
 
 
 def _share(value, limits):
