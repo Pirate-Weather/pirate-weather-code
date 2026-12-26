@@ -1415,6 +1415,21 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "fog",
             id="no-mist-beside-possible-drizzle",
         ),
+        # Wind hid haze and smoke, and a thunderstorm hid very strong wind
+        pytest.param(
+            "hour",
+            {"windSpeed": 20.0, "visibility": 3000, "dewPoint": 10.0},
+            ["and", "haze", "heavy-wind"],
+            "wind",
+            id="haze-and-wind",
+        ),
+        pytest.param(
+            "hour",
+            LIGHT_RAIN | {"windSpeed": 20.0, "cape": 5000},
+            ["and", "thunderstorm", "heavy-wind"],
+            "thunderstorm",
+            id="storm-and-wind",
+        ),
     ],
 )
 def test_what_an_hour_says(kind, conditions, expected, expected_icon):

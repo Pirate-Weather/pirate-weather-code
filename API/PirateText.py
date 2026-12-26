@@ -38,9 +38,9 @@ def calculate_text(
     - Precipitation intensity in mm/h
     - Precipitation accumulation in mm
 
-    Precipitation comes first, a thunderstorm in its place or the wind beside it,
-    then wind, then fog, then the sky.
-    The icon shows the most serious thing said.
+    Precipitation or a certain thunderstorm comes first, then fog, then wind: the two
+    that matter most, and the sky without any of them. The icon shows the most
+    important thing said.
 
     Parameters:
     - hourObject (dict): A dictionary containing hourly forecast data (in SI units).
@@ -162,17 +162,12 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
         return c_text, c_icon or icon_of(sky_text, icon, is_day)
 
     # What could be said, in the order it is said
-    # Wind hides fog, mist, haze and smoke
-    texts = [windy_text or fog_text] if windy_text or fog_text else []
+    texts = [text for text in (fog_text, windy_text) if text]
     main_text = storm_text or precip_text
     if main_text:
-        # Mist, haze and smoke go without saying beside precipitation, fog doesn't. A
-        # thunderstorm hides the wind.
-        texts = [
-            text
-            for text in texts
-            if not storm_text and (text == windy_text or SERIOUSNESS[text] == SEVERE)
-        ]
+        # Mist, haze and smoke go without saying beside precipitation, fog doesn't
+        if fog_text and SERIOUSNESS[fog_text] < SEVERE:
+            texts.remove(fog_text)
         texts.insert(0, main_text)
 
     # An hour has room for two things and everything severe. The later one goes on a tie.
