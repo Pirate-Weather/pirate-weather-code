@@ -11,9 +11,14 @@ from API.constants.text_const import (
     DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM,
     DEFAULT_POP,
+    FORECAST_DAYS,
     PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
     SNOW_INTENSITY_THRESHOLDS,
+    SNOW_TO_LIQUID_RATIO,
+    STEADY_TEMPERATURE_RANGE_C,
+    WEEK_CONDITION_MIN_DAYS,
+    WEEK_THUNDERSTORM_MIN_SHARE,
 )
 from API.PirateDailyText import get_zone
 from API.PirateTextHelper import (
@@ -26,16 +31,6 @@ from API.PirateTextHelper import (
     condition_icon,
     most_common,
 )
-
-# Days of a forecast's week, today and the same weekday next week included
-FORECAST_DAYS = 8
-# Thunderstorms lead the week when at least one in this many precipitation days has them
-MIN_THUNDERSTORM_DAYS = 2
-# Highs that all fall within this range (°C) are "steady around" their mean
-# rather than rising, falling, peaking or valleying.
-STEADY_TEMPERATURE_RANGE_C = 2
-# A week without precipitation mentions a condition lasting at least this many days
-MIN_CONDITION_DAYS = 2
 
 # Summary text keys that state precipitation (strongest intensity first), and the
 # hedged ones
@@ -131,7 +126,7 @@ class _WeekDay:
         # summary that states at most light rain or snow
         mixed_accum = (
             day["liquidAccumulation"]
-            + day["snowAccumulation"] / 10
+            + day["snowAccumulation"] / SNOW_TO_LIQUID_RATIO
             + day["iceAccumulation"]
         )
         self.is_trace = not (
@@ -196,12 +191,12 @@ def _dry_week_condition(week, icon):
 
     Returns:
     - tuple | None: (summary, icon) of the condition, or None if no condition
-      reaches MIN_CONDITION_DAYS.
+      reaches WEEK_CONDITION_MIN_DAYS.
     """
     candidates = []
     for texts in (VISIBILITY_TEXTS, WIND_TEXTS):
         days = [day for day in week if not day.texts.isdisjoint(texts)]
-        if len(days) >= MIN_CONDITION_DAYS:
+        if len(days) >= WEEK_CONDITION_MIN_DAYS:
             # The most severe text of any day
             seen = set().union(*(day.texts for day in days))
             text = [text for text in texts if text in seen][-1]
@@ -275,13 +270,13 @@ def _add_week_storms(text, c_icon, days):
     Adds thunderstorms to the week's precipitation words and icon.
 
     The days' summaries say which days have (certain) thunderstorms. On at least
-    1/MIN_THUNDERSTORM_DAYS of the precipitation days they lead the text and take
+    WEEK_THUNDERSTORM_MIN_SHARE of the precipitation days they lead the text and take
     the icon; on fewer they follow it as possible thunderstorms.
     """
     num_storm_days = sum(day.has_storms for day in days)
     if num_storm_days == 0 or text == "thunderstorm":
         return text, c_icon
-    if num_storm_days >= len(days) / MIN_THUNDERSTORM_DAYS:
+    if num_storm_days >= len(days) * WEEK_THUNDERSTORM_MIN_SHARE:
         return ["and", "thunderstorm", text], "thunderstorm"
     return ["and", text, "possible-thunderstorm"], c_icon
 

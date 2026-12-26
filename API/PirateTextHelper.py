@@ -36,8 +36,17 @@ from API.constants.text_const import (
     SMOKE_CONCENTRATION_THRESHOLD_UGM3,
     SNOW_DENSITY_CONST,
     SNOW_INTENSITY_THRESHOLDS,
+    SNOW_TO_LIQUID_RATIO,
     TEMP_DEWPOINT_SPREAD_FOR_FOG,
     TEMP_DEWPOINT_SPREAD_FOR_MIST,
+    THUNDERSTORM_DRY_AIR_REDUCTION,
+    THUNDERSTORM_FULL_POP,
+    THUNDERSTORM_MIN_POINTS,
+    THUNDERSTORM_MIN_POP_SHARE,
+    THUNDERSTORM_MODERATE_CAP_REDUCTION,
+    THUNDERSTORM_POINTS,
+    THUNDERSTORM_SCORE,
+    THUNDERSTORM_STRONG_CAP_SHARE,
     VV_THRESHOLDS,
     WIND_THRESHOLDS,
 )
@@ -143,24 +152,17 @@ PRECIPITATION_TEXT_ICONS = {
 # Icons that mean precipitation is expected (not just "possible-..."), in either set
 PRECIPITATION_ICONS = frozenset().union(*PRECIPITATION_TEXT_ICONS.values())
 
-# Thunderstorm scoring: the points an index contributes at most (100 in total),
-# the value that gives none and the value that gives all of them. The score is
-# normalised by the points of the indices actually available.
+# For each stability index: its points, the value that gives none and the value that gives
+# all of them. The score is normalised by the points of the indices actually available.
 THUNDERSTORM_INDICES = (
-    (35.0, CAPE_THRESHOLDS["low"], CAPE_THRESHOLDS["high"]),
-    (25.0, LI_THRESHOLDS["low"], LI_THRESHOLDS["high"]),
-    (20.0, KI_THRESHOLDS["low"], KI_THRESHOLDS["high"]),
-    (20.0, 0, -VV_THRESHOLDS["strong_upward"]),
+    (THUNDERSTORM_POINTS["cape"], CAPE_THRESHOLDS["low"], CAPE_THRESHOLDS["high"]),
+    (THUNDERSTORM_POINTS["lifted_index"], LI_THRESHOLDS["low"], LI_THRESHOLDS["high"]),
+    (THUNDERSTORM_POINTS["k_index"], KI_THRESHOLDS["low"], KI_THRESHOLDS["high"]),
+    # Upward motion is negative
+    (THUNDERSTORM_POINTS["vertical_velocity"], 0, -VV_THRESHOLDS["strong_upward"]),
 )
-THUNDERSTORM_SCORE = {
-    "thunderstorm": 60.0,
-    "possible": 30.0,
-}
-# Without at least CAPE's worth of points there is too little data to score.
-THUNDERSTORM_MIN_WEIGHT = 35.0
 # A lower chance of precipitation than "high" makes thunderstorms less likely
-THUNDERSTORM_POP = {"low": PRECIP_PROB_THRESHOLD, "high": 0.7}
-
+THUNDERSTORM_POP = {"low": PRECIP_PROB_THRESHOLD, "high": THUNDERSTORM_FULL_POP}
 
 KNOWN_PRECIP_TYPES = tuple(
     PRECIP_TYPES[kind] for kind in ("rain", "snow", "sleet", "ice", "mixed", "none")
@@ -271,7 +273,7 @@ def calculate_precip_text(
         snow_limit, liquid_limit = snow_rate_limit, liquid_rate_limit
 
     # Snow is compared as a liquid equivalent using a 10:1 ratio
-    total = rainAccum + (snowAccum / 10) + sleetAccum
+    total = rainAccum + (snowAccum / SNOW_TO_LIQUID_RATIO) + sleetAccum
     num_types = (snowAccum > 0) + (rainAccum > 0) + (sleetAccum > 0)
     peak_rate = max(rain_rate, snow_rate, ice_rate)
     # Several small accumulations of different types can add up
@@ -470,7 +472,7 @@ def calculate_thunderstorm_text(
             if share > 0:
                 earned += points * min(share, 1.0)
 
-    if available < THUNDERSTORM_MIN_WEIGHT:
+    if available < THUNDERSTORM_MIN_POINTS:
         return None, None
     score = (earned / available) * 100.0
     # What follows only lowers the score
@@ -479,22 +481,30 @@ def calculate_thunderstorm_text(
 
     suppressor = 1.0
     if cin is not None and cin <= CIN_THRESHOLDS["high"]:
-        suppressor *= 0.10
+        suppressor *= THUNDERSTORM_STRONG_CAP_SHARE
     elif cin is not None and cin <= CIN_THRESHOLDS["low"]:
-        suppressor *= 1.0 - 0.70 * _share(cin, CIN_THRESHOLDS)
+        suppressor *= 1.0 - THUNDERSTORM_MODERATE_CAP_REDUCTION * _share(
+            cin, CIN_THRESHOLDS
+        )
 
     if temperature is not None and dewpoint is not None:
         depression = temperature - dewpoint
         if depression >= DEWPOINT_DEPRESSION_FOR_STORM["high"]:
             suppressor *= 0.0
         elif depression > DEWPOINT_DEPRESSION_FOR_STORM["low"]:
-            suppressor *= 1.0 - 0.80 * _share(depression, DEWPOINT_DEPRESSION_FOR_STORM)
+            suppressor *= 1.0 - THUNDERSTORM_DRY_AIR_REDUCTION * _share(
+                depression, DEWPOINT_DEPRESSION_FOR_STORM
+            )
 
     if pop is not None and pop <= PRECIP_PROB_THRESHOLD:
-        suppressor *= 0.2  # Heavy penalty for low PoP environments
+        suppressor *= (
+            THUNDERSTORM_MIN_POP_SHARE  # Heavy penalty for low PoP environments
+        )
     elif pop is not None and pop < THUNDERSTORM_POP["high"]:
-        # Smooth ramp-up from 0.2 to 1.0
-        suppressor *= 0.2 + 0.8 * _share(pop, THUNDERSTORM_POP)
+        # Smooth ramp-up to the full score
+        suppressor *= THUNDERSTORM_MIN_POP_SHARE + (
+            1 - THUNDERSTORM_MIN_POP_SHARE
+        ) * _share(pop, THUNDERSTORM_POP)
 
     score *= suppressor
     if score >= THUNDERSTORM_SCORE["thunderstorm"]:
