@@ -1358,6 +1358,15 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "fog",
             id="missing-dew-point",
         ),
+        # Past dates file freezing rain under the rain rate: the ice storms of Dallas,
+        # Montreal and Ottawa read "Overcast"
+        pytest.param(
+            "current",
+            {"precipType": "ice", "rainIntensity": 0.29, "cloudCover": 1.0},
+            "very-light-freezing-rain",
+            "sleet",
+            id="freezing-rain-with-a-rain-rate",
+        ),
     ],
 )
 def test_what_an_hour_says(kind, conditions, expected, expected_icon):

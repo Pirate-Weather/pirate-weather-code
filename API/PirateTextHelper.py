@@ -281,14 +281,20 @@ def calculate_precip_text(
     # Sleet and freezing rain share theirs, and a mixed hour can hold any type.
     rain = (rainAccum, rain_rate, liquid_limit, liquid_rate_limit)
     ice = (sleetAccum, ice_rate, liquid_limit, liquid_rate_limit)
-    amount, rate, limit, rate_limit = {
+    everything = (total, peak_rate, liquid_limit, liquid_rate_limit)
+    judged_by = {
         PRECIP_TYPES["rain"]: rain,
         PRECIP_TYPES["none"]: rain,
         PRECIP_TYPES["snow"]: (snowAccum, snow_rate, snow_limit, snow_rate_limit),
         PRECIP_TYPES["sleet"]: ice,
         PRECIP_TYPES["ice"]: ice,
-        PRECIP_TYPES["mixed"]: (total, peak_rate, liquid_limit, liquid_rate_limit),
-    }.get(precipType, (0, 0, 0, 0))
+        PRECIP_TYPES["mixed"]: everything,
+    }
+    amount, rate, limit, rate_limit = judged_by.get(precipType, (0, 0, 0, 0))
+    if precipType in PRECIP_LEVEL_TEXT and not (amount or rate) and type != "week":
+        # The source files it under another type: the freezing rain of an ice storm has
+        # the type "ice" but a rain rate in the current conditions of past dates
+        amount, rate, limit, rate_limit = everything
 
     # Precipitation is only possible at a low chance, or when there is too little
     # for an icon. Weekly summaries only describe days already chosen as having
