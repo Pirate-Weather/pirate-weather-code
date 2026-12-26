@@ -7,6 +7,7 @@ import pytest
 
 from API.PirateConditions import CONDITIONS, icon_of, leaves
 from API.PirateDailyText import calculate_day_text
+from API.PirateWeeklyText import calculate_weekly_text
 from tests.helpers.text import BASE_TIME, HOUR, make_hours
 
 # The icons apps know (docs/SUMMARY.md, and the Pirate set's additions)
@@ -172,3 +173,23 @@ def test_severe_weather_is_always_said():
             named = _parts_named(half_text, expected)
             assert severe_parts & parts_of_half <= named, seed
         assert expected & set(leaves(next_24_hours)), seed
+
+        # A week of rain with few storms calls them possible
+        if "thunderstorm" in expected:
+            expected = expected | {"possible-thunderstorm"}
+        week = [
+            {
+                "time": BASE_TIME + index * 24 * HOUR,
+                "icon": "clear-day",
+                "precipType": "none",
+                "precipProbability": 0.0,
+                "liquidAccumulation": 0.0,
+                "snowAccumulation": 0.0,
+                "iceAccumulation": 0.0,
+                "temperatureHigh": 20.0,
+                "summaryText": day_text if index == seed % 8 else ["for-day", "clear"],
+            }
+            for index in range(8)
+        ]
+        week_text, _ = calculate_weekly_text(week, "UTC")
+        assert expected & set(leaves(week_text)), seed

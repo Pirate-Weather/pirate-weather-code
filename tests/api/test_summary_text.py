@@ -857,7 +857,9 @@ WINDY = ["during", "medium-wind", "afternoon"]
     ("conditions", "expected"),
     [
         pytest.param({}, [["for-week", "no-precipitation"]], id="clear"),
-        pytest.param({3: FOG}, [["for-week", "no-precipitation"]], id="one-day"),
+        pytest.param({3: MIST}, [["for-week", "no-precipitation"]], id="one-day"),
+        # Severe conditions are named from one day
+        pytest.param({3: FOG}, [["during", "fog", "monday"]], id="one-foggy-day"),
         # BASE_TIME is a Friday, so day 2 is Sunday
         pytest.param(
             {0: MIST, 1: MIST, 2: MIST},

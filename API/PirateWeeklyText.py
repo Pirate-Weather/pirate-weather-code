@@ -20,6 +20,7 @@ from API.constants.text_const import (
     SNOW_TO_LIQUID_RATIO,
     STEADY_TEMPERATURE_RANGE_C,
     WEEK_CONDITION_MIN_DAYS,
+    WEEK_MAX_SENTENCES,
     WEEK_THUNDERSTORM_MIN_SHARE,
 )
 from API.PirateConditions import (
@@ -262,7 +263,7 @@ def _on_days(text, days):
 def _wind_and_fog(week, icon):
     """
     What the week could say of fog, smoke, mist or haze, and of the wind: what at least
-    WEEK_CONDITION_MIN_DAYS have. Read from each day's
+    WEEK_CONDITION_MIN_DAYS have, or one day when it is severe. Read from each day's
     summary rather than its icon, which in the Dark Sky set is "fog" for mist, haze and
     smoke as well. As in a day, the strongest text is said of all its days.
     """
@@ -293,6 +294,7 @@ def _wind_and_fog(week, icon):
         condition
         for condition in conditions
         if len(condition.periods) >= WEEK_CONDITION_MIN_DAYS
+        or condition.seriousness == SEVERE
     ]
 
 
@@ -412,8 +414,15 @@ def _summarise_conditions(week, icon):
     if not conditions:
         return [["for-week", "no-precipitation"]], _week_icon(week, [])
 
-    # Unlike a day, a week has room for everything: its precipitation is always said
+    # Precipitation is always said and so is everything severe. When that makes more than
+    # WEEK_MAX_SENTENCES the least serious fog or wind is left out.
     sentences = choose_sentences(conditions, len(week), room=len(conditions))
+    for condition in sorted(fog_and_wind, key=lambda found: found.seriousness):
+        if len(sentences) <= WEEK_MAX_SENTENCES or condition.seriousness == SEVERE:
+            break
+        conditions.remove(condition)
+        sentences = choose_sentences(conditions, len(week), room=len(conditions))
+
     return [say(sentence) for sentence in sentences], _week_icon(week, sentences)
 
 

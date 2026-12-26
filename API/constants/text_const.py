@@ -220,7 +220,9 @@ GENERALLY_CLOUD_MIN_FRACTION = 0.75
 
 # Days of a forecast's week, today and the same weekday next week included
 FORECAST_DAYS = 8
-# A week names wind, fog, mist, haze or smoke lasting at least this many days
+WEEK_MAX_SENTENCES = 3
+# A week names wind, fog, mist, haze or smoke lasting at least this many days, or one day
+# when it is severe
 WEEK_CONDITION_MIN_DAYS = 2
 # Certain thunderstorms lead the week from this share of its days with precipitation.
 # Below it they are "possible".
