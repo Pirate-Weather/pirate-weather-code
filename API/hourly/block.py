@@ -1189,6 +1189,7 @@ _HOUR_SI_FIELDS = (
     ("dewPoint", DATA_HOURLY["dew"]),
     ("humidity", DATA_HOURLY["humidity"]),
     ("windSpeed", DATA_HOURLY["wind"]),
+    ("windGust", DATA_HOURLY["gust"]),
     ("visibility", DATA_HOURLY["vis"]),
     ("cloudCover", DATA_HOURLY["cloud"]),
     ("smoke", DATA_HOURLY["smoke"]),
