@@ -1391,6 +1391,15 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "wind",
             id="violent-gusts",
         ),
+        # The flood of Dubai read "Thunderstorms"
+        pytest.param(
+            "hour",
+            LIKELY_RAIN
+            | {"rainIntensity": 30.0, "liquidAccumulation": 30.0, "cape": 5000},
+            ["and", "thunderstorm", "heavy-rain"],
+            "thunderstorm",
+            id="heavy-rain-beside-a-storm",
+        ),
     ],
 )
 def test_what_an_hour_says(kind, conditions, expected, expected_icon):
@@ -1536,6 +1545,56 @@ def test_the_next_hour_describes_the_type_that_starts_first(first, then, expecte
     text, _ = calculate_minutely_text(minutes, "cloudy", "darksky")
 
     assert text == ["for-hour", expected]
+
+
+def _dry(text):
+    """A dry day of a week whose summary says ``text``."""
+    return {"icon": "wind", "summaryText": ["for-day", text]}
+
+
+def _wet(precip_type, text, amount, rate, wind=None):
+    """A day of a week with ``amount`` mm of precipitation at up to ``rate`` mm/h, and
+    ``wind`` all day."""
+    summary = ["during", text, "evening"]
+    if wind:
+        summary = ["multiple-sentences", ["for-day", wind], summary]
+    key = "snowAccumulation" if precip_type == "snow" else "liquidAccumulation"
+    return {
+        "precipType": precip_type,
+        "precipProbability": 0.9,
+        key: amount,
+        f"{precip_type}IntensityMax": rate,
+        "icon": precip_type,
+        "summaryText": summary,
+    }
+
+
+@pytest.mark.parametrize(
+    ("days", "expected", "expected_icon"),
+    [
+        # A day of "thunderstorms and heavy snow" is a day of heavy snow
+        pytest.param(
+            {
+                3: _wet("snow", ["and", "thunderstorm", "heavy-snow"], 90, 50.0)
+                | {"icon": "thunderstorm"}
+            },
+            [["during", ["and", "thunderstorm", "heavy-snow"], "monday"]],
+            "thunderstorm",
+            id="heavy-snow-beside-a-storm",
+        ),
+    ],
+)
+def test_what_a_week_says(days, expected, expected_icon):
+    """Real weeks that said one thing and hid the rest, or said it of the wrong days.
+    ``days`` maps the index of a day, today being a Friday, to its values."""
+    week = _dry_week({})
+    for index, values in days.items():
+        week[index].update(values)
+
+    text, icon = calculate_weekly_text(week, "UTC")
+
+    assert _sentences(text) == expected
+    assert icon == expected_icon
 
 
 def test_a_week_names_only_its_own_days():

@@ -186,6 +186,19 @@ PRECIP_TEXTS = {
 SERIOUSNESS = {text: row[0] for text, row in CONDITIONS.items()}
 
 
+def is_covered_by_storm(precip_text):
+    """Whether precipitation goes without saying beside a certain thunderstorm: ordinary
+    rain and what is only possible do, heavy rain, snow and ice don't."""
+    return precip_text.startswith("possible-") or precip_text in (
+        "very-light-rain",
+        "light-rain",
+        "medium-rain",
+        "very-light-precipitation",
+        "light-precipitation",
+        "medium-precipitation",
+    )
+
+
 def icon_of(text, icon_set, is_day=True):
     """The icon of a text in the "darksky" or "pirate" set, or None."""
     _, darksky_icon, pirate_icon = CONDITIONS[text]

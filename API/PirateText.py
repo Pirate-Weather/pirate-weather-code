@@ -7,6 +7,7 @@ from API.PirateConditions import (
     SERIOUSNESS,
     SKY_TEXTS,
     icon_of,
+    is_covered_by_storm,
     join_with_and,
     sky_level,
     visibility_text,
@@ -175,6 +176,14 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
         if text and c_icon is None:
             c_icon = icon_of(text, icon, is_day)
 
+    # A thunderstorm replaces ordinary precipitation. Heavy rain, snow and ice are said
+    # beside it.
+    if (
+        main_text != precip_text
+        and precip_text
+        and not is_covered_by_storm(precip_text)
+    ):
+        texts[0] = ["and", storm_text, precip_text]
     # Wind on its own takes the sky's text, unless the sky is clear
     if texts == [windy_text] and sky_text != "clear":
         texts.append(sky_text)

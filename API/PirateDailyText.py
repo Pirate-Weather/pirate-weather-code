@@ -81,6 +81,7 @@ from API.PirateConditions import (
     Condition,
     choose_sentences,
     icon_of,
+    is_covered_by_storm,
     is_dense_fog,
     is_too_wet_for_fog,
     join_sentences,
@@ -843,6 +844,15 @@ def _precipitation(day, others):
     storms_replace = storms_match and (certain_storm or hedged)
     if storms_replace:
         text, hedged = storm_text, not certain_storm
+        # Ordinary rain goes without saying, heavy rain, snow and ice don't
+        beside = [
+            precip_text
+            for precip_text in (main_text, second_text)
+            if precip_text and not is_covered_by_storm(precip_text)
+        ]
+        if certain_storm and beside:
+            text = join_with_and([storm_text, *beside])
+
     # Keep a period with thunderstorms that accompany the precipitation, or they
     # would be described in a period the precipitation isn't ("rain from afternoon
     # until night, with thunderstorms in the morning"). Storms that replace the

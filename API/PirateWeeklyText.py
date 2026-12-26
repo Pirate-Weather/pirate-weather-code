@@ -188,7 +188,9 @@ def _main_precipitation(said):
     without its intensity."""
     before_amount = takewhile(lambda text: text != "of-expected", said)
     stated = [text for text in before_amount if text in PRECIPITATION_TEXTS]
-    return stated[0] if stated else None
+    # "Thunderstorms and heavy snow" is a day of heavy snow
+    beside_storm = [text for text in stated if text != "thunderstorm"]
+    return (beside_storm or stated or [None])[0]
 
 
 def _is_trace(day, stated, has_other):
