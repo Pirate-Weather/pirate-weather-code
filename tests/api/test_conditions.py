@@ -7,6 +7,7 @@ import pytest
 
 from API.PirateConditions import CONDITIONS, icon_of, leaves
 from API.PirateDailyText import calculate_day_text
+from API.PirateText import calculate_text
 from API.PirateWeeklyText import calculate_weekly_text
 from tests.helpers.text import BASE_TIME, HOUR, make_hours
 
@@ -177,6 +178,8 @@ def test_severe_weather_is_always_said():
             named = _parts_named(half_text, expected)
             assert severe_parts & parts_of_half <= named, seed
         assert expected & set(leaves(next_24_hours)), seed
+        hour_text, _ = calculate_text(hours[severe_hours[0]], True, "hour")
+        assert expected & set(leaves(hour_text)), seed
 
         # A week of rain with few storms calls them possible
         if "thunderstorm" in expected:

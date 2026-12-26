@@ -4,6 +4,7 @@ import math
 from API.constants.shared_const import MISSING_DATA
 from API.constants.text_const import DEFAULT_POP, DEFAULT_VISIBILITY
 from API.PirateConditions import (
+    MILD,
     SERIOUSNESS,
     SEVERE,
     SKY_TEXTS,
@@ -163,7 +164,13 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
 
     # What could be said, in the order it is said
     texts = [text for text in (fog_text, windy_text) if text]
+    # Beside stated precipitation a possible thunderstorm is added after "with", as for
+    # the day: "possible thunderstorms" alone would hide an hour of heavy rain
+    is_stated = precip_text and SERIOUSNESS[precip_text] > MILD
+    storm_beside_rain = is_stated and storm_text == "possible-thunderstorm"
     main_text = storm_text or precip_text
+    if storm_beside_rain:
+        main_text = precip_text
     if main_text:
         # Mist, haze and smoke go without saying beside precipitation, fog doesn't
         if fog_text and SERIOUSNESS[fog_text] < SEVERE:
@@ -179,9 +186,6 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
     # The icon of the most serious thing said. Precipitation that is only possible has
     # none in the Dark Sky set and leaves it to fog or wind, said or not.
     by_seriousness = sorted(texts, key=SERIOUSNESS.get, reverse=True)
-    if storm_text and precip_text:
-        # "Possible thunderstorms" have no Dark Sky icon, but the rain they replace may
-        by_seriousness.insert(by_seriousness.index(storm_text) + 1, precip_text)
     c_icon = None
     for text in (*by_seriousness, fog_text, windy_text, sky_text):
         if text and c_icon is None:
@@ -199,4 +203,6 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
     if texts == [windy_text] and sky_text != "clear":
         texts.append(sky_text)
     c_text = join_with_and(texts or [sky_text])
+    if storm_beside_rain:
+        c_text = ["accompanied-by", c_text, storm_text]
     return c_text, c_icon
