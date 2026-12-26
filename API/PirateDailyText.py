@@ -58,7 +58,6 @@ from API.PirateTextHelper import (
     calculate_precip_text,
     calculate_sky_icon,
     calculate_thunderstorm_text,
-    calculate_vis_text,
     calculate_wind_text,
     estimate_snow_height,
     most_common,
@@ -437,7 +436,6 @@ def calculate_period_summary_text(
 def _new_period_data():
     """Return the empty aggregation for one standard period."""
     return {
-        "num_hours_fog": 0,
         "num_hours_wind": 0,
         "num_hours_thunderstorm": 0,
         "has_definite_thunderstorm": False,
@@ -458,8 +456,7 @@ def _new_period_data():
         # Median rather than mean, so a one or two hour model spike doesn't
         # move the whole period to a different cloud level
         "median_cloud_cover": 0.0,
-        "min_visibility": float("inf"),
-        "max_smoke": 0.0,
+        "visibility_levels": [],
     }
 
 
@@ -525,26 +522,33 @@ def _sequential_sum(values):
     return total
 
 
-def _vis_icon_hours(vis, temp, dew, wind, smoke):
-    """Hours whose visibility would get an icon (fog, smoke, mist or haze):
-    calculate_vis_text(mode="icon") is not None, over whole arrays."""
+# Visibility text keys, mildest first
+VISIBILITY_TEXTS = ("haze", "mist", "smoke", "fog")
+
+
+def _visibility_levels(vis, temp, dew, wind, smoke):
+    """The visibility text of each hour (see calculate_vis_text) over whole arrays:
+    0 for none, otherwise 1 + its index in VISIBILITY_TEXTS."""
     valid = ~(np.isnan(temp) | np.isnan(dew) | np.isnan(vis))
     # Missing smoke counts as no smoke
     smoke = np.where(np.isnan(smoke), 0.0, smoke)
     # Strong winds mix out fog and mist
-    wind_too_strong = ~np.isnan(wind) & (wind >= WIND_THRESHOLDS["light"])
+    calm = np.isnan(wind) | (wind < WIND_THRESHOLDS["light"])
     spread = temp - dew
-    fog = (vis < FOG_THRESHOLD_METERS) & (spread <= TEMP_DEWPOINT_SPREAD_FOR_FOG)
-    smoky = (smoke >= SMOKE_CONCENTRATION_THRESHOLD_UGM3) & (
-        vis < MIST_THRESHOLD_METERS
+    low_vis = vis < MIST_THRESHOLD_METERS
+    return np.select(
+        [
+            ~valid,
+            calm
+            & (vis < FOG_THRESHOLD_METERS)
+            & (spread <= TEMP_DEWPOINT_SPREAD_FOR_FOG),
+            low_vis & (smoke >= SMOKE_CONCENTRATION_THRESHOLD_UGM3),
+            low_vis & calm & (spread <= TEMP_DEWPOINT_SPREAD_FOR_MIST),
+            low_vis & (spread > TEMP_DEWPOINT_SPREAD_FOR_MIST),
+        ],
+        [0, 4, 3, 2, 1],
+        default=0,
     )
-    mist = (vis < MIST_THRESHOLD_METERS) & (spread <= TEMP_DEWPOINT_SPREAD_FOR_MIST)
-    haze = (
-        (smoke < SMOKE_CONCENTRATION_THRESHOLD_UGM3)
-        & (vis < MIST_THRESHOLD_METERS)
-        & (spread > TEMP_DEWPOINT_SPREAD_FOR_MIST)
-    )
-    return valid & ((~wind_too_strong & (fog | mist)) | smoky | haze)
 
 
 class HourColumns:
@@ -566,7 +570,6 @@ class HourColumns:
         "cloud",
         "dew",
         "error",
-        "foggy",
         "ice",
         "ice_intensity",
         "k_index",
@@ -577,14 +580,12 @@ class HourColumns:
         "precip_accum",
         "precip_type",
         "rain_intensity",
-        "smoke",
         "snow",
         "snow_intensity",
-        "spread",
         "temp",
         "time",
         "vertical_velocity",
-        "vis",
+        "visibility_level",
         "wet",
         "wind",
     )
@@ -653,8 +654,6 @@ class HourColumns:
             else as_float(mixed_freezing_rain, dtype=float).tolist()
         )
         self.precip_type = list(precip_type)
-        self.vis = vis.tolist()
-        self.smoke = smoke.tolist()
         self.pop = pop.tolist()
         # precipIntensityError is an intensity error (mm/h), so over one hour
         # it is a liquid accumulation error (mm); NaN where missing
@@ -684,11 +683,9 @@ class HourColumns:
             | (snow_intensity > FOG_MAX_SNOW_INTENSITY)
             | (ice_intensity > FOG_MAX_LIQUID_INTENSITY)
         )
-        self.foggy = (
-            _vis_icon_hours(vis, temp, dew, wind, smoke) & ~too_wet_for_fog
+        self.visibility_level = np.where(
+            too_wet_for_fog, 0, _visibility_levels(vis, temp, dew, wind, smoke)
         ).tolist()
-        # Temperature-dew point spread, for the foggiest hour
-        self.spread = np.abs(temp - dew).tolist()
         # Thunderstorm text by row, scored on first use (see thunder)
         self._thunder = {}
 
@@ -813,7 +810,7 @@ def _aggregate_periods(window, zone, mode, min_pop):
 
     Returns (period names, per-period aggregations, hourly cloud cover,
     hourly liquid-equivalent precipitation, hourly wet flags, period index of
-    each hour, temperature and dew point of the foggiest hour).
+    each hour).
     """
     cols = window.columns
     start = window.start
@@ -821,17 +818,6 @@ def _aggregate_periods(window, zone, mode, min_pop):
     period_names, period_of_hour = _period_of_each_hour(
         cols.time[start:end], zone, mode
     )
-
-    # The temperature and dew point of the foggiest hour, for the fog text
-    min_spread = float("inf")
-    temp_at_min_spread = 0.0
-    dewpoint_at_min_spread = 0.0
-    spread = cols.spread
-    for row in range(start, end):
-        if cols.foggy[row] and spread[row] < min_spread:
-            min_spread = spread[row]
-            temp_at_min_spread = cols.temp[row]
-            dewpoint_at_min_spread = cols.dew[row]
 
     rows_of_period = [[] for _ in period_names]
     for row, index in enumerate(period_of_hour, start):
@@ -875,14 +861,9 @@ def _aggregate_periods(window, zone, mode, min_pop):
         # max()/min() from the initial value: a NaN hour never replaces the
         # current value, as in the running max of the per-hour loop
         data["max_wind_speed"] = max([0.0, *pick(cols.wind)])
-        fog_rows = [row for row in rows if cols.foggy[row]]
-        data["num_hours_fog"] = len(fog_rows)
-        # Classify fog/mist/haze from the foggy hours only, as the temperature
-        # and dew point are: a rainy hour's low visibility isn't fog
-        data["min_visibility"] = min(
-            [float("inf"), *[cols.vis[row] for row in fog_rows]]
-        )
-        data["max_smoke"] = max([0.0, *[cols.smoke[row] for row in fog_rows]])
+        data["visibility_levels"] = [
+            level for level in pick(cols.visibility_level) if level
+        ]
         # NaN wind never counts
         data["num_hours_wind"] = sum(value >= light_wind for value in pick(cols.wind))
 
@@ -960,8 +941,6 @@ def _aggregate_periods(window, zone, mode, min_pop):
         hourly_precip_accum,
         hourly_wet,
         period_of_hour,
-        temp_at_min_spread,
-        dewpoint_at_min_spread,
     )
 
 
@@ -1396,8 +1375,6 @@ def calculate_day_text(
         hourly_precip_accum,
         hourly_wet,
         hour_period_idx,
-        overall_temp_at_min_spread,
-        overall_dewpoint_at_min_spread,
     ) = aggregated
 
     # --- 3. Which periods have each condition, and totals for the whole window ---
@@ -1418,8 +1395,8 @@ def calculate_day_text(
     overall_max_wind = 0.0
     overall_cloud_cover_sum = 0.0  # Sum of the median cloud cover of each period
     overall_max_pop = 0.0
-    overall_min_visibility = float("inf")
-    overall_max_smoke = 0.0
+    # The strongest visibility text one of the hours in the fog periods has
+    overall_visibility_level = 0
     overall_precip_types = []
 
     for i, p_data in enumerate(period_stats):
@@ -1439,8 +1416,6 @@ def calculate_day_text(
         )
         overall_max_wind = max(overall_max_wind, p_data["max_wind_speed"])
         overall_cloud_cover_sum += p_data["median_cloud_cover"]
-        overall_min_visibility = min(overall_min_visibility, p_data["min_visibility"])
-        overall_max_smoke = max(overall_max_smoke, p_data["max_smoke"])
 
         is_precip_in_period = _is_precip_in_period(p_data, precip_text_threshold)
         if is_precip_in_period:
@@ -1460,13 +1435,17 @@ def calculate_day_text(
         if p_data["num_hours_wind"] >= significant_hours:
             wind_periods.append(i)
         # Fog needs calm hours; the hours that count as foggy are already the
-        # ones without likely precipitation (see HourColumns.foggy), so rain
+        # ones without likely precipitation (see HourColumns), so rain
         # elsewhere in the period doesn't hide it
         if (
             p_data["max_wind_speed"] < WIND_THRESHOLDS["light"]
-            and p_data["num_hours_fog"] >= significant_hours
+            and len(p_data["visibility_levels"]) >= significant_hours
         ):
             vis_periods.append(i)
+            overall_visibility_level = max(
+                overall_visibility_level,
+                *p_data["visibility_levels"],
+            )
 
         _, cloud_level = calculate_cloud_text(p_data["median_cloud_cover"])
         cloud_levels.append(cloud_level)
@@ -1707,21 +1686,11 @@ def calculate_day_text(
                 if thunderstorm_icon:
                     precip_icon = thunderstorm_icon
 
-    # Fog, mist, haze or smoke text and icon. Fog periods are already calm,
-    # so ignore wind from the rest of the window.
-    vis_text, vis_icon = (
-        calculate_vis_text(
-            overall_min_visibility,
-            overall_temp_at_min_spread,
-            overall_dewpoint_at_min_spread,
-            0,
-            overall_max_smoke,
-            icon_set,
-            "both",
-        )
-        if has_vis
-        else (None, None)
-    )
+    # Fog, mist, haze or smoke text and icon (the Dark Sky set only has fog)
+    vis_text = vis_icon = None
+    if has_vis:
+        vis_text = VISIBILITY_TEXTS[overall_visibility_level - 1]
+        vis_icon = vis_text if icon_set == "pirate" else "fog"
     wind_icon = (
         calculate_wind_text(overall_max_wind, icon_set, "icon") if has_wind else None
     )

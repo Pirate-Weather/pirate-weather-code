@@ -475,6 +475,78 @@ def test_rain_visibility_does_not_make_mist_fog():
 
 
 @pytest.mark.parametrize(
+    ("foggy_hours", "expected"),
+    [
+        pytest.param((), "mist", id="no-foggy-hour"),
+        pytest.param((14,), "fog", id="one-foggy-hour"),
+    ],
+)
+def test_daily_visibility_word_comes_from_an_hour(foggy_hours, expected):
+    """The lowest visibility of one hour and the smallest dew point spread of
+    another were classified together, so a misty night (800 m but 2.5 degrees of
+    spread, then 1.5 km with 1 degree) read "Foggy" with no foggy hour in it.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, windSpeed=1.0)
+    for i in range(12, 18):
+        hours[i].update(
+            {"visibility": 800, "dewPoint": 19.5}
+            if i % 2
+            else {"visibility": 1500, "dewPoint": 21.0}
+        )
+    for i in foggy_hours:
+        hours[i].update(visibility=500, dewPoint=21.0)
+
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == [
+        "sentence",
+        ["during", expected, "evening"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("base", "severe", "severe_hours", "expected"),
+    [
+        pytest.param(
+            {"windSpeed": 7.0},
+            {"windSpeed": 25.0},
+            (7, 8),
+            ["for-day", ["and", "light-clouds", "heavy-wind"]],
+            id="two-hours-of-violent-wind",
+        ),
+        # 10:00-14:00, two hours on each side of noon
+        pytest.param(
+            {"windSpeed": 7.0},
+            {"windSpeed": 12.0},
+            (4, 5, 6, 7),
+            ["for-day", ["and", "light-clouds", "medium-wind"]],
+            id="windy-across-noon",
+        ),
+        pytest.param(
+            {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0},
+            {"visibility": 200},
+            (4, 5, 6, 7),
+            ["for-day", "fog"],
+            id="dense-fog-across-noon",
+        ),
+        pytest.param(
+            {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0},
+            {"visibility": 100},
+            (1, 2),
+            ["for-day", "fog"],
+            id="two-hours-of-dense-fog",
+        ),
+    ],
+)
+def test_short_severe_wind_or_fog_sets_the_word(base, severe, severe_hours, expected):
+    """A dangerous spell keeps its word however short it is, and whichever periods
+    of the day it falls in."""
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, **base)
+    for i in severe_hours:
+        hours[i].update(severe)
+
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == ["sentence", expected]
+
+
+@pytest.mark.parametrize(
     ("cloud_cover", "expected"),
     [
         # HRRR/HRDPS-style two-hour dip must not turn an overcast day into
