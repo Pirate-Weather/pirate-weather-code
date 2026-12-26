@@ -251,6 +251,74 @@ def test_weekly_thunderstorms():
     assert icon == "thunderstorm"
 
 
+@pytest.mark.parametrize(
+    ("storm_days", "expected", "expected_icon"),
+    [
+        pytest.param(8, ["and", "thunderstorm", "medium-rain"], "thunderstorm"),
+        pytest.param(4, ["and", "thunderstorm", "medium-rain"], "thunderstorm"),
+        pytest.param(3, ["and", "medium-rain", "possible-thunderstorm"], "rain"),
+        pytest.param(0, "medium-rain", "rain"),
+    ],
+)
+def test_rain_every_day_of_the_week_keeps_its_thunderstorms(
+    storm_days, expected, expected_icon
+):
+    """A week with rain on all eight days read "Rain throughout the week" however
+    many of them had thunderstorms: only two to seven days were checked for them.
+    A windy day's icon is the wind's, so the days' summaries are what count.
+    """
+    week = [
+        {
+            "time": BASE_TIME + day * 86400,
+            "icon": "wind",
+            "precipType": "rain",
+            "precipProbability": 0.8,
+            "liquidAccumulation": 10.0,
+            "snowAccumulation": 0.0,
+            "iceAccumulation": 0.0,
+            "rainIntensityMax": 5.0,
+            "snowIntensityMax": 0.0,
+            "iceIntensityMax": 0.0,
+            "temperatureHigh": 24.0,
+            "summaryText": [
+                "for-day",
+                "thunderstorm" if day < storm_days else "medium-rain",
+            ],
+        }
+        for day in range(8)
+    ]
+
+    text, icon = calculate_weekly_text(week, "UTC")
+
+    assert text[1] == ["for-week", expected]
+    assert icon == expected_icon
+
+
+def test_week_with_storms_but_no_precipitation_words_is_unavailable():
+    """A day whose text generation failed can leave a storm icon and no totals. The
+    missing words must not be joined to the storms: they can't be translated.
+    """
+    week = [
+        {
+            "time": BASE_TIME + day * 86400,
+            "icon": "thunderstorm" if day == 2 else "clear-day",
+            "precipType": "none",
+            "precipProbability": 0.0,
+            "liquidAccumulation": 0.0,
+            "snowAccumulation": 0.0,
+            "iceAccumulation": 0.0,
+            "rainIntensityMax": 0.0,
+            "snowIntensityMax": 0.0,
+            "iceIntensityMax": 0.0,
+            "temperatureHigh": 24.0,
+            "summaryText": None if day == 2 else ["for-day", "clear"],
+        }
+        for day in range(8)
+    ]
+
+    assert calculate_weekly_text(week, "UTC")[0][1] == ["for-week", "unavailable"]
+
+
 def test_daily_storm_ignores_cape_from_low_pop_hours():
     """Daily storm strength must use only CAPE from hours with PoP >=
     PRECIP_PROB_THRESHOLD.

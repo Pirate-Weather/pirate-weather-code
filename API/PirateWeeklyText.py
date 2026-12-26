@@ -6,7 +6,6 @@ from itertools import groupby
 import numpy as np
 
 from API.constants.api_const import PRECIP_TYPES
-from API.constants.shared_const import MISSING_DATA
 from API.constants.text_const import (
     DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM,
@@ -21,13 +20,13 @@ from API.PirateTextHelper import (
     PRECIP_LEVEL_TEXT,
     PRECIPITATION_ICONS,
     calculate_precip_text,
-    calculate_thunderstorm_text,
     most_common,
 )
 
 WEEK_DAYS_MINUS_ONE = 6
 WEEK_DAYS = 7
 WEEK_DAYS_PLUS_ONE = 8
+# Thunderstorms lead the week when at least one in this many precipitation days has them
 MIN_THUNDERSTORM_DAYS = 2
 # Highs that all fall within this range (°C) are "steady around" their mean
 # rather than rising, falling, peaking or valleying.
@@ -371,138 +370,32 @@ def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
     return text, c_icon
 
 
-def calculate_summary_text(
-    precipitation,
-    rain_accum,
-    snow_accum,
-    ice_accum,
-    icon,
-    max_rain_intensity,
-    max_snow_intensity,
-    max_ice_intensity,
-    max_pop,
-):
+def _add_week_storms(text, c_icon, precipitationDays):
     """
-    Calculates the precipitation summary if there are between 1 and 8 days of precipitation.
-    Intensities are expected in SI units (mm/h).
+    Adds thunderstorms to the week's precipitation words and icon.
+
+    The days' summaries say which days have (certain) thunderstorms. On at least
+    1/MIN_THUNDERSTORM_DAYS of the precipitation days they lead the text and take
+    the icon; on fewer they follow it as possible thunderstorms.
 
     Parameters:
-    - precipitation (arr): An array of arrays that contain the days with precipitation if there are any. The inner array contains: The index in the week array, the day of the week and the precipitation type
-    - rain_accum (float): The total rain accumulation for the week in mm
-    - snow_accum (float): The total snow accumulation for the week in mm
-    - ice_accum (float): The total ice accumulation for the week in mm
-    - icon (str): Which icon set to use - Dark Sky or Pirate Weather
-    - max_rain_intensity (float): The maximum precipitation intensity for the week in mm/h
-    - max_snow_intensity (float): The maximum snow intensity for the week in mm/h
-    - max_ice_intensity (float): The maximum ice intensity for the week in mm/h
-    - max_pop (float): The highest probability of precipitation on the precipitation days
+    - text (str | None): The precipitation words (see _week_precip_text).
+    - c_icon (str): The precipitation icon.
+    - precipitationDays (arr): Entries of the days with precipitation.
 
     Returns:
-    - precipSummary (arr): A summary of the precipitation for the week.
-    - wIcon (str): The textual summary of conditions (Drizzle, Sleet, etc.).
-    - wWeekend (bool): If the summary includes over-weekend or not
-    - c_icon (str): The icon representing the conditions for the week.
+    - tuple: (text, icon)
     """
-
-    thuText = None
-    maxCape = MISSING_DATA
-    minLi = None
-    maxCin = None
-    maxKi = None
-    max_vvel = None
-    dewpointAtMaxInstability = None
-    tempAtMaxInstability = None
-    numThunderstormDays = 0
-
-    # Loop through each index in the precipitation array
-    for day in precipitation:
-        if "cape" in day[2]:
-            # Calculate the maximum cape for the week
-            # Track maximum CAPE across precipitation days
-            if np.isnan(maxCape):
-                if not np.isnan(day[2]["cape"]):
-                    maxCape = day[2]["cape"]
-                    tempAtMaxInstability = day[2].get("temperatureHigh")
-                    dewpointAtMaxInstability = day[2].get("dewPoint")
-            elif not np.isnan(day[2]["cape"]) and day[2]["cape"] > maxCape:
-                maxCape = day[2]["cape"]
-                tempAtMaxInstability = day[2].get("temperatureHigh")
-                dewpointAtMaxInstability = day[2].get("dewPoint")
-
-        # Most-unstable (minimum) Lifted Index across precipitation days
-        day_li = day[2].get("liftedIndexMin")
-        if (
-            day_li is not None
-            and not np.isnan(day_li)
-            and (minLi is None or day_li < minLi)
-        ):
-            minLi = day_li
-
-        # Least-inhibiting (maximum/least-negative) CIN across precipitation days
-        day_cin = day[2].get("convectiveInhibitionMax")
-        if (
-            day_cin is not None
-            and not np.isnan(day_cin)
-            and (maxCin is None or day_cin > maxCin)
-        ):
-            maxCin = day_cin
-
-        # Higest vertical velocity for the week
-        day_vvel = day[2].get("verticalVelocityMin")
-        if (
-            day_vvel is not None
-            and not np.isnan(day_vvel)
-            and (max_vvel is None or day_vvel < max_vvel)
-        ):
-            max_vvel = day_vvel
-
-        # Maximum K Index across precipitation days
-        day_ki = day[2].get("kIndexMax")
-        if (
-            day_ki is not None
-            and not np.isnan(day_ki)
-            and (maxKi is None or day_ki > maxKi)
-        ):
-            maxKi = day_ki
-
-        # Calculate the number of days with thunderstorms forecasted
-        if day[2]["icon"] == "thunderstorm":
-            numThunderstormDays += 1
-
-    wIcon, c_icon = _week_precip_text(
-        precipitation,
-        (rain_accum, snow_accum, ice_accum),
-        max_pop,
-        (max_rain_intensity, max_snow_intensity, max_ice_intensity),
-        icon,
+    num_storm_days = sum(
+        "thunderstorm" in _text_keys(day[2].get("summaryText"))
+        or day[2]["icon"] == "thunderstorm"
+        for day in precipitationDays
     )
-
-    # If there are any days with thunderstorms occurring then calculate the text
-    if numThunderstormDays > 0:
-        thuText = calculate_thunderstorm_text(
-            maxCape,
-            mode="summary",
-            lifted_index=minLi,
-            cin=maxCin,
-            vertical_velocity=max_vvel,
-            k_index=maxKi,
-            dewpoint=dewpointAtMaxInstability,
-            temperature=tempAtMaxInstability,
-        )
-
-    # If more than half the days with precipitation show thurnderstorms then set the icon to thunderstorm and add it in front of the precipitation text
-    if thuText is not None and numThunderstormDays >= (
-        len(precipitation) / MIN_THUNDERSTORM_DAYS
-    ):
-        c_icon = "thunderstorm"
-        wIcon = ["and", thuText, wIcon]
-    # Otherwise show it after the text and use the possible text instead
-    elif thuText is not None:
-        wIcon = ["and", wIcon, "possible-thunderstorm"]
-
-    wText, wWeekend = _day_range_phrase(precipitation)
-
-    return wIcon, wText, wWeekend, c_icon
+    if num_storm_days == 0 or text in (None, "thunderstorm"):
+        return text, c_icon
+    if num_storm_days >= len(precipitationDays) / MIN_THUNDERSTORM_DAYS:
+        return ["and", "thunderstorm", text], "thunderstorm"
+    return ["and", text, "possible-thunderstorm"], c_icon
 
 
 def calculate_precip_summary(
@@ -564,7 +457,7 @@ def calculate_precip_summary(
         condition = _dry_week_condition(week_days, icon)
         if condition is not None:
             precipSummary, c_icon = condition
-    elif len(precipitationDays) == 1:
+    else:
         text, c_icon = _week_precip_text(
             precipitationDays,
             (rain_accum, snow_accum, ice_accum),
@@ -572,36 +465,17 @@ def calculate_precip_summary(
             (max_rain_intensity, max_snow_intensity, max_ice_intensity),
             icon,
         )
-        precipSummary = ["during", text, precipitationDays[0][1]]
-    elif 1 < len(precipitationDays) < 8:
-        # If between 1 and 8 days have precipitation call the function to calculate the summary text using the precipitation array.
-        wIcon, wSummary, wWeekend, c_icon = calculate_summary_text(
-            precipitationDays,
-            rain_accum,
-            snow_accum,
-            ice_accum,
-            icon,
-            max_rain_intensity,
-            max_snow_intensity,
-            max_ice_intensity,
-            max_pop,
-        )
-
-        # Check if the summary has the over-weekend text
-        if not wWeekend:
-            precipSummary = ["during", wIcon, wSummary]
+        text, c_icon = _add_week_storms(text, c_icon, precipitationDays)
+        if len(precipitationDays) == 1:
+            precipSummary = ["during", text, precipitationDays[0][1]]
+        elif len(precipitationDays) == WEEK_DAYS_PLUS_ONE:
+            # Since precipitation is occuring everyday use the for week text instead of through
+            precipSummary = ["for-week", text]
         else:
-            precipSummary = [wSummary, wIcon]
-    elif len(precipitationDays) == 8:
-        text, c_icon = _week_precip_text(
-            precipitationDays,
-            (rain_accum, snow_accum, ice_accum),
-            max_pop,
-            (max_rain_intensity, max_snow_intensity, max_ice_intensity),
-            icon,
-        )
-        # Since precipitation is occuring everyday use the for week text instead of through
-        precipSummary = ["for-week", text]
+            days_text, is_weekend = _day_range_phrase(precipitationDays)
+            precipSummary = (
+                [days_text, text] if is_weekend else ["during", text, days_text]
+            )
 
     return precipSummary, c_icon
 
