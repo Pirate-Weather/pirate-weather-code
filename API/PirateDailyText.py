@@ -436,9 +436,6 @@ class HourColumns:
         cloud_cover_missing = len(known_cloud) * 2 < len(cloud)
         visibility_texts = pick(self.visibility_texts)
         wind_texts = pick(self.wind_texts)
-        # Fog needs calm hours
-        if any(wind_texts):
-            visibility_texts = []
         self._parts[spans] = PartOfDay(
             num_hours=len(cloud),
             cloud_cover=0.0 if cloud_cover_missing else _median(known_cloud),

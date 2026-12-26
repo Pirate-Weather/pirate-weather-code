@@ -1417,6 +1417,12 @@ def _sentences(text):
             ],
             id="amount-of-the-ice-it-names",
         ),
+        # One breezy hour hid the fog of its whole part of the day
+        pytest.param(
+            [(0, 6, DENSE_FOG), (3, 4, {"windSpeed": 7.0})],
+            [["during", "fog", "morning"]],
+            id="breezy-hour-in-the-fog",
+        ),
     ],
 )
 def test_what_a_day_says(changes, expected):
