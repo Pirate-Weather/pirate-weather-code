@@ -28,14 +28,17 @@ from API.PirateConditions import (
     PRECIP_TEXTS,
     SERIOUSNESS,
     SEVERE,
+    SKY_TEXTS,
     VISIBILITY_TEXTS,
     WIND_TEXTS,
     Condition,
     choose_sentences,
     icon_of,
+    is_severe,
     join_sentences,
     join_with_and,
     leaves,
+    most_serious_icon,
 )
 from API.PirateDailyText import get_zone
 from API.PirateTextHelper import calculate_precip_text, most_common
@@ -57,10 +60,12 @@ PRECIPITATION_ICONS = {
     for text in PRECIPITATION_TEXTS
     for icon_set in ("darksky", "pirate")
 }
-# Daily icons that stand for the week when its text has no icon, the first one that
-# occurs. A dry week without a notable condition only looks for some of them.
-NOTABLE_ICONS = ("fog", "smoke", "mist", "haze", "dangerous-wind", "wind", "breezy")
-DRY_WEEK_ICONS = ("fog", "dangerous-wind", "wind", "breezy")
+SKY_ICONS = {
+    icon_of(text, icon_set, is_day)
+    for text in SKY_TEXTS
+    for icon_set in ("darksky", "pirate")
+    for is_day in (True, False)
+}
 
 
 class _Measure(NamedTuple):
@@ -400,19 +405,46 @@ def _summarise_conditions(week, icon):
     elif precipitation:
         sentence = precipitation
     elif precipitation is None:
-        return [["for-week", "unavailable"]], _day_icon_for_week(week, NOTABLE_ICONS)
+        return [["for-week", "unavailable"]], _week_icon(week, [])
     else:
-        no_precipitation = ["for-week", "no-precipitation"]
-        return [no_precipitation], _day_icon_for_week(week, DRY_WEEK_ICONS)
-    c_icon = sentence[0].icon or _day_icon_for_week(week, NOTABLE_ICONS)
-    return [say(sentence)], c_icon
+        return [["for-week", "no-precipitation"]], _week_icon(week, [])
+    return [say(sentence)], _week_icon(week, [sentence])
 
 
-def _day_icon_for_week(week, notable_icons):
-    """The first of ``notable_icons`` that a day has, otherwise the most common one."""
+def _week_icon(week, sentences):
+    """
+    The icon of the most serious thing the week says that is severe or lasts at least half
+    as long as the longest, so that one day of drizzle doesn't give a windy week its icon.
+    Plain rain or snow gives way to anything else that is severe. If none of it has an
+    icon, the usual sky of the days: an icon of wind or fog that the text leaves out only
+    puzzles.
+    """
+    longest = max((len(sentence[0].periods) for sentence in sentences), default=0)
+    counted = [
+        condition
+        for sentence in sentences
+        if is_severe(sentence) or len(sentence[0].periods) * 2 >= longest
+        for condition in sentence
+    ]
+    more_severe = [
+        condition
+        for condition in counted
+        if condition.seriousness == SEVERE and not _is_plain_rain_or_snow(condition)
+    ]
     icons = [day.numbers["icon"] for day in week]
-    found = next((icon for icon in notable_icons if icon in icons), None)
-    return found or most_common(icons)
+    skies = [icon for icon in icons if icon in SKY_ICONS]
+    return (
+        most_serious_icon(more_severe)
+        or most_serious_icon(counted)
+        or most_common(skies or icons)
+    )
+
+
+def _is_plain_rain_or_snow(condition):
+    """Whether a condition is rain or snow that is neither heavy nor certainly thundery."""
+    texts = set(leaves(condition.text))
+    plain = {"medium-rain", "medium-snow", "medium-precipitation"}
+    return bool(texts & plain) and "thunderstorm" not in texts
 
 
 def _temp_summary(week, unit_system):

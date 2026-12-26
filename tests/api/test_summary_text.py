@@ -1612,6 +1612,13 @@ def _wet(precip_type, text, amount, rate, wind=None):
             "thunderstorm",
             id="heavy-snow-beside-a-storm",
         ),
+        # Had the icon of one windy day that the text doesn't mention
+        pytest.param(
+            {3: _dry("medium-wind")},
+            [["for-week", "no-precipitation"]],
+            "clear-day",
+            id="icon-of-something-it-says",
+        ),
     ],
 )
 def test_what_a_week_says(days, expected, expected_icon):
