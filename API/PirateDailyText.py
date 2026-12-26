@@ -86,9 +86,6 @@ FOG_MAX_SNOW_INTENSITY = 0.2
 SIGNIFICANT_CONDITION_MAX_HOURS = 3
 SIGNIFICANT_THUNDERSTORM_MAX_HOURS = 1
 
-# Minimum total accumulation (mm) before a precipitation summary is generated.
-PRECIP_SUMMARY_MIN_ACCUM_MM = 0.1
-
 # Precipitation that reaches every period is only described as lasting
 # "throughout the day" when each period is wet for at least this fraction of
 # its hours. One wet hour per period would otherwise read as all-day rain.
@@ -192,11 +189,8 @@ def _get_time_phrase(period_indices, all_periods, partial_day=False):
       looked at, so it can't be "throughout the day".
 
     Returns:
-    - list | None: The time phrase, or None if the condition never happens.
+    - list: The time phrase.
     """
-    if not period_indices:
-        return None
-
     num_periods = len(all_periods)
     if len(period_indices) == num_periods:
         return ["for-rest-of-day"] if partial_day else ["for-day"]
@@ -255,97 +249,43 @@ def _insert_condition_text(time_phrase, condition_text):
     return [time_phrase[0], condition_text] + time_phrase[1:]
 
 
-def calculate_period_summary_text(
-    period_indices,
-    condition_text,
-    condition_type,
-    all_periods,
-    wind_periods,
-    vis_periods,
-    max_wind_speed,
-    icon_set,
-    half_day=False,
-    overall_cloud_text=None,
-    overall_cloud_idx=None,
-    for_night=False,
-    time_phrase=None,
-    partial_day=False,
-    vis_text="fog",
+def _sentence(
+    day, condition_text, periods, *, ending=False, bare=False, for_night=False
 ):
     """
-    Calculates the textual summary for a specific condition (precip, cloud, wind, vis)
-    across a set of periods.
-    Wind speed is expected in SI units (m/s).
+    Says when a condition happens.
 
-    Wind and fog that happen in exactly the same periods as precipitation or
-    cloud are combined into that summary ("rain and windy"), and wind that
-    matches the cloud cover is combined with it.
+    A half-day summary describes the whole half-day with the bare condition (#385),
+    except that precipitation lasting a whole night is "throughout the night".
 
     Parameters:
-    - period_indices (list): Indices of the periods with the condition.
+    - day (_Day): The window.
     - condition_text (str | list): The text for the condition (e.g., "light-rain", "fog").
-    - condition_type (str): The type of condition ("precip", "cloud", "wind", "vis").
-    - all_periods (list): The period names of the window.
-    - wind_periods (list): Indices of periods with significant wind.
-    - vis_periods (list): Indices of periods with fog.
-    - max_wind_speed (float): Maximum wind speed across all periods (m/s).
-    - icon_set (str): Which icon set to use - Dark Sky or Pirate Weather.
-    - half_day (bool): Whether this is a day/night (half-day) summary.
-    - overall_cloud_text (str, optional): The overall cloud text, for wind to combine with.
-    - overall_cloud_idx (list, optional): The indices of periods with the overall cloud cover.
-    - for_night (bool): Describe a condition lasting the whole half-day with
-      "for-night" instead of the bare condition (night half-days).
-    - time_phrase (list, optional): Use this time phrase instead of the one
-      for period_indices (e.g. ["during", P] for precipitation tapering off).
-    - partial_day (bool): The window is what is left of today (see _get_time_phrase).
-    - vis_text (str): The visibility condition to combine ("fog", "haze", ...).
+    - periods (list): Indices of the parts of the day with the condition.
+    - ending (bool): Name only the last period, for precipitation tapering off.
+    - bare (bool): Use the bare condition for the whole window, as a half day does.
+    - for_night (bool): Say "throughout the night" for a whole night half-day.
 
     Returns:
-    - tuple: A tuple containing:
-        - summary_text (list | str | None): The summary of the condition.
-        - wind_condition_combined (bool): True if wind was combined with this condition.
-        - vis_condition_combined (bool): True if visibility was combined with this condition.
+    - list | str: The summary of the condition.
     """
-    wind_condition_combined = False
-    vis_condition_combined = False
-
-    if condition_type in ("precip", "cloud"):
-        if wind_periods and period_indices == wind_periods:
-            wind_condition_combined = True
-            condition_text = [
-                "and",
-                condition_text,
-                calculate_wind_text(max_wind_speed),
-            ]
-        if vis_periods and period_indices == vis_periods:
-            vis_condition_combined = True
-            condition_text = ["and", condition_text, vis_text]
-    elif (
-        condition_type == "wind"
-        and overall_cloud_idx
-        and period_indices == overall_cloud_idx
+    if ending:
+        return ["during", condition_text, day.names[periods[-1]]]
+    time_phrase = _get_time_phrase(periods, day.names, day.partial_day)
+    if time_phrase not in (["for-day"], ["for-rest-of-day"]):
+        return _insert_condition_text(time_phrase, condition_text)
+    # The window has to reach the overnight period: a slice of the evening
+    # alone (e.g. the rest of tonight from 11pm) is not the whole night.
+    if (
+        for_night
+        and day.half_day
+        and day.names[-1].endswith("night")
+        and all(name.endswith(("evening", "night")) for name in day.names)
     ):
-        wind_condition_combined = True
-        condition_text = ["and", overall_cloud_text, condition_text]
-
-    if time_phrase is None:
-        time_phrase = _get_time_phrase(period_indices, all_periods, partial_day)
-
-    if time_phrase is None:
-        summary_text = None
-    elif time_phrase in (["for-day"], ["for-rest-of-day"]):
-        # Half-day summaries describe the whole half-day with the bare condition
-        # (#385), except a night half-day can say "throughout the night"
-        if for_night:
-            summary_text = ["for-night", condition_text]
-        elif half_day:
-            summary_text = condition_text
-        else:
-            summary_text = [time_phrase[0], condition_text]
-    else:
-        summary_text = _insert_condition_text(time_phrase, condition_text)
-
-    return summary_text, wind_condition_combined, vis_condition_combined
+        return ["for-night", condition_text]
+    if day.half_day or bare:
+        return condition_text
+    return [time_phrase[0], condition_text]
 
 
 # The columns of HourColumns: attribute, key of an hour's dict, key in DATA_HOURLY
@@ -784,28 +724,6 @@ def _enough_to_mention(amounts, limits):
     return {kind for kind, limit in limits.items() if amounts[kind] > limit}
 
 
-def _is_possible_text(summary_text):
-    """Whether a condition (or an "and" of conditions) is only possible."""
-    if isinstance(summary_text, list):
-        return any(_is_possible_text(part) for part in summary_text[1:])
-    return isinstance(summary_text, str) and summary_text.startswith("possible-")
-
-
-def _precipitation_severity(precip_text, has_expected_amount):
-    """How much the precipitation matters against fog and wind (see
-    CONDITION_SEVERITY): least when it is only possible, severe unless it is light
-    rain or snow without an amount worth giving."""
-    if _is_possible_text(precip_text):
-        return 1
-    texts = [precip_text]
-    while isinstance(texts[0], list):  # ["occasional", ["and", "light-rain", ...]]
-        texts = texts[0][1:] + texts[1:]
-    is_light = texts[0].startswith(("very-light-", "light-")) and not any(
-        text.endswith(("sleet", "freezing-rain")) for text in texts
-    )
-    return 3 if is_light and not has_expected_amount else SEVERE
-
-
 def _wet_spells(hourly_wet):
     """Runs of consecutive wet hours, as lists of hour indices."""
     spells = []
@@ -819,18 +737,16 @@ def _wet_spells(hourly_wet):
     return spells
 
 
-def _is_tapering_off(spell, hourly_precip_accum):
+def _is_tapering_off(amounts):
     """
     Whether a spell of precipitation is tapering off: its hourly amount
     doesn't rise over its last TAPERING_OFF_HOURS hours and ends at no more
     than TAPERING_OFF_END_FRACTION of its peak.
     """
-    if len(spell) < TAPERING_OFF_HOURS:
-        return False
-    amounts = [hourly_precip_accum[i] for i in spell]
     last_amounts = amounts[-TAPERING_OFF_HOURS:]
     return (
-        all(later <= earlier for earlier, later in itertools.pairwise(last_amounts))
+        len(amounts) >= TAPERING_OFF_HOURS
+        and all(later <= earlier for earlier, later in itertools.pairwise(last_amounts))
         and last_amounts[-1] <= max(amounts) * TAPERING_OFF_END_FRACTION
     )
 
@@ -1039,8 +955,8 @@ def _cloud_range(cloud_levels, cloud_covers):
     - cloud_covers (list): Hourly cloud cover (0.0 to 1.0) for the window.
 
     Returns:
-    - list | None: The cloud text, or None if the periods aren't split
-      between two neighbouring levels.
+    - tuple | None: The cloud text and the indices of all periods, or None if the
+      periods aren't split between two neighbouring levels.
     """
     low_level = min(cloud_levels)
     high_level = max(cloud_levels)
@@ -1049,18 +965,63 @@ def _cloud_range(cloud_levels, cloud_covers):
 
     # Raw hours are enough here: a one or two hour spike changes the share by
     # less than a tenth, and smoothing every hour costs time on every request
+    all_periods = list(range(len(cloud_levels)))
     hourly_levels = [sky_level(cover) for cover in cloud_covers]
     for level in (low_level, high_level):
         if (
             hourly_levels.count(level)
             >= len(hourly_levels) * GENERALLY_CLOUD_MIN_FRACTION
         ):
-            return ["generally", SKY_LEVELS[level][0]]
-    return [
-        "to",
-        SKY_LEVELS[low_level][0],
-        SKY_LEVELS[high_level][0],
-    ]
+            return ["generally", SKY_LEVELS[level][0]], all_periods
+    return ["to", SKY_LEVELS[low_level][0], SKY_LEVELS[high_level][0]], all_periods
+
+
+class _Day(NamedTuple):
+    """A window to describe, and how: see calculate_day_text."""
+
+    hours: HourWindow
+    # The hours of each part of the day (see HourWindow.parts_of_day), its name,
+    # and what holds in it
+    spans: dict
+    names: list
+    parts: list
+    is_day_time: bool
+    icon_set: str
+    unit_system: str
+    half_day: bool
+    partial_day: bool
+
+    def part_of_each_hour(self):
+        """The index of the part of the day each hour of the window lies in."""
+        part_of_hour = [0] * len(self.hours)
+        for idx, spans in enumerate(self.spans.values()):
+            for start, end in spans:
+                for row in range(start, end):
+                    part_of_hour[row - self.hours.start] = idx
+        return part_of_hour
+
+
+class _Condition(NamedTuple):
+    """Something the summary can mention."""
+
+    # Indices of the parts of the day it holds in
+    periods: list
+    sentence: list | str
+    icon: str | None
+    severity: int
+    # The expected amount, as a sentence of its own
+    amount: list | None = None
+
+
+class _Precipitation(NamedTuple):
+    """What falls over a window (see _what_falls)."""
+
+    text: str
+    # The text of a second type, or None
+    second: str | None
+    icon: str | None
+    amount: list | None
+    severity: int
 
 
 def calculate_day_text(
@@ -1106,11 +1067,120 @@ def calculate_day_text(
     if not isinstance(hours, HourWindow):
         hours = HourColumns.from_hours(hours).window(0, len(hours))
 
-    # What a part of the day needs more than, to have a type of precipitation
-    # mentioned (mm). Half-day summaries are a little stricter.
+    # 1. Split the hours into parts of the day
+    spans = hours.parts_of_day(time_zone, mode)
+    day = _Day(
+        hours,
+        spans,
+        list(spans),
+        [hours.columns.part(part_spans) for part_spans in spans.values()],
+        is_day_time,
+        icon_set,
+        unit_system,
+        half_day,
+        partial_day,
+    )
+
+    # 2. The parts with wind and with fog, and the sky
+    wind_periods, wind_text = _windy_periods(day)
+    vis_periods, vis_text = _foggy_periods(day)
+    sky, sky_periods = _overall_sky([part.cloud_cover for part in day.parts])
+
+    # 3. A sentence for each condition. Wind or fog in exactly the periods of the
+    # precipitation joins it ("rain and windy").
+    joining = [
+        (periods, text)
+        for periods, text in ((wind_periods, wind_text), (vis_periods, vis_text))
+        if periods
+    ]
+    conditions = []
+    precipitation = _precipitation_condition(day, joining)
+    if precipitation:
+        conditions.append(precipitation)
+        joining = [entry for entry in joining if entry[0] != precipitation.periods]
+    for periods, text in reversed(joining):  # fog goes before wind on a tie
+        words = text
+        if text == wind_text and periods == sky_periods:
+            words = ["and", SKY_LEVELS[sky][0], text]
+        conditions.append(
+            _Condition(
+                periods,
+                _sentence(day, words, periods),
+                condition_icon(text, icon_set),
+                CONDITIONS[text].severity,
+            )
+        )
+    if not conditions:
+        conditions.append(_sky_condition(day, sky, sky_periods))
+
+    # 4. Keep the ones that matter most
+    conditions = _most_serious(conditions, len(day.parts))
+
+    # 5. The icon of the first one that has an icon. Possible precipitation has
+    # none in the Dark Sky set. Before falling back to the sky, use the icon of
+    # fog/haze/smoke or wind in the window, even when it was joined into the
+    # precipitation text ("possible light rain and haze") or wasn't one of the two
+    # summaries shown: a hazy day with possible showers shouldn't get a
+    # partly-cloudy icon.
+    icons = [condition.icon for condition in conditions]
+    icons += [condition_icon(text, icon_set) for text in (vis_text, wind_text)]
+    c_icon = next(filter(None, icons), None)
+    if c_icon is None:
+        covers = [part.cloud_cover for part in day.parts]
+        average = _sequential_sum(covers) / len(covers)
+        c_icon = calculate_sky_icon(sky_level(average), is_day_time, icon_set)
+
+    return c_icon, _join_sentences(conditions)
+
+
+def _windy_periods(day):
+    """The parts of the day with enough breezy hours, and the text for the strongest
+    wind of the window (None without such a part)."""
+    periods = [
+        idx
+        for idx, part in enumerate(day.parts)
+        if part.windy_hours >= _significant_hours(part, SIGNIFICANT_CONDITION_MAX_HOURS)
+    ]
+    if not periods:
+        return periods, None
+    return periods, calculate_wind_text(max(part.max_wind for part in day.parts))
+
+
+def _foggy_periods(day):
+    """The parts of the day with enough hours of fog, mist, haze or smoke, and the
+    strongest text one of their hours has. Fog needs calm hours; the hours that
+    count as foggy are already the ones without likely precipitation (see
+    HourColumns), so rain elsewhere in the part doesn't hide it."""
+    periods = [
+        idx
+        for idx, part in enumerate(day.parts)
+        if part.max_wind < WIND_THRESHOLDS["light"]
+        and part.foggy_hours
+        >= _significant_hours(part, SIGNIFICANT_CONDITION_MAX_HOURS)
+    ]
+    if not periods:
+        return periods, None
+    return periods, VISIBILITY_TEXTS[
+        max(day.parts[idx].visibility for idx in periods) - 1
+    ]
+
+
+def _significant_hours(part, max_hours):
+    """How long a condition has to last in a part of the day to count."""
+    return min(part.num_hours / 2, max_hours)
+
+
+def _precipitation_condition(day, joining):
+    """
+    The precipitation of the window with its thunderstorms, as one _Condition or
+    None. ``joining`` lists the (periods, text) of wind and fog, which join
+    precipitation in exactly the same periods.
+    """
+    # What a part of the day needs more than, to have a type mentioned (mm).
+    # Half-day summaries are a little stricter.
     limit = (
         HALF_DAY_PRECIP_ACCUM_TEXT_THRESHOLD_MM
-        if half_day
+        if day.half_day
         else DAILY_PRECIP_ACCUM_TEXT_THRESHOLD_MM
     )
     limits = {
@@ -1119,575 +1189,316 @@ def calculate_day_text(
         "sleet": limit,
         "freezing_rain": limit,
     }
+    falls, min_pop = day.hours.precipitation(day.spans, limits)
+    mentioned = [_enough_to_mention(part.amounts, limits) for part in falls]
+    periods = [idx for idx, kinds in enumerate(mentioned) if kinds]
+    if not periods:
+        return None
 
-    # --- 1. Split the hours into periods and 2. aggregate each period ---
-    spans_of_period = hours.parts_of_day(time_zone, mode)
-    all_period_names = list(spans_of_period)
-    period_stats = [hours.columns.part(spans) for spans in spans_of_period.values()]
-    period_precip, min_pop = hours.precipitation(spans_of_period, limits)
-    hour_period_idx = [0] * len(hours)
-    for idx, spans in enumerate(spans_of_period.values()):
-        for start, end in spans:
-            for row in range(start, end):
-                hour_period_idx[row - hours.start] = idx
+    # Thunderstorms require both precipitation and sufficient atmospheric
+    # instability. They are certain only when one of the hours is.
+    storm_periods = [
+        idx
+        for idx in periods
+        if falls[idx].storm_hours
+        >= _significant_hours(day.parts[idx], SIGNIFICANT_THUNDERSTORM_MAX_HOURS)
+    ]
+    certain_storm = any(falls[idx].has_certain_storm for idx in storm_periods)
+    storm_text = "thunderstorm" if certain_storm else "possible-thunderstorm"
+    storm_icon = "thunderstorm" if certain_storm else None
 
-    # --- 3. Which periods have each condition, and totals for the whole window ---
-    precip_periods = []
-    thunderstorm_periods = []
-    vis_periods = []
-    wind_periods = []
+    rain = _what_falls(day, falls, periods, set().union(*mentioned))
+    if rain is None:
+        if not storm_periods:
+            return None
+        # Without precipitation text (a missing amount) the storms stand alone
+        periods = storm_periods
+        text = storm_text
+        for other_periods, other_text in joining:
+            if other_periods == periods:
+                text = ["and", text, other_text]
+        return _Condition(
+            periods,
+            _sentence(day, text, periods, for_night=True),
+            storm_icon,
+            SEVERE if certain_storm else 1,
+        )
 
-    # Only the types that some period has enough of to be mentioned: a trace of
-    # snow must not make "Rain" into "Rain and snow"
-    period_accums = [_enough_to_mention(p.amounts, limits) for p in period_precip]
-    mentioned_accums = set().union(*period_accums)
-    total_rain_accum, total_snow_accum, total_sleet_accum, total_frzrain_accum = (
-        sum(p.amounts[kind] for p in period_precip) if kind in mentioned_accums else 0.0
+    text = ["and", rain.text, rain.second] if rain.second else rain.text
+    hedged = rain.text.startswith("possible-")
+    storms_match = storm_periods == periods
+    # Thunderstorms in exactly the precipitation periods replace the precipitation
+    # text, unless they are only possible and the precipitation is likely:
+    # "possible thunderstorms" alone would hedge the rain as well
+    storms_replace = storms_match and (certain_storm or hedged)
+    if storms_replace:
+        text, hedged = storm_text, not certain_storm
+
+    # Keep a period with thunderstorms that accompany the precipitation, or they
+    # would be described in a period the precipitation isn't ("rain from afternoon
+    # until night, with thunderstorms in the morning"). Storms that replace the
+    # precipitation text are trimmed along with it.
+    periods, manner = _how_it_falls(
+        day,
+        falls,
+        min_pop,
+        periods,
+        keep=[] if storms_match else storm_periods,
+        hedged=hedged,
+        joining=joining,
+    )
+    if manner:
+        text = [manner, text]
+    for other_periods, other_text in joining:
+        if other_periods == periods:
+            text = ["and", text, other_text]
+
+    # Thunderstorms in only some of the precipitation periods are attached to it:
+    # "Rain, with possible thunderstorms starting in the afternoon." Listing both
+    # separately ("Rain throughout the day and thunderstorms in the afternoon")
+    # reads awkwardly and can get very long. Alongside them, all-day precipitation
+    # is the bare condition ("Rain, with ..."), as in half-day summaries.
+    accompanied = bool(storm_periods) and not storms_match
+    sentence = _sentence(
+        day,
+        text,
+        periods,
+        ending=manner == "tapering-off",
+        bare=accompanied,
+        for_night=not accompanied,
+    )
+    if accompanied:
+        storms = _sentence(day, storm_text, storm_periods)
+        sentence = ["accompanied-by", sentence, storms]
+    elif storm_periods and not storms_replace:
+        # In the same periods, so the time phrase isn't repeated: "Light rain in
+        # the afternoon, with possible thunderstorms."
+        sentence = ["accompanied-by", sentence, storm_text]
+    # Certain thunderstorms take the icon and are severe, also when they only
+    # accompany light rain
+    return _Condition(
+        periods,
+        sentence,
+        storm_icon or rain.icon,
+        SEVERE if certain_storm else rain.severity,
+        rain.amount,
+    )
+
+
+def _what_falls(day, falls, periods, mentioned):
+    """
+    The precipitation of the whole window: its main type and a second one, the icon
+    and the expected amount.
+
+    Parameters:
+    - falls (list): The PartPrecipitation of each part of the day.
+    - periods (list): Indices of the parts with enough of it.
+    - mentioned (set): The types some part has enough of: a trace of snow must not
+      make "Rain" into "Rain and snow".
+
+    Returns:
+    - _Precipitation | None: None when the amount is missing, or every hour with
+      precipitation has a chance of 0.
+    """
+    rain, snow, sleet, freezing_rain = (
+        sum(part.amounts[kind] for part in falls) if kind in mentioned else 0.0
         for kind in ("rain", "snow", "sleet", "freezing_rain")
     )
-    (
-        overall_max_rain_intensity,
-        overall_max_snow_intensity,
-        overall_max_ice_intensity,
-    ) = map(max, zip(*(p.rates for p in period_precip)))
-    overall_max_wind = max(p.max_wind for p in period_stats)
-    overall_max_pop = 0.0
-    # The strongest visibility text one of the hours in the fog periods has
-    overall_visibility_level = 0
-    overall_precip_types = []
+    ice = sleet + freezing_rain
+    max_pop = max(falls[idx].max_pop for idx in periods)
+    if not (max_pop > 0 and rain + snow + sleet + freezing_rain > 0):
+        return None
 
-    for i, (part, precip) in enumerate(zip(period_stats, period_precip)):
-        half = part.num_hours / 2
-        if period_accums[i]:
-            precip_periods.append(i)
-            overall_precip_types.extend(precip.types)
-            overall_max_pop = max(overall_max_pop, precip.max_pop)
-            # Thunderstorms require both precipitation and sufficient atmospheric instability
-            if precip.storm_hours >= min(half, SIGNIFICANT_THUNDERSTORM_MAX_HOURS):
-                thunderstorm_periods.append(i)
-
-        significant_hours = min(half, SIGNIFICANT_CONDITION_MAX_HOURS)
-        if part.windy_hours >= significant_hours:
-            wind_periods.append(i)
-        # Fog needs calm hours; the hours that count as foggy are already the
-        # ones without likely precipitation (see HourColumns), so rain
-        # elsewhere in the period doesn't hide it
-        if (
-            part.max_wind < WIND_THRESHOLDS["light"]
-            and part.foggy_hours >= significant_hours
-        ):
-            vis_periods.append(i)
-            overall_visibility_level = max(overall_visibility_level, part.visibility)
-
-    # --- 3b. Overall sky cover ---
-    overall_sky_level, overall_cloud_idx = _overall_sky(
-        [part.cloud_cover for part in period_stats]
+    main_type, second = dominant_precip_type(
+        rain,
+        snow,
+        sleet,
+        freezing_rain,
+        most_common([hour_type for idx in periods for hour_type in falls[idx].types]),
+        day.icon_set,
     )
-    final_cloud_text = SKY_LEVELS[overall_sky_level][0]
-
-    # --- 4. Precipitation text and icon for the whole window ---
-    most_common_overall_precip_type = (
-        most_common(overall_precip_types) if overall_precip_types else "none"
+    rain_rate, snow_rate, ice_rate = (
+        max(rates) for rates in zip(*(part.rates for part in falls))
+    )
+    text, icon = calculate_precip_text(
+        main_type,
+        "hourly",
+        rain,
+        snow,
+        ice,
+        max_pop,
+        day.icon_set,
+        isDayTime=day.is_day_time,
+        eff_rain_intensity=rain_rate,
+        eff_snow_intensity=snow_rate,
+        eff_ice_intensity=ice_rate,
     )
 
-    precip_summary_text = None
-    precip_icon = None
-    secondary_precip_condition = None
-
-    total_precip_accum = (
-        total_rain_accum + total_snow_accum + total_sleet_accum + total_frzrain_accum
-    )
-    # Combined ice accumulation (sleet + freezing rain) used for mixed/threshold checks
-    total_ice_accum = total_sleet_accum + total_frzrain_accum
-
-    if overall_max_pop > 0 and total_precip_accum >= PRECIP_SUMMARY_MIN_ACCUM_MM:
-        most_common_overall_precip_type, secondary_precip_condition = (
-            dominant_precip_type(
-                total_rain_accum,
-                total_snow_accum,
-                total_sleet_accum,
-                total_frzrain_accum,
-                most_common_overall_precip_type,
-                icon_set,
-            )
-        )
-
-        # Calculate final precipitation text and icon (all in mm)
-        precip_summary_text, precip_icon = calculate_precip_text(
-            most_common_overall_precip_type,
-            "hourly",
-            total_rain_accum,
-            total_snow_accum,
-            total_ice_accum,
-            overall_max_pop,
-            icon_set,
-            isDayTime=is_day_time,
-            eff_rain_intensity=overall_max_rain_intensity,
-            eff_snow_intensity=overall_max_snow_intensity,
-            eff_ice_intensity=overall_max_ice_intensity,
-        )
-
-    # Combine primary and secondary precipitation conditions with "and"
-    if secondary_precip_condition is not None:
-        precip_summary_text = ["and", precip_summary_text, secondary_precip_condition]
-
-    # The expected amount follows the precipitation summary as its own sentence
-    # ("Rain throughout the day. 7–16 mm of rain expected."). It replaces the
-    # snow-only "parenthetical". A "possible" summary doesn't get one, as an
-    # expected amount would contradict it.
-    # The amount covers every hour of the window, including those where
-    # precipitation is unlikely (see _window_accumulation), but only for the
-    # types that fall in the likely hours: unlikely snow must not add "12 cm
-    # of snow expected" to "Light rain overnight".
-    accumulation_sentence = None
-    if precip_summary_text is not None and overall_max_pop >= PRECIP_PROB_THRESHOLD:
-        window_totals, window_errors, ice_text = hours.expected_accumulation()
-        likely_totals = {
-            "rain": total_rain_accum,
-            "snow": total_snow_accum,
-            "ice": total_ice_accum,
-        }
-        for kind, likely_total in likely_totals.items():
+    # The expected amount follows the summary as its own sentence ("Rain throughout
+    # the day. 7–16 mm of rain expected."). A "possible" summary doesn't get one, as
+    # an expected amount would contradict it. The amount covers every hour of the
+    # window, but only for the types that fall in the likely hours: unlikely snow
+    # must not add "12 cm of snow expected" to "Light rain overnight".
+    amount = None
+    if max_pop >= PRECIP_PROB_THRESHOLD:
+        totals, errors, ice_text = day.hours.expected_accumulation()
+        for kind, likely_total in (("rain", rain), ("snow", snow), ("ice", ice)):
             if likely_total <= 0:
-                window_totals[kind] = 0.0
-        accumulation_sentence = _expected_accumulation_sentence(
-            window_totals, window_errors, ice_text, unit_system
+                totals[kind] = 0.0
+        amount = _expected_accumulation_sentence(
+            totals, errors, ice_text, day.unit_system
         )
 
-    # Flags to indicate if a condition is present at all in the forecast block
-    has_precip = bool(precip_periods) and precip_summary_text is not None
-    has_thunderstorm = bool(thunderstorm_periods)
-    has_wind = bool(wind_periods)
-    has_vis = bool(vis_periods)
+    # How much it matters against fog and wind (see CONDITIONS): least when it is
+    # only possible, severe unless it is light rain or snow without an amount worth
+    # giving
+    is_icy = any(kind in f"{text} {second}" for kind in ("sleet", "freezing-rain"))
+    if text.startswith("possible-"):
+        severity = 1
+    elif text.startswith(("very-light-", "light-")) and not is_icy and not amount:
+        severity = 3
+    else:
+        severity = SEVERE
+    return _Precipitation(text, second, icon, amount, severity)
 
-    # --- 4b. Thunderstorm text, replacing the precipitation text when they match ---
-    # (otherwise it accompanies the precipitation, see 5b)
-    thunderstorm_summary_text = None
-    thunderstorm_icon = None
-    thunderstorms_match_precip = False
-    add_possible_storms = False
 
-    if has_thunderstorm:
-        # Certain only when one of the hours is. Scoring the window's strongest
-        # value of each index together made storms no single hour forecasts.
-        if any(period_precip[i].has_certain_storm for i in thunderstorm_periods):
-            thunderstorm_summary_text = thunderstorm_icon = "thunderstorm"
-        else:
-            thunderstorm_summary_text = "possible-thunderstorm"
-        # Thunderstorms in exactly the precipitation periods replace the precipitation
-        # text, unless they are only possible and the precipitation is likely:
-        # "possible thunderstorms" alone would hedge the rain as well
-        if sorted(thunderstorm_periods) == sorted(precip_periods):
-            thunderstorms_match_precip = True
-            add_possible_storms = (
-                has_precip
-                and thunderstorm_summary_text == "possible-thunderstorm"
-                and not _is_possible_text(precip_summary_text)
-            )
-            if precip_summary_text and not add_possible_storms:
-                precip_summary_text = thunderstorm_summary_text
-                if thunderstorm_icon:
-                    precip_icon = thunderstorm_icon
+def _how_it_falls(day, falls, min_pop, periods, *, keep, hedged, joining):
+    """
+    How precipitation is spread over its periods.
 
-    # Fog, mist, haze or smoke text and icon (the Dark Sky set only has fog)
-    vis_text = vis_icon = None
-    if has_vis:
-        vis_text = VISIBILITY_TEXTS[overall_visibility_level - 1]
-        vis_icon = condition_icon(vis_text, icon_set)
-    wind_icon = (
-        condition_icon(calculate_wind_text(overall_max_wind), icon_set)
-        if has_wind
-        else None
-    )
+    Precipitation reaching every period only lasts "throughout the day" when each
+    period is wet for at least half its hours, with at most
+    PERIODS_OF_PRECIP_MAX_SPELLS spells. Otherwise one continuous spell that only
+    clips the first or last period is described without those periods, and showers
+    through the day are occasional, periods of, or intermittent precipitation. Only
+    possible precipitation isn't: "possible occasional rain" hedges twice.
 
-    # --- 5. Time phrase summary for each condition ---
-    num_periods = len(period_stats)
-    period_summary_text = functools.partial(
-        calculate_period_summary_text,
-        partial_day=partial_day,
-        vis_text=vis_text or "fog",
-    )
+    Precipitation from the start of the window that ends by weakening is "rain
+    tapering off in the afternoon" rather than "rain until evening". Not when wind
+    or fog shares its periods, which would read "rain tapering off and windy", nor
+    for possible precipitation ("possible light rain tapering off" describes
+    something that may not happen as ending).
 
-    # 5a. How the precipitation falls. Precipitation reaching every period
-    # only lasts "throughout the day" when each period is wet for at least half
-    # its hours, with at most PERIODS_OF_PRECIP_MAX_SPELLS spells. Otherwise
-    # one continuous spell that only clips the first or last period is
-    # described without those periods, and showers through the day are
-    # occasional, periods of, or intermittent precipitation.
-    precip_time_phrase = None
-    total_hours_precip = sum(precip.wet_hours for precip in period_precip)
-    # The hours that count as precipitation, as above
+    Parameters:
+    - falls (list), min_pop (float): See HourWindow.precipitation.
+    - periods (list): Indices of the periods with precipitation.
+    - keep (list): Periods that can't be left out.
+    - hedged (bool): Whether the precipitation is only possible.
+    - joining (list): The (periods, text) of wind and fog.
+
+    Returns:
+    - tuple: The periods to describe, and "occasional", "periods-of",
+      "intermittent", "tapering-off" or None.
+    """
+    hours = day.hours
     cols = hours.columns
+    # The accumulation of the wet hours that count, by hour of the window
     counts = [cols.pop[row] >= min_pop for row in range(hours.start, hours.end)]
-    wet_spells = _wet_spells(
-        [wet and count for wet, count in zip(cols.wet[hours.start : hours.end], counts)]
-    )
-    hourly_precip_accum = [
+    is_wet = map(operator.and_, counts, cols.wet[hours.start : hours.end])
+    wet_spells = _wet_spells(is_wet)
+
+    def is_persistent(idx):
+        return (
+            falls[idx].wet_hours
+            >= day.parts[idx].num_hours * PERSISTENT_PRECIP_PERIOD_FRACTION
+        )
+
+    def can_trim(idx):
+        return len(periods) > 1 and idx not in keep and not is_persistent(idx)
+
+    if len(periods) == len(day.parts) and wet_spells:
+        # Many short breaks also stop it being all-day precipitation, even
+        # when every period is half wet (rain every other hour)
+        few_spells = len(wet_spells) <= PERIODS_OF_PRECIP_MAX_SPELLS
+        if few_spells and all(map(is_persistent, periods)):
+            return periods, None
+        if len(wet_spells) > 1:
+            if hedged:
+                return periods, None
+            wet_hours = sum(part.wet_hours for part in falls)
+            if wet_hours < len(hours) * INTERMITTENT_PRECIP_MIN_FRACTION:
+                return periods, "occasional"
+            shortest = min(map(len, wet_spells))
+            if few_spells and shortest >= PERIODS_OF_PRECIP_MIN_SPELL_HOURS:
+                return periods, "periods-of"
+            return periods, "intermittent"
+        while can_trim(periods[0]):
+            periods = periods[1:]
+        while can_trim(periods[-1]):
+            periods = periods[:-1]
+
+    if (
+        hedged
+        or len(periods) == len(day.parts)
+        or periods != list(range(len(periods)))
+        or any(periods == other_periods for other_periods, _ in joining)
+    ):
+        return periods, None
+    # The spell judged is the last one starting by the end of the precipitation
+    # periods, not a later shower too light to be reported
+    part_of_hour = day.part_of_each_hour()
+    spells = [spell for spell in wet_spells if part_of_hour[spell[0]] <= periods[-1]]
+    accums = [
         accum if count else 0.0
         for accum, count in zip(cols.precip_accum[hours.start : hours.end], counts)
     ]
-    if has_precip and len(precip_periods) == num_periods and wet_spells:
+    if spells and _is_tapering_off([accums[idx] for idx in spells[-1]]):
+        return periods, "tapering-off"
+    return periods, None
 
-        def is_persistent(idx):
-            return (
-                period_precip[idx].wet_hours
-                >= period_stats[idx].num_hours * PERSISTENT_PRECIP_PERIOD_FRACTION
+
+def _sky_condition(day, level, periods):
+    """
+    The sky cover, for a window with nothing else to say: a change over the window
+    ("clearing", "X becoming Y"), otherwise periods split between two neighbouring
+    levels ("generally overcast", "partly cloudy to mostly cloudy"), otherwise the
+    overall level (see _overall_sky).
+    """
+    text = SKY_LEVELS[level][0]
+    # A period missing most of its hours is only assumed clear, so it can't show a
+    # change. Other missing hours take their period's cloud cover.
+    if not any(part.cloud_cover_missing for part in day.parts):
+        hours = day.hours
+        part_of_hour = day.part_of_each_hour()
+        cloud_covers = [
+            day.parts[part].cloud_cover if math.isnan(cover) else cover
+            for cover, part in zip(
+                hours.columns.cloud[hours.start : hours.end], part_of_hour
             )
-
-        def can_trim(idx):
-            # Keep a period with thunderstorms that accompany the precipitation,
-            # or they would be described in a period the precipitation isn't
-            # ("rain from afternoon until night, with thunderstorms in the
-            # morning"). Storms that replace the precipitation text are
-            # trimmed along with it.
-            return not is_persistent(idx) and (
-                thunderstorms_match_precip or idx not in thunderstorm_periods
-            )
-
-        # Many short breaks also stop it being all-day precipitation, even
-        # when every period is half wet (rain every other hour)
-        if len(wet_spells) > PERIODS_OF_PRECIP_MAX_SPELLS or not all(
-            is_persistent(idx) for idx in precip_periods
-        ):
-            if len(wet_spells) == 1:
-                while len(precip_periods) > 1 and can_trim(precip_periods[0]):
-                    precip_periods = precip_periods[1:]
-                while len(precip_periods) > 1 and can_trim(precip_periods[-1]):
-                    precip_periods = precip_periods[:-1]
-            elif _is_possible_text(precip_summary_text):
-                # Only possible precipitation isn't described as occasional,
-                # periods of or intermittent: "possible occasional rain" hedges
-                # twice. It stays possible precipitation for the whole window.
-                pass
-            elif total_hours_precip < len(hours) * INTERMITTENT_PRECIP_MIN_FRACTION:
-                precip_summary_text = ["occasional", precip_summary_text]
-            elif len(wet_spells) <= PERIODS_OF_PRECIP_MAX_SPELLS and all(
-                len(spell) >= PERIODS_OF_PRECIP_MIN_SPELL_HOURS for spell in wet_spells
-            ):
-                precip_summary_text = ["periods-of", precip_summary_text]
-            else:
-                precip_summary_text = ["intermittent", precip_summary_text]
-
-    # Precipitation from the start of the window that ends by weakening is
-    # "rain tapering off in the afternoon" rather than "rain until evening".
-    # Not when wind or fog shares its periods, which would read "rain tapering
-    # off and windy", nor for possible precipitation ("possible light rain
-    # tapering off" describes something that may not happen as ending). The
-    # spell judged is the last one starting by the end of the precipitation
-    # periods, not a later shower too light to be reported.
-    ending_spell = None
-    if has_precip and not _is_possible_text(precip_summary_text):
-        ending_spell = next(
-            (
-                spell
-                for spell in reversed(wet_spells)
-                if hour_period_idx[spell[0]] <= precip_periods[-1]
-            ),
-            None,
-        )
-    if (
-        ending_spell is not None
-        and precip_periods == list(range(len(precip_periods)))
-        and precip_periods[-1] < num_periods - 1
-        and precip_periods not in (wind_periods, vis_periods)
-        and _is_tapering_off(ending_spell, hourly_precip_accum)
-    ):
-        precip_summary_text = ["tapering-off", precip_summary_text]
-        precip_time_phrase = ["during", all_period_names[precip_periods[-1]]]
-
-    # Precipitation lasting a whole night half-day is "throughout the night".
-    # The window has to reach the overnight period: a slice of the evening
-    # alone (e.g. the rest of tonight from 11pm) is not the whole night.
-    night_half_day = (
-        half_day
-        and all_period_names[-1].endswith("night")
-        and all(name.endswith(("evening", "night")) for name in all_period_names)
-    )
-
-    # 5b. Thunderstorms in only some of the precipitation periods are attached
-    # to the precipitation: "Rain, with possible thunderstorms starting in the
-    # afternoon." Listing both separately ("Rain throughout the day and
-    # thunderstorms in the afternoon") reads awkwardly and can get very long.
-    storms_accompany_precip = (
-        has_precip and has_thunderstorm and not thunderstorms_match_precip
-    )
-
-    precip_only_summary = None
-    thunderstorm_only_summary = None
-    wind_only_summary = None
-    vis_only_summary = None
-    # Track which conditions have been "subsumed" by the precipitation summary
-    combined_vis_flag = False
-    combined_wind_flag = False
-
-    if has_precip:
-        # Alongside thunderstorms, all-day precipitation is the bare condition
-        # ("Rain, with ..."), as in half-day summaries
-        bare_all_day_precip = half_day or (
-            storms_accompany_precip and len(precip_periods) == num_periods
-        )
-        (
-            precip_only_summary,
-            combined_wind_flag,
-            combined_vis_flag,
-        ) = period_summary_text(
-            precip_periods,
-            precip_summary_text,
-            "precip",
-            all_period_names,
-            wind_periods,
-            vis_periods,
-            overall_max_wind,
-            icon_set,
-            bare_all_day_precip,
-            for_night=night_half_day and not storms_accompany_precip,
-            time_phrase=precip_time_phrase,
-        )
-
-    if storms_accompany_precip:
-        thunderstorm_with_precip, _, _ = period_summary_text(
-            thunderstorm_periods,
-            thunderstorm_summary_text,
-            "precip",
-            all_period_names,
-            [],
-            [],
-            overall_max_wind,
-            icon_set,
-            half_day,
-        )
-        precip_only_summary = [
-            "accompanied-by",
-            precip_only_summary,
-            thunderstorm_with_precip,
         ]
-        # Definite thunderstorms take the icon; possible ones keep the
-        # precipitation icon
-        if thunderstorm_summary_text == "thunderstorm" and thunderstorm_icon:
-            precip_icon = thunderstorm_icon
-    elif add_possible_storms:
-        # In the same periods, so the time phrase isn't repeated: "Light rain in
-        # the afternoon, with possible thunderstorms."
-        precip_only_summary = [
-            "accompanied-by",
-            precip_only_summary,
-            thunderstorm_summary_text,
-        ]
-    elif has_thunderstorm and not has_precip:
-        # Without a precipitation summary the thunderstorms stand on their own
-        (
-            thunderstorm_only_summary,
-            combined_wind_flag,
-            combined_vis_flag,
-        ) = period_summary_text(
-            thunderstorm_periods,
-            thunderstorm_summary_text,
-            "precip",  # Use precip type since thunderstorms have same priority
-            all_period_names,
-            wind_periods,
-            vis_periods,
-            overall_max_wind,
-            icon_set,
-            half_day,
-            for_night=night_half_day,
+        levels = [sky_level(part.cloud_cover) for part in day.parts]
+        text, periods = (
+            _cloud_transition(cloud_covers, part_of_hour)
+            or _cloud_range(levels, cloud_covers)
+            or (text, periods)
         )
+    icon = calculate_sky_icon(level, day.is_day_time, day.icon_set)
+    return _Condition(periods, _sentence(day, text, periods), icon, 0)
 
-    if has_wind:
-        wind_only_summary, _, _ = period_summary_text(
-            wind_periods,
-            calculate_wind_text(overall_max_wind),
-            "wind",
-            all_period_names,
-            [],
-            [],
-            overall_max_wind,
-            icon_set,
-            half_day,
-            overall_cloud_text=final_cloud_text,
-            overall_cloud_idx=overall_cloud_idx,
-        )
 
-    if has_vis:
-        vis_only_summary, _, _ = period_summary_text(
-            vis_periods,
-            vis_text,
-            "vis",
-            all_period_names,
-            [],
-            [],
-            overall_max_wind,
-            icon_set,
-            half_day,
-        )
+def _most_serious(conditions, num_periods):
+    """
+    The two conditions that matter most (the earlier one on a tie), or all three
+    when each is severe: picking the earliest left out snow or "very windy" after a
+    breezy morning and a misty afternoon. They stay in order: all-day conditions
+    first, then the earliest start.
+    """
+    conditions.sort(key=lambda c: (len(c.periods) < num_periods, c.periods[0]))
+    num_severe = sum(c.severity == SEVERE for c in conditions)
+    kept = sorted(conditions, key=lambda c: -c.severity)[: max(2, num_severe)]
+    return [condition for condition in conditions if condition in kept]
 
-    # --- 6. Keep the top 2 conditions and join them ---
-    # Priority order (lower number = higher priority):
-    # 0: Precipitation and Thunderstorms (same priority)
-    # 1: Visibility (Fog)
-    # 2: Wind
-    # 3: Cloud (fallback)
-    candidate_summaries = []
 
-    if precip_only_summary:
-        candidate_summaries.append(
-            {
-                "priority": 0,
-                # Certain thunderstorms are severe, also when they only accompany
-                # light rain
-                "severity": SEVERE
-                if thunderstorm_summary_text == "thunderstorm"
-                else _precipitation_severity(
-                    precip_summary_text, accumulation_sentence is not None
-                ),
-                "all_day": len(precip_periods) == num_periods,
-                "start_idx": precip_periods[0],
-                "text": precip_only_summary,
-                "icon": precip_icon,
-                "accumulation": accumulation_sentence,
-            }
-        )
-
-    if thunderstorm_only_summary:
-        candidate_summaries.append(
-            {
-                "priority": 0,
-                "severity": _precipitation_severity(thunderstorm_summary_text, False),
-                "all_day": len(thunderstorm_periods) == num_periods,
-                "start_idx": thunderstorm_periods[0],
-                "text": thunderstorm_only_summary,
-                "icon": thunderstorm_icon,
-            }
-        )
-
-    # Fog, unless already covered by the precipitation summary
-    if has_vis and not combined_vis_flag:
-        candidate_summaries.append(
-            {
-                "priority": 1,
-                "severity": CONDITIONS[vis_text].severity,
-                "all_day": len(vis_periods) == num_periods,
-                "start_idx": vis_periods[0],
-                "text": vis_only_summary,
-                "icon": vis_icon,
-            }
-        )
-
-    # Wind, unless already covered by the precipitation summary
-    if has_wind and not combined_wind_flag:
-        candidate_summaries.append(
-            {
-                "priority": 2,
-                "severity": CONDITIONS[calculate_wind_text(overall_max_wind)].severity,
-                "all_day": len(wind_periods) == num_periods,
-                "start_idx": wind_periods[0],
-                "text": wind_only_summary,
-                "icon": wind_icon,
-            }
-        )
-
-    # Cloud cover as a fallback if no other condition is present. Wind and fog
-    # would be candidates themselves, so there is nothing to combine it with.
-    if not candidate_summaries:
-        cloud_text = final_cloud_text
-        cloud_idx = overall_cloud_idx
-        # A change over the window ("clearing", "X becoming Y"), otherwise
-        # periods split between two neighbouring levels ("generally overcast",
-        # "partly cloudy to mostly cloudy") throughout the window
-        # Missing hours take their period's cloud cover. A period missing most
-        # of its hours is only assumed clear, so it can't show a change.
-        cloud_transition = None
-        cloud_range = None
-        if not any(part.cloud_cover_missing for part in period_stats):
-            filled_cloud_covers = [
-                period_stats[hour_period_idx[i]].cloud_cover
-                if math.isnan(cover)
-                else cover
-                for i, cover in enumerate(hours.columns.cloud[hours.start : hours.end])
-            ]
-            cloud_transition = _cloud_transition(filled_cloud_covers, hour_period_idx)
-            if cloud_transition is None:
-                cloud_range = _cloud_range(
-                    [sky_level(part.cloud_cover) for part in period_stats],
-                    filled_cloud_covers,
-                )
-        if cloud_transition is not None:
-            cloud_text, cloud_idx = cloud_transition
-        elif cloud_range is not None:
-            cloud_text = cloud_range
-            cloud_idx = list(range(num_periods))
-
-        cloud_full_summary, _, _ = period_summary_text(
-            cloud_idx,
-            cloud_text,
-            "cloud",
-            all_period_names,
-            wind_periods,
-            vis_periods,
-            overall_max_wind,
-            icon_set,
-            half_day,
-        )
-        candidate_summaries.append(
-            {
-                "priority": 3,
-                "severity": 0,
-                "all_day": len(cloud_idx) == num_periods,
-                "start_idx": 0,  # Cloud is always "present" from the start of the forecast
-                "text": cloud_full_summary,
-                "icon": calculate_sky_icon(overall_sky_level, is_day_time, icon_set),
-            }
-        )
-
-    # Sort candidates: all-day conditions first, then the earliest start, then priority
-    candidate_summaries.sort(
-        key=lambda x: (not x["all_day"], x["start_idx"], x["priority"])
-    )
-
-    # Keep the two that matter most (the earlier one on a tie), or all three when
-    # each is severe: picking the earliest left out snow or "very windy" after a
-    # breezy morning and a misty afternoon. They stay in time order, and the icon
-    # comes from the first one that has an icon.
-    num_severe = sum(c["severity"] == SEVERE for c in candidate_summaries)
-    kept_summaries = sorted(candidate_summaries, key=lambda c: -c["severity"])
-    kept_summaries = kept_summaries[: max(2, num_severe)]
-    selected_summaries = [c for c in candidate_summaries if c in kept_summaries]
-    current_c_icon = next(
-        (summary["icon"] for summary in selected_summaries if summary["icon"]),
-        None,
-    )
-
-    # Each condition gets its own sentence ("Drizzle until tomorrow afternoon.
-    # Breezy from tomorrow morning until tomorrow evening."). Conditions in the
-    # same periods were already joined with "and" above ("Rain and windy until
-    # afternoon."). The expected amount follows the precipitation sentence.
+def _join_sentences(conditions):
+    """Each condition gets its own sentence ("Drizzle until tomorrow afternoon.
+    Breezy from tomorrow morning until tomorrow evening."), the precipitation
+    followed by the expected amount."""
     sentences = []
-    for summary in selected_summaries:
-        sentences.append(["sentence", summary["text"]])
-        if summary.get("accumulation") is not None:
-            sentences.append(["sentence", summary["accumulation"]])
-
-    final_constructed_summary = sentences[-1]
-    for sentence in reversed(sentences[:-1]):
-        final_constructed_summary = [
-            "multiple-sentences",
-            sentence,
-            final_constructed_summary,
-        ]
-
-    # Possible precipitation has no icon in the Dark Sky set. Before falling
-    # back to the cloud cover, use the icon of fog/haze/smoke or wind in the
-    # window, even when it was joined into the precipitation text ("possible
-    # light rain and haze") or wasn't one of the two summaries shown: a hazy
-    # day with possible showers shouldn't get a partly-cloudy icon.
-    if current_c_icon is None:
-        current_c_icon = vis_icon or wind_icon
-    if current_c_icon is None:
-        current_c_icon = calculate_sky_icon(
-            sky_level(
-                _sequential_sum(part.cloud_cover for part in period_stats) / num_periods
-            ),
-            is_day_time,
-            icon_set,
-        )
-
-    return current_c_icon, final_constructed_summary
+    for condition in conditions:
+        sentences.append(["sentence", condition.sentence])
+        if condition.amount:
+            sentences.append(["sentence", condition.amount])
+    joined = sentences.pop()
+    while sentences:
+        joined = ["multiple-sentences", sentences.pop(), joined]
+    return joined
