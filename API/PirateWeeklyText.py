@@ -11,10 +11,14 @@ from API.constants.text_const import (
     DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM,
     DEFAULT_POP,
+    PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
+    SNOW_INTENSITY_THRESHOLDS,
 )
 from API.PirateDailyText import get_zone
 from API.PirateTextHelper import (
+    INTENSITY_LEVELS,
+    PRECIP_LEVEL_TEXT,
     PRECIPITATION_ICONS,
     calculate_precip_text,
     calculate_thunderstorm_text,
@@ -34,6 +38,39 @@ MIN_CONDITION_DAYS = 2
 # calculate_wind_text choose them
 VISIBILITY_TEXTS = ("fog", "smoke", "mist", "haze")
 WIND_TEXTS = ("heavy-wind", "medium-wind", "light-wind")
+# Summary text keys that state precipitation (strongest intensity first), and the
+# hedged ones
+PRECIPITATION_TEXTS = (
+    *(
+        f"{level}-{text}"
+        for level in reversed(INTENSITY_LEVELS)
+        for text in ("precipitation", *(text for text, _ in PRECIP_LEVEL_TEXT.values()))
+    ),
+    "mixed-precipitation",
+    "thunderstorm",
+)
+POSSIBLE_PRECIPITATION_TEXTS = {f"possible-{text}" for text in PRECIPITATION_TEXTS}
+# The ones that can be a trace, unlike stronger, icy or thundery precipitation
+LIGHT_PRECIPITATION_TEXTS = {
+    f"{level}-{text}"
+    for level in INTENSITY_LEVELS[:2]
+    for text in ("precipitation", "rain", "snow")
+}
+# The Dark Sky and Pirate icon of each precipitation text
+PRECIPITATION_TEXT_ICONS = {
+    "mixed-precipitation": (PRECIP_TYPES["mixed"], PRECIP_TYPES["mixed"]),
+    "thunderstorm": ("thunderstorm", "thunderstorm"),
+    **{
+        f"{level}-{text}": (type_icon, level_icon or type_icon)
+        for precip_type, (text, level_icons) in PRECIP_LEVEL_TEXT.items()
+        for type_icon in (
+            PRECIP_TYPES["sleet"]
+            if precip_type == PRECIP_TYPES["ice"]
+            else precip_type,
+        )
+        for level, level_icon in zip(INTENSITY_LEVELS, level_icons, strict=True)
+    },
+}
 PIRATE_CONDITION_ICONS = {
     "fog": "fog",
     "smoke": "smoke",
@@ -130,6 +167,95 @@ def _text_keys(text):
     return set()
 
 
+def _first_precipitation_text(text):
+    """The first certain precipitation in a summary's text tree, its main type, or
+    None. The expected amount ("1-3 cm of snow") names a type without its intensity."""
+    if isinstance(text, str):
+        return text if text in PRECIPITATION_TEXTS else None
+    if not isinstance(text, list) or text[0] == "of-expected":
+        return None
+    return next(filter(None, map(_first_precipitation_text, text)), None)
+
+
+def _reaches_daily_accumulation(day):
+    """Whether a day (SI units) is likely to reach the daily accumulation thresholds."""
+    return day["precipProbability"] >= PRECIP_PROB_THRESHOLD and (
+        (
+            day["precipType"] == PRECIP_TYPES["snow"]
+            and day["snowAccumulation"] >= DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM
+        )
+        or (
+            day["precipType"] == PRECIP_TYPES["rain"]
+            and day["liquidAccumulation"] >= DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM
+        )
+        or (
+            day["precipType"] in (PRECIP_TYPES["sleet"], PRECIP_TYPES["ice"])
+            and day["iceAccumulation"] >= DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM
+        )
+    )
+
+
+def _precipitation_days(week_days):
+    """
+    The days the week's precipitation is on, and whether any of it is certain.
+
+    The days' own summaries decide, so the week doesn't name a day whose summary
+    is dry or leave out one that states precipitation. Their 6am-6am window puts
+    rain before 6am on the day before, unlike the midnight totals, and their icon
+    can be the wind's or the fog's. A day that only says "possible" also has to
+    reach the daily accumulation thresholds. If no summary mentions precipitation
+    the totals decide alone, but only as possible precipitation.
+
+    Parameters:
+    - week_days (arr): Entries of the week ([index, day name, day]).
+
+    Returns:
+    - tuple: (entries of the days with precipitation, whether any is certain)
+    """
+    days = []
+    any_certain = False
+    for entry in week_days:
+        day = entry[2]
+        keys = _text_keys(day.get("summaryText"))
+        # "Possible flurries and rain" is only possible, though its second type
+        # isn't hedged; "light rain, with possible thunderstorms" is certain, as is
+        # any day with certain thunderstorms
+        is_hedged = "thunderstorm" not in keys and bool(
+            keys & POSSIBLE_PRECIPITATION_TEXTS - {"possible-thunderstorm"}
+        )
+        if keys:
+            is_certain = bool(keys.intersection(PRECIPITATION_TEXTS)) and not is_hedged
+            is_possible = bool(keys & POSSIBLE_PRECIPITATION_TEXTS)
+        else:  # The day's text generation failed
+            is_certain = day["icon"] in PRECIPITATION_ICONS
+            is_possible = True
+        if is_certain or (is_possible and _reaches_daily_accumulation(day)):
+            days.append(entry)
+            any_certain = any_certain or is_certain or not keys
+    return days or [
+        entry for entry in week_days if _reaches_daily_accumulation(entry[2])
+    ], any_certain
+
+
+def _is_trace_day(day):
+    """Whether a day has too little precipitation to replace a dry week's notable
+    condition: no precipitation icon, under the daily accumulation, and a summary
+    that states at most light rain or snow."""
+    is_mixed_day = day["precipType"] == PRECIP_TYPES["mixed"] and (
+        day["liquidAccumulation"]
+        + day["snowAccumulation"] / 10
+        + day["iceAccumulation"]
+        >= DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM
+    )
+    stated = _text_keys(day.get("summaryText")).intersection(PRECIPITATION_TEXTS)
+    return not (
+        day["icon"] in PRECIPITATION_ICONS
+        or _reaches_daily_accumulation(day)
+        or is_mixed_day
+        or stated - LIGHT_PRECIPITATION_TEXTS
+    )
+
+
 def _dry_week_condition(week_days, icon):
     """
     Describes the most notable condition of a week without precipitation.
@@ -190,6 +316,61 @@ def _dry_week_condition(week_days, icon):
     return summary, "fog" if best["text"] in VISIBILITY_TEXTS else "wind"
 
 
+def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
+    """
+    The precipitation words and icon for the week's precipitation days.
+
+    Parameters:
+    - precipitationDays (arr): Entries of the days with precipitation.
+    - accums (tuple): Total rain, snow and ice accumulation of the days in mm.
+    - max_pop (float): Their highest probability of precipitation.
+    - intensities (tuple): Their maximum rain, snow and ice intensity in mm/h.
+    - icon (str): Which icon set to use - Dark Sky or Pirate Weather
+
+    Returns:
+    - tuple: (text, icon), the icon None for only possible precipitation.
+    """
+    precip_type = _combined_precip_type(precipitationDays)
+    # If the types are not the same then use the mixed precipitation text and icon (as is how Dark Sky did it)
+    if precip_type == "mixed-precipitation":
+        if max_pop < PRECIP_PROB_THRESHOLD:
+            return "possible-mixed-precipitation", None
+        return "mixed-precipitation", "mixed"
+
+    text, c_icon = calculate_precip_text(
+        precip_type,
+        "week",
+        *accums,
+        max_pop,
+        icon,
+        "both",
+        eff_rain_intensity=intensities[0],
+        eff_snow_intensity=intensities[1],
+        eff_ice_intensity=intensities[2],
+    )
+    # Precipitation before 6am is in the day before's summary but not in its
+    # midnight totals, and a day can miss the rate of the week's type: take the
+    # words from the summaries then
+    rate_key = {
+        PRECIP_TYPES["rain"]: "rainIntensityMax",
+        PRECIP_TYPES["snow"]: "snowIntensityMax",
+        PRECIP_TYPES["sleet"]: "iceIntensityMax",
+        PRECIP_TYPES["ice"]: "iceIntensityMax",
+    }.get(precip_type)
+    if text is None or any(
+        np.isnan(day[2].get(rate_key, 0)) for day in precipitationDays
+    ):
+        texts = [
+            _first_precipitation_text(day[2].get("summaryText"))
+            for day in precipitationDays
+        ]
+        stated = min(filter(None, texts), key=PRECIPITATION_TEXTS.index, default=None)
+        if stated is not None:
+            icons = PRECIPITATION_TEXT_ICONS.get(stated, ("rain", "precipitation"))
+            return stated, icons[icon == "pirate"]
+    return text, c_icon
+
+
 def calculate_summary_text(
     precipitation,
     rain_accum,
@@ -223,7 +404,7 @@ def calculate_summary_text(
     - c_icon (str): The icon representing the conditions for the week.
     """
 
-    wIcon = c_icon = thuText = None
+    thuText = None
     maxCape = MISSING_DATA
     minLi = None
     maxCin = None
@@ -288,25 +469,13 @@ def calculate_summary_text(
         if day[2]["icon"] == "thunderstorm":
             numThunderstormDays += 1
 
-    wIcon = _combined_precip_type(precipitation)
-
-    # If the icon is not mixed precipitation change it to translations format
-    if wIcon != "mixed-precipitation":
-        wIcon, c_icon = calculate_precip_text(
-            wIcon,
-            "week",
-            rain_accum,
-            snow_accum,
-            ice_accum,
-            max_pop,
-            icon,
-            "both",
-            eff_rain_intensity=max_rain_intensity,
-            eff_snow_intensity=max_snow_intensity,
-            eff_ice_intensity=max_ice_intensity,
-        )
-    else:
-        c_icon = "mixed"
+    wIcon, c_icon = _week_precip_text(
+        precipitation,
+        (rain_accum, snow_accum, ice_accum),
+        max_pop,
+        (max_rain_intensity, max_snow_intensity, max_ice_intensity),
+        icon,
+    )
 
     # If there are any days with thunderstorms occurring then calculate the text
     if numThunderstormDays > 0:
@@ -396,26 +565,14 @@ def calculate_precip_summary(
         if condition is not None:
             precipSummary, c_icon = condition
     elif len(precipitationDays) == 1:
-        # If one day has any precipitation then set the icon to the precipitation type and use the medium precipitation text in the precipitation summary
-        text, c_icon = calculate_precip_text(
-            precipitationDays[0][2]["precipType"],
-            "week",
-            rain_accum,
-            snow_accum,
-            ice_accum,
+        text, c_icon = _week_precip_text(
+            precipitationDays,
+            (rain_accum, snow_accum, ice_accum),
             max_pop,
+            (max_rain_intensity, max_snow_intensity, max_ice_intensity),
             icon,
-            "both",
-            isDayTime=True,
-            eff_rain_intensity=max_rain_intensity,
-            eff_snow_intensity=max_snow_intensity,
-            eff_ice_intensity=max_ice_intensity,
         )
-        precipSummary = [
-            "during",
-            text,
-            precipitationDays[0][1],
-        ]
+        precipSummary = ["during", text, precipitationDays[0][1]]
     elif 1 < len(precipitationDays) < 8:
         # If between 1 and 8 days have precipitation call the function to calculate the summary text using the precipitation array.
         wIcon, wSummary, wWeekend, c_icon = calculate_summary_text(
@@ -436,32 +593,15 @@ def calculate_precip_summary(
         else:
             precipSummary = [wSummary, wIcon]
     elif len(precipitationDays) == 8:
-        week_precip_type = _combined_precip_type(precipitationDays)
-        if week_precip_type != "mixed-precipitation":
-            # If all days have precipitation then if they all have the same type then use that icon
-            text, c_icon = calculate_precip_text(
-                week_precip_type,
-                "week",
-                rain_accum,
-                snow_accum,
-                ice_accum,
-                max_pop,
-                icon,
-                "both",
-                isDayTime=True,
-                eff_rain_intensity=max_rain_intensity,
-                eff_snow_intensity=max_snow_intensity,
-                eff_ice_intensity=max_ice_intensity,
-            )
-            # Since precipitation is occuring everyday use the for week text instead of through
-            precipSummary = [
-                "for-week",
-                text,
-            ]
-        else:
-            # If the types are not the same then set the icon to mixed and use the mixed precipitation text (as is how Dark Sky did it)
-            c_icon = "mixed"
-            precipSummary = ["for-week", "mixed-precipitation"]
+        text, c_icon = _week_precip_text(
+            precipitationDays,
+            (rain_accum, snow_accum, ice_accum),
+            max_pop,
+            (max_rain_intensity, max_snow_intensity, max_ice_intensity),
+            icon,
+        )
+        # Since precipitation is occuring everyday use the for week text instead of through
+        precipSummary = ["for-week", text]
 
     return precipSummary, c_icon
 
@@ -565,15 +705,12 @@ def calculate_weekly_text(
     # Variables to use in calculating the weekly summary
     c_icon = None
     c_text = None
-    precipitation = False
-    precipitationDays = []
     precipSummary = ""
     highTemp = []
     lowTemp = []
     icons = []
     week_days = []
     tempSummary = ""
-    max_pop = max_rain_intensity = max_snow_intensity = max_ice_intensity = 0
     zone = get_zone(timeZone)
 
     # Loop through the week array
@@ -603,48 +740,6 @@ def calculate_weekly_text(
 
         week_days.append([idx, weekday, day])
 
-        # A day has precipitation if its daily summary chose a precipitation
-        # icon, or if it reaches the daily accumulation thresholds. The daily
-        # summary uses lower, per-period thresholds, so without the icon check a
-        # day showing rain (e.g. 0.8 mm) could be left out of the week.
-        # Data is already in SI units (mm for accumulation, mm/h for intensity)
-        is_likely = day["precipProbability"] >= PRECIP_PROB_THRESHOLD or np.isnan(
-            day["precipProbability"]
-        )
-        if day["icon"] in PRECIPITATION_ICONS or (
-            is_likely
-            and (
-                (
-                    day["precipType"] == PRECIP_TYPES["snow"]
-                    and day["snowAccumulation"] >= DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM
-                )
-                or (
-                    day["precipType"] == PRECIP_TYPES["rain"]
-                    and day["liquidAccumulation"]
-                    >= DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM
-                )
-                or (
-                    day["precipType"] in (PRECIP_TYPES["sleet"], PRECIP_TYPES["ice"])
-                    and day["iceAccumulation"] >= DAILY_PRECIP_ACCUM_ICON_THRESHOLD_MM
-                )
-            )
-        ):
-            # Sets that there has been precipitation during the week
-            precipitation = True
-            precipitationDays.append([idx, weekday, day])
-            max_pop = max(max_pop, day["precipProbability"])
-            if max_rain_intensity == 0 or (
-                day.get("rainIntensityMax", day.get("liquidIntensityMax", 0))
-                > max_rain_intensity
-            ):
-                max_rain_intensity = day.get(
-                    "rainIntensityMax", day.get("liquidIntensityMax", 0)
-                )
-            if max_snow_intensity == 0 or day["snowIntensityMax"] > max_snow_intensity:
-                max_snow_intensity = day["snowIntensityMax"]
-            if max_ice_intensity == 0 or day["iceIntensityMax"] > max_ice_intensity:
-                max_ice_intensity = day["iceIntensityMax"]
-
         # Determine the highest temperature of the week and record the index in the array, the day it occured on, and the temperature (in Celsius)
         if not highTemp or day["temperatureHigh"] > highTemp[2]:
             highTemp = [idx, weekday, day["temperatureHigh"]]
@@ -653,17 +748,33 @@ def calculate_weekly_text(
         if not lowTemp or day["temperatureHigh"] < lowTemp[2]:
             lowTemp = [idx, weekday, day["temperatureHigh"]]
 
+    precipitationDays, any_certain = _precipitation_days(week_days)
+    # "Windy throughout the week" rather than "Drizzle on Sunday"
+    if (
+        all(_is_trace_day(day) for day in weekArr)
+        and _dry_week_condition(week_days, icon) is not None
+    ):
+        precipitationDays = []
+
+    def precipitation_peak(key, unknown=0):
+        """The highest value over the precipitation days, ignoring missing ones, or
+        ``unknown`` when every day's is missing."""
+        values = [day[2].get(key, 0) for day in precipitationDays]
+        return max((value for value in values if not np.isnan(value)), default=unknown)
+
     precipSummary, c_icon = calculate_precip_summary(
-        precipitation,
+        bool(precipitationDays),
         precipitationDays,
         icons,
         sum(day[2]["liquidAccumulation"] for day in precipitationDays),
         sum(day[2]["snowAccumulation"] for day in precipitationDays),
         sum(day[2]["iceAccumulation"] for day in precipitationDays),
-        max_pop,
-        max_rain_intensity,
-        max_snow_intensity,
-        max_ice_intensity,
+        # Only possible on every day, so only possible for the week
+        precipitation_peak("precipProbability") if any_certain else 0,
+        # Without any rate plain "rain" or "snow", neither light nor heavy
+        precipitation_peak("rainIntensityMax", PRECIP_INTENSITY_THRESHOLDS["mid"]),
+        precipitation_peak("snowIntensityMax", SNOW_INTENSITY_THRESHOLDS["mid"]),
+        precipitation_peak("iceIntensityMax", PRECIP_INTENSITY_THRESHOLDS["mid"]),
         icon,
         week_days,
     )

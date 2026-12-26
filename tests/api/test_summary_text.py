@@ -2,7 +2,7 @@
 
 import datetime
 import math
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -655,6 +655,248 @@ def test_dry_week_mentions_notable_conditions(conditions, expected):
     text, _ = calculate_weekly_text(_dry_week(conditions), "UTC")
 
     assert text[1] == expected
+
+
+RAINY_DAY = {
+    "precipType": "rain",
+    "precipProbability": 0.8,
+    "liquidAccumulation": 5.0,
+    "rainIntensityMax": 1.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("days", "expected", "expected_icon"),
+    [
+        # Rain at 01:00-05:00 on Monday is "overnight" in Sunday's summary, but in
+        # Monday's midnight-to-midnight totals. Sunday's icon is the wind's.
+        pytest.param(
+            {
+                2: {
+                    "icon": "wind",
+                    "summaryText": [
+                        "multiple-sentences",
+                        ["for-day", "light-wind"],
+                        ["during", "light-rain", "night"],
+                    ],
+                },
+                3: {**RAINY_DAY, "summaryText": ["for-day", "clear"]},
+                5: {
+                    **RAINY_DAY,
+                    "icon": "rain",
+                    "summaryText": ["for-day", "light-rain"],
+                },
+            },
+            ["during", "light-rain", ["and", "sunday", "wednesday"]],
+            "rain",
+            id="overnight-rain-stays-on-its-day",
+        ),
+        # The only rain falls outside its day's totals, so the words come from the
+        # summary.
+        pytest.param(
+            {2: {"icon": "rain", "summaryText": ["during", "heavy-rain", "night"]}},
+            ["during", "heavy-rain", "sunday"],
+            "rain",
+            id="words-from-the-summary",
+        ),
+        pytest.param(
+            {
+                day: {
+                    **RAINY_DAY,
+                    "summaryText": ["for-day", ["and", "possible-light-rain", "fog"]],
+                }
+                for day in (2, 5)
+            },
+            ["during", "possible-light-rain", ["and", "sunday", "wednesday"]],
+            "clear-day",
+            id="only-possible",
+        ),
+        # The expected amount and the second type don't set the words
+        pytest.param(
+            {
+                2: {
+                    "icon": "snow",
+                    "summaryText": [
+                        "multiple-sentences",
+                        ["during", ["and", "light-snow", "medium-rain"], "night"],
+                        ["of-expected", ["centimeters", 2], "medium-snow"],
+                    ],
+                }
+            },
+            ["during", "light-snow", "sunday"],
+            "snow",
+            id="words-from-the-main-type",
+        ),
+        # With a windy day's icon, the week's still matches its words
+        pytest.param(
+            {2: {"icon": "wind", "summaryText": ["during", "heavy-snow", "night"]}},
+            ["during", "heavy-snow", "sunday"],
+            "snow",
+            id="icon-from-the-words",
+        ),
+        # A missing rate is not a weak one: the summary's word, or neither
+        # light nor heavy without a summary
+        pytest.param(
+            {
+                2: {
+                    **RAINY_DAY,
+                    "icon": "rain",
+                    "rainIntensityMax": math.nan,
+                    "summaryText": ["for-day", "heavy-rain"],
+                }
+            },
+            ["during", "heavy-rain", "sunday"],
+            "rain",
+            id="missing-rate",
+        ),
+        pytest.param(
+            {
+                2: {
+                    **RAINY_DAY,
+                    "icon": "rain",
+                    "rainIntensityMax": math.nan,
+                    "summaryText": None,
+                }
+            },
+            ["during", "medium-rain", "sunday"],
+            "rain",
+            id="missing-rate-and-summary",
+        ),
+        # A missing ice rate doesn't matter to a week of rain: the other day's
+        # rate still counts, though that day has no summary
+        pytest.param(
+            {
+                2: {
+                    **RAINY_DAY,
+                    "icon": "rain",
+                    "iceIntensityMax": math.nan,
+                    "summaryText": ["for-day", "light-rain"],
+                },
+                5: {
+                    **RAINY_DAY,
+                    "icon": "rain",
+                    "rainIntensityMax": 12.0,
+                    "summaryText": None,
+                },
+            },
+            ["during", "heavy-rain", ["and", "sunday", "wednesday"]],
+            "rain",
+            id="missing-rate-of-another-type",
+        ),
+        # A day whose text generation failed is judged by its icon and totals
+        pytest.param(
+            {2: {**RAINY_DAY, "icon": "rain", "summaryText": None}},
+            ["during", "light-rain", "sunday"],
+            "rain",
+            id="day-without-a-summary",
+        ),
+        pytest.param(
+            {5: {**RAINY_DAY, "summaryText": None}},
+            ["during", "light-rain", "wednesday"],
+            "rain",
+            id="day-without-a-summary-by-its-totals",
+        ),
+        # Certain storms make the day certain, however light its rain is
+        pytest.param(
+            {
+                2: {
+                    **RAINY_DAY,
+                    "liquidAccumulation": 0.3,
+                    "summaryText": [
+                        "accompanied-by",
+                        ["for-day", "possible-light-rain"],
+                        ["during", "thunderstorm", "afternoon"],
+                    ],
+                },
+                5: {**RAINY_DAY, "icon": "rain", "summaryText": "light-rain"},
+            },
+            ["during", ANY, ["and", "sunday", "wednesday"]],
+            ANY,
+            id="possible-rain-with-certain-storms",
+        ),
+        # Totals no summary mentions are reported, but not as certain
+        pytest.param(
+            {2: {**RAINY_DAY, "summaryText": ["for-day", "clear"]}},
+            ["during", "possible-light-rain", "sunday"],
+            "clear-day",
+            id="totals-without-any-summary",
+        ),
+    ],
+)
+def test_week_names_the_days_whose_summary_has_precipitation(
+    days, expected, expected_icon
+):
+    """The week read "Light rain on Monday" above a Monday that said "Clear", left
+    out rainy days with a wind icon, and dropped the "possible" of every day.
+    """
+    week = _dry_week({})
+    for day, values in days.items():
+        week[day].update(values)
+
+    text, icon = calculate_weekly_text(week, "UTC")
+
+    assert text[1] == expected
+    assert icon == expected_icon
+
+
+@pytest.mark.parametrize(
+    ("rain_day", "expected"),
+    [
+        pytest.param({"liquidAccumulation": 0.9}, None, id="trace"),
+        pytest.param(
+            {"liquidAccumulation": 1.0}, "very-light-rain", id="daily-accumulation"
+        ),
+        # A day of rain, snow and ice, each under its own limit
+        pytest.param(
+            {
+                "precipType": "mixed",
+                "liquidAccumulation": 0.6,
+                "snowAccumulation": 3.0,
+                "iceAccumulation": 0.3,
+            },
+            "mixed-precipitation",
+            id="mixed-day",
+        ),
+        # Little of it is enough to matter
+        pytest.param(
+            {
+                "precipType": "ice",
+                "liquidAccumulation": 0.0,
+                "iceAccumulation": 0.9,
+                "iceIntensityMax": 0.5,
+                "summaryText": ["during", "light-freezing-rain", "evening"],
+            },
+            "light-freezing-rain",
+            id="freezing-rain",
+        ),
+    ],
+)
+def test_trace_of_rain_does_not_replace_a_windy_week(rain_day, expected):
+    """A day's summary mentions drizzle from 0.2 mm, which must not turn "Windy
+    throughout the week" into "Drizzle on Sunday". More than a trace does.
+    """
+    week = _dry_week({day: ["for-day", "medium-wind"] for day in range(8)})
+    for day in week:
+        day["icon"] = "wind"
+    week[2].update(
+        {
+            "precipType": "rain",
+            "precipProbability": 0.7,
+            "rainIntensityMax": 0.3,
+            "summaryText": [
+                "multiple-sentences",
+                ["for-day", "medium-wind"],
+                ["during", "very-light-rain", "evening"],
+            ],
+            **rain_day,
+        }
+    )
+
+    assert calculate_weekly_text(week, "UTC")[0][1] == (
+        ["for-week", "medium-wind"]
+        if expected is None
+        else ["during", expected, "sunday"]
+    )
 
 
 def test_dry_week_condition_icon_follows_the_icon_set():
