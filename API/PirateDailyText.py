@@ -59,6 +59,7 @@ from API.PirateTextHelper import (
     calculate_vis_text,
     calculate_wind_text,
     condition_icon,
+    dominant_precip_type,
     estimate_snow_height,
     most_common,
     sky_level,
@@ -1422,78 +1423,16 @@ def calculate_day_text(
     total_ice_accum = total_sleet_accum + total_frzrain_accum
 
     if overall_max_pop > 0 and total_precip_accum >= PRECIP_SUMMARY_MIN_ACCUM_MM:
-        if total_snow_accum > 0 and total_rain_accum > 0 and total_ice_accum > 0:
-            precip_summary_text = "mixed-precipitation"
-            most_common_overall_precip_type = (
-                PRECIP_TYPES["sleet"] if icon_set != "pirate" else PRECIP_TYPES["mixed"]
+        most_common_overall_precip_type, secondary_precip_condition = (
+            dominant_precip_type(
+                total_rain_accum,
+                total_snow_accum,
+                total_sleet_accum,
+                total_frzrain_accum,
+                most_common_overall_precip_type,
+                icon_set,
             )
-        else:
-            # Determine dominant ice type (sleet vs freezing rain) and labels for secondary conditions
-            if total_frzrain_accum >= total_sleet_accum:
-                dominant_ice_type = PRECIP_TYPES["ice"]
-                ice_as_secondary = (
-                    "medium-freezing-rain"  # dominant ice as secondary to snow/rain
-                )
-                other_ice_as_secondary = (
-                    "medium-sleet"  # non-dominant ice alongside dominant ice
-                )
-            else:
-                dominant_ice_type = PRECIP_TYPES["sleet"]
-                ice_as_secondary = "medium-sleet"
-                other_ice_as_secondary = "medium-freezing-rain"
-
-            # Determine primary and secondary precipitation types based on accumulation
-            if total_snow_accum > 0:
-                if total_rain_accum > 0 and total_snow_accum > total_rain_accum:
-                    most_common_overall_precip_type = PRECIP_TYPES["snow"]
-                    secondary_precip_condition = "medium-rain"
-                elif total_rain_accum > 0 and total_snow_accum < total_rain_accum:
-                    most_common_overall_precip_type = PRECIP_TYPES["rain"]
-                    secondary_precip_condition = "medium-snow"
-                elif total_ice_accum > 0 and total_snow_accum > total_ice_accum:
-                    most_common_overall_precip_type = PRECIP_TYPES["snow"]
-                    secondary_precip_condition = ice_as_secondary
-                elif total_ice_accum > 0 and total_snow_accum < total_ice_accum:
-                    most_common_overall_precip_type = dominant_ice_type
-                    secondary_precip_condition = "medium-snow"
-            elif total_ice_accum > 0:
-                if total_rain_accum > 0 and total_rain_accum > total_ice_accum:
-                    most_common_overall_precip_type = PRECIP_TYPES["rain"]
-                    secondary_precip_condition = ice_as_secondary
-                elif total_rain_accum > 0 and total_rain_accum < total_ice_accum:
-                    most_common_overall_precip_type = dominant_ice_type
-                    secondary_precip_condition = "medium-rain"
-                elif total_sleet_accum > 0 and total_frzrain_accum > 0:
-                    # Both sleet and freezing rain on the same day (with or without rain);
-                    # this branch is reached when there is no rain or rain == total_ice_accum
-                    most_common_overall_precip_type = dominant_ice_type
-                    secondary_precip_condition = other_ice_as_secondary
-
-            # Re-evaluate primary precipType if calculated type has zero accumulation
-            if (
-                total_snow_accum == 0
-                and most_common_overall_precip_type == PRECIP_TYPES["snow"]
-            ):
-                if total_rain_accum > 0:
-                    most_common_overall_precip_type = PRECIP_TYPES["rain"]
-                elif total_ice_accum > 0:
-                    most_common_overall_precip_type = dominant_ice_type
-            elif (
-                total_rain_accum == 0
-                and most_common_overall_precip_type == PRECIP_TYPES["rain"]
-            ):
-                if total_snow_accum > 0:
-                    most_common_overall_precip_type = PRECIP_TYPES["snow"]
-                elif total_ice_accum > 0:
-                    most_common_overall_precip_type = dominant_ice_type
-            elif total_ice_accum == 0 and most_common_overall_precip_type in (
-                PRECIP_TYPES["sleet"],
-                PRECIP_TYPES["ice"],
-            ):
-                if total_snow_accum > 0:
-                    most_common_overall_precip_type = PRECIP_TYPES["snow"]
-                elif total_rain_accum > 0:
-                    most_common_overall_precip_type = PRECIP_TYPES["rain"]
+        )
 
         # Calculate final precipitation text and icon (all in mm)
         precip_summary_text, precip_icon = calculate_precip_text(
@@ -1509,13 +1448,6 @@ def calculate_day_text(
             eff_snow_intensity=overall_max_snow_intensity,
             eff_ice_intensity=overall_max_ice_intensity,
         )
-
-    # Correct "medium-none" secondary condition to "medium-precipitation"
-    if secondary_precip_condition == "medium-none":
-        secondary_precip_condition = "medium-precipitation"
-    # Correct medium-ice secondary condition to "medium-freezing-rain"
-    if secondary_precip_condition == "medium-ice":
-        secondary_precip_condition = "medium-freezing-rain"
 
     # Combine primary and secondary precipitation conditions with "and"
     if secondary_precip_condition is not None:
