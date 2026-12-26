@@ -450,6 +450,114 @@ def test_possible_precipitation_day_keeps_other_conditions(
     assert calculate_day_text(hours, True, "UTC", "day") == expected
 
 
+@pytest.mark.parametrize(
+    ("chance", "expected"),
+    [
+        pytest.param(0.9, ["during", "light-snow", "night"], id="likely"),
+        # Only possible snow doesn't push out mist that is there
+        pytest.param(0.1, ["during", "mist", "evening"], id="possible"),
+    ],
+)
+def test_daily_summary_keeps_precipitation_that_comes_last(chance, expected):
+    """Only two conditions fit, and the earliest used to win: a windy afternoon and
+    a misty evening left the overnight snow out of the summary.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for hour in hours[6:12]:
+        hour["windSpeed"] = 8.0
+    for hour in hours[12:18]:
+        hour.update(windSpeed=2.0, visibility=3000, dewPoint=21.0)
+    for hour in hours[18:]:
+        hour.update(
+            precipType="snow",
+            snowIntensity=3.0,
+            snowAccumulation=1.0,
+            precipProbability=chance,
+        )
+
+    icon, text = calculate_day_text(hours, True, "UTC", "day")
+
+    assert text == [
+        "multiple-sentences",
+        ["sentence", ["during", "light-wind", "afternoon"]],
+        ["sentence", expected],
+    ]
+    assert icon == "wind"
+
+
+FOG_HOURS = {"windSpeed": 1.0, "visibility": 200, "dewPoint": 21.5}
+MIST_HOURS = {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0}
+BREEZY_HOURS = {"windSpeed": 8.0}
+VIOLENT_HOURS = {"windSpeed": 30.0}
+
+
+def _rain(rate, chance=0.9):
+    return {
+        "precipType": "rain",
+        "rainIntensity": rate,
+        "liquidAccumulation": rate,
+        "precipProbability": chance,
+    }
+
+
+@pytest.mark.parametrize(
+    ("morning", "afternoon", "evening", "left_out"),
+    [
+        # Rain stays, and of the other two the one that matters more
+        pytest.param(MIST_HOURS, VIOLENT_HOURS, _rain(0.1), "mist", id="violent-wind"),
+        pytest.param(BREEZY_HOURS, FOG_HOURS, _rain(0.5), "light-wind", id="fog"),
+        pytest.param(_rain(0.5), BREEZY_HOURS, FOG_HOURS, "light-wind", id="fog-last"),
+        pytest.param(BREEZY_HOURS, MIST_HOURS, _rain(5.0), "mist", id="tie-is-earlier"),
+        # Light rain gives way when both others are severe, stronger rain doesn't
+        pytest.param(FOG_HOURS, VIOLENT_HOURS, _rain(0.5), "light-rain", id="light"),
+        pytest.param(FOG_HOURS, VIOLENT_HOURS, _rain(5.0), None, id="all-severe"),
+        # So does precipitation that is only possible
+        pytest.param(
+            _rain(0.5, 0.1), MIST_HOURS, VIOLENT_HOURS, "mist", id="possible-rain"
+        ),
+    ],
+)
+def test_three_conditions_keep_the_ones_that_matter(
+    morning, afternoon, evening, left_out
+):
+    """A summary fits two conditions. Picking the two that start first left out
+    snow, and always keeping the precipitation left out "very windy" for drizzle.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for start, values in ((0, morning), (6, afternoon), (12, evening)):
+        for hour in hours[start : start + 6]:
+            hour.update(values)
+
+    _, text = calculate_day_text(hours, True, "UTC", "day")
+
+    names = ("mist", "fog", "light-wind", "heavy-wind", "light-rain", "medium-rain")
+    if left_out is None:
+        assert sum(f"'{name}'" in str(text) for name in names) >= 3
+    else:
+        assert f"'{left_out}'" not in str(text)
+        assert text[0] == "multiple-sentences"
+
+
+def test_light_rain_with_certain_storms_is_severe():
+    """Light rain gives way to fog and very strong wind, but not with thunderstorms
+    in part of it: those are severe even though the rain is light.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for hour in hours[:6]:
+        hour.update(FOG_HOURS)
+    for hour in hours[6:18]:
+        hour.update(_rain(0.5))
+    for hour in hours[8:11]:
+        hour.update(cape=3800, liftedIndex=-8.0, kIndex=41.0)
+    for hour in hours[18:]:
+        hour.update(VIOLENT_HOURS)
+
+    _, text = calculate_day_text(hours, True, "UTC", "day")
+
+    for name in ("fog", "light-rain", "thunderstorm", "heavy-wind"):
+        assert f"'{name}'" in str(text)
+
+
 def test_rain_visibility_does_not_make_mist_fog():
     """Fog, mist or haze is classified from the foggy hours only. A rainy
     hour's 500 m visibility paired with a mist hour's 1 degree spread used to

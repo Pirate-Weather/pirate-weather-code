@@ -522,6 +522,19 @@ def _sequential_sum(values):
     return total
 
 
+# How much fog and wind matter when a summary has three conditions and room for two.
+# Severe ones are never left out.
+SEVERE = 4
+CONDITION_SEVERITY = {
+    "fog": SEVERE,
+    "heavy-wind": SEVERE,
+    "smoke": 2,
+    "medium-wind": 2,
+    "mist": 1,
+    "haze": 1,
+    "light-wind": 1,
+}
+
 # Visibility text keys, mildest first
 VISIBILITY_TEXTS = ("haze", "mist", "smoke", "fog")
 
@@ -1032,6 +1045,21 @@ def _is_possible_text(summary_text):
     if isinstance(summary_text, list):
         return any(_is_possible_text(part) for part in summary_text[1:])
     return isinstance(summary_text, str) and summary_text.startswith("possible-")
+
+
+def _precipitation_severity(precip_text, has_expected_amount):
+    """How much the precipitation matters against fog and wind (see
+    CONDITION_SEVERITY): least when it is only possible, severe unless it is light
+    rain or snow without an amount worth giving."""
+    if _is_possible_text(precip_text):
+        return 1
+    texts = [precip_text]
+    while isinstance(texts[0], list):  # ["occasional", ["and", "light-rain", ...]]
+        texts = texts[0][1:] + texts[1:]
+    is_light = texts[0].startswith(("very-light-", "light-")) and not any(
+        text.endswith(("sleet", "freezing-rain")) for text in texts
+    )
+    return 3 if is_light and not has_expected_amount else SEVERE
 
 
 def _wet_spells(hourly_wet):
@@ -1918,6 +1946,13 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 0,
+                # Certain thunderstorms are severe, also when they only accompany
+                # light rain
+                "severity": SEVERE
+                if thunderstorm_summary_text == "thunderstorm"
+                else _precipitation_severity(
+                    precip_summary_text, accumulation_sentence is not None
+                ),
                 "all_day": len(precip_periods) == num_periods,
                 "start_idx": precip_periods[0],
                 "text": precip_only_summary,
@@ -1930,6 +1965,7 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 0,
+                "severity": _precipitation_severity(thunderstorm_summary_text, False),
                 "all_day": len(thunderstorm_periods) == num_periods,
                 "start_idx": thunderstorm_periods[0],
                 "text": thunderstorm_only_summary,
@@ -1942,6 +1978,7 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 1,
+                "severity": CONDITION_SEVERITY[vis_text],
                 "all_day": len(vis_periods) == num_periods,
                 "start_idx": vis_periods[0],
                 "text": vis_only_summary,
@@ -1954,6 +1991,9 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 2,
+                "severity": CONDITION_SEVERITY[
+                    calculate_wind_text(overall_max_wind, icon_set, "summary")
+                ],
                 "all_day": len(wind_periods) == num_periods,
                 "start_idx": wind_periods[0],
                 "text": wind_only_summary,
@@ -2003,6 +2043,7 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 3,
+                "severity": 0,
                 "all_day": len(cloud_idx) == num_periods,
                 "start_idx": 0,  # Cloud is always "present" from the start of the forecast
                 "text": cloud_full_summary,
@@ -2017,8 +2058,14 @@ def calculate_day_text(
         key=lambda x: (not x["all_day"], x["start_idx"], x["priority"])
     )
 
-    # Select the top 2 summaries; the icon comes from the first one that has an icon
-    selected_summaries = candidate_summaries[:2]
+    # Keep the two that matter most (the earlier one on a tie), or all three when
+    # each is severe: picking the earliest left out snow or "very windy" after a
+    # breezy morning and a misty afternoon. They stay in time order, and the icon
+    # comes from the first one that has an icon.
+    num_severe = sum(c["severity"] == SEVERE for c in candidate_summaries)
+    kept_summaries = sorted(candidate_summaries, key=lambda c: -c["severity"])
+    kept_summaries = kept_summaries[: max(2, num_severe)]
+    selected_summaries = [c for c in candidate_summaries if c in kept_summaries]
     current_c_icon = next(
         (summary["icon"] for summary in selected_summaries if summary["icon"]),
         None,
