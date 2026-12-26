@@ -5,9 +5,11 @@ from API.constants.shared_const import MISSING_DATA
 from API.constants.text_const import DEFAULT_POP, DEFAULT_VISIBILITY
 from API.PirateConditions import (
     SERIOUSNESS,
+    SEVERE,
     SKY_TEXTS,
     icon_of,
     is_covered_by_storm,
+    is_too_wet_for_fog,
     join_with_and,
     sky_level,
     visibility_text,
@@ -126,6 +128,10 @@ def calculate_text(
         wind_speed,
         hourObject.get("smoke", MISSING_DATA),
     )
+    if fog_text and is_too_wet_for_fog(
+        rain_rate, snow_rate, ice_rate, fill_missing(pop, DEFAULT_POP)
+    ):
+        fog_text = None
     windy_text = wind_text(wind_speed, hourObject.get("windGust", MISSING_DATA))
     sky_text = SKY_TEXTS[sky_level(cloud_cover)]
 
@@ -160,10 +166,20 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
     texts = [windy_text or fog_text] if windy_text or fog_text else []
     main_text = storm_text or precip_text
     if main_text:
-        # Fog, mist, haze and smoke go without saying beside precipitation, and wind beside
-        # a thunderstorm
-        texts = [windy_text] if windy_text and not storm_text else []
+        # Mist, haze and smoke go without saying beside precipitation, fog doesn't. A
+        # thunderstorm hides the wind.
+        texts = [
+            text
+            for text in texts
+            if not storm_text and (text == windy_text or SERIOUSNESS[text] == SEVERE)
+        ]
         texts.insert(0, main_text)
+
+    # An hour has room for two things and everything severe. The later one goes on a tie.
+    if len(texts) > 2:
+        least_serious = min(reversed(texts), key=SERIOUSNESS.get)
+        if SERIOUSNESS[least_serious] < SEVERE:
+            texts.remove(least_serious)
 
     # The icon of the most serious thing said. Precipitation that is only possible has
     # none in the Dark Sky set and leaves it to fog or wind, said or not.

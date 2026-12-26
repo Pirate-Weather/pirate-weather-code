@@ -1400,6 +1400,21 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "thunderstorm",
             id="heavy-rain-beside-a-storm",
         ),
+        # 50 m of visibility read "Possible Drizzle"
+        pytest.param(
+            "hour",
+            DRIZZLE | DENSE_FOG | {"precipProbability": 0.1},
+            ["and", "possible-very-light-rain", "fog"],
+            "fog",
+            id="fog-beside-possible-drizzle",
+        ),
+        pytest.param(
+            "hour",
+            DRIZZLE | DENSE_FOG | {"precipProbability": 0.1, "visibility": 3000},
+            "possible-very-light-rain",
+            "fog",
+            id="no-mist-beside-possible-drizzle",
+        ),
     ],
 )
 def test_what_an_hour_says(kind, conditions, expected, expected_icon):
