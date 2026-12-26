@@ -36,12 +36,9 @@ from dateutil import tz
 from API.constants.api_const import PRECIP_TYPES
 from API.constants.forecast_const import DATA_HOURLY
 from API.constants.text_const import (
-    CLOUD_COVER_DAILY_THRESHOLDS,
-    CLOUD_COVER_THRESHOLDS,
     DAILY_PRECIP_ACCUM_TEXT_THRESHOLD_MM,
     DEFAULT_POP,
     DEFAULT_VISIBILITY,
-    FOG_THRESHOLD_METERS,
     HALF_DAY_PRECIP_ACCUM_TEXT_THRESHOLD_MM,
     HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM,
     HOURLY_SNOW_ACCUM_ICON_THRESHOLD_MM,
@@ -49,18 +46,22 @@ from API.constants.text_const import (
     MIST_THRESHOLD_METERS,
     PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
-    SMOKE_CONCENTRATION_THRESHOLD_UGM3,
-    TEMP_DEWPOINT_SPREAD_FOR_FOG,
-    TEMP_DEWPOINT_SPREAD_FOR_MIST,
     WIND_THRESHOLDS,
 )
 from API.PirateTextHelper import (
+    CONDITIONS,
+    SEVERE,
+    SKY_LEVELS,
+    VISIBILITY_TEXTS,
     calculate_precip_text,
     calculate_sky_icon,
     calculate_thunderstorm_text,
+    calculate_vis_text,
     calculate_wind_text,
+    condition_icon,
     estimate_snow_height,
     most_common,
+    sky_level,
 )
 
 # Local hours at which each period starts. The night runs from midnight until
@@ -138,15 +139,6 @@ CLOUD_TREND_REVERSAL_TOLERANCE = 0.1
 # "X to Y".
 GENERALLY_CLOUD_MIN_FRACTION = 0.75
 
-# Representative cloud cover for each cloud level, used for the daily icon.
-CLOUD_LEVEL_TEXT_AND_COVER = (
-    ("clear", CLOUD_COVER_DAILY_THRESHOLDS["clear"]),
-    ("very-light-clouds", CLOUD_COVER_DAILY_THRESHOLDS["mostly_clear"]),
-    ("light-clouds", CLOUD_COVER_DAILY_THRESHOLDS["partly_cloudy"]),
-    ("medium-clouds", CLOUD_COVER_DAILY_THRESHOLDS["mostly_cloudy"]),
-    ("heavy-clouds", CLOUD_COVER_DAILY_THRESHOLDS["cloudy"]),
-)
-
 
 def _period_cloud_cover(cloud_covers):
     """
@@ -178,66 +170,6 @@ def get_zone(time_zone):
         return ZoneInfo(time_zone)
     except (ZoneInfoNotFoundError, ValueError):
         return tz.gettz(time_zone)
-
-
-def calculate_cloud_text(cloud_cover):
-    """
-    Calculates the textual representation and level of cloud cover.
-
-    Parameters:
-    - cloud_cover (float): The cloud cover for the period (0.0 to 1.0).
-
-    Returns:
-    - tuple: A tuple containing:
-        - cloud_text (str): The textual representation of the cloud cover.
-        - cloud_level (int): The level of the cloud cover (0-4).
-    """
-    if cloud_cover > CLOUD_COVER_THRESHOLDS["cloudy"]:
-        return "heavy-clouds", 4
-    elif cloud_cover > CLOUD_COVER_THRESHOLDS["mostly_cloudy"]:
-        return "medium-clouds", 3
-    elif cloud_cover > CLOUD_COVER_THRESHOLDS["partly_cloudy"]:
-        return "light-clouds", 2
-    elif cloud_cover > CLOUD_COVER_THRESHOLDS["mostly_clear"]:
-        return "very-light-clouds", 1
-    else:
-        return "clear", 0
-
-
-def _get_period_name(local_time, start_time, mode):
-    """
-    Names the period an hour belongs to.
-
-    In 'hour' mode the name has a today-/tomorrow- prefix. The night after
-    today's evening (midnight to 6am on the next calendar day) is still
-    "today-night" ("tonight"); a forecast starting during the night calls the
-    following night "tomorrow-night".
-
-    Parameters:
-    - local_time (datetime.datetime): The local time of the hour.
-    - start_time (datetime.datetime): The local time of the first forecast hour.
-    - mode (str): "daily"/"day" or "hour".
-
-    Returns:
-    - str: The period name (e.g. "morning", "tomorrow-night").
-    """
-    hour = local_time.hour
-    if hour < MORNING_START:
-        period = "night"
-    elif hour < AFTERNOON_START:
-        period = "morning"
-    elif hour < EVENING_START:
-        period = "afternoon"
-    else:
-        period = "evening"
-
-    if mode != "hour":
-        return period
-
-    is_today = local_time.date() == start_time.date() or (
-        period == "night" and start_time.hour >= MORNING_START
-    )
-    return ("today-" if is_today else "tomorrow-") + period
 
 
 def _join_with_and(items):
@@ -400,7 +332,7 @@ def calculate_period_summary_text(
             condition_text = [
                 "and",
                 condition_text,
-                calculate_wind_text(max_wind_speed, icon_set, "summary"),
+                calculate_wind_text(max_wind_speed),
             ]
         if vis_periods and period_indices == vis_periods:
             vis_condition_combined = True
@@ -520,48 +452,6 @@ def _sequential_sum(values):
     for value in values:
         total += value
     return total
-
-
-# How much fog and wind matter when a summary has three conditions and room for two.
-# Severe ones are never left out.
-SEVERE = 4
-CONDITION_SEVERITY = {
-    "fog": SEVERE,
-    "heavy-wind": SEVERE,
-    "smoke": 2,
-    "medium-wind": 2,
-    "mist": 1,
-    "haze": 1,
-    "light-wind": 1,
-}
-
-# Visibility text keys, mildest first
-VISIBILITY_TEXTS = ("haze", "mist", "smoke", "fog")
-
-
-def _visibility_levels(vis, temp, dew, wind, smoke):
-    """The visibility text of each hour (see calculate_vis_text) over whole arrays:
-    0 for none, otherwise 1 + its index in VISIBILITY_TEXTS."""
-    valid = ~(np.isnan(temp) | np.isnan(dew) | np.isnan(vis))
-    # Missing smoke counts as no smoke
-    smoke = np.where(np.isnan(smoke), 0.0, smoke)
-    # Strong winds mix out fog and mist
-    calm = np.isnan(wind) | (wind < WIND_THRESHOLDS["light"])
-    spread = temp - dew
-    low_vis = vis < MIST_THRESHOLD_METERS
-    return np.select(
-        [
-            ~valid,
-            calm
-            & (vis < FOG_THRESHOLD_METERS)
-            & (spread <= TEMP_DEWPOINT_SPREAD_FOR_FOG),
-            low_vis & (smoke >= SMOKE_CONCENTRATION_THRESHOLD_UGM3),
-            low_vis & calm & (spread <= TEMP_DEWPOINT_SPREAD_FOR_MIST),
-            low_vis & (spread > TEMP_DEWPOINT_SPREAD_FOR_MIST),
-        ],
-        [0, 4, 3, 2, 1],
-        default=0,
-    )
 
 
 class HourColumns:
@@ -696,9 +586,14 @@ class HourColumns:
             | (snow_intensity > FOG_MAX_SNOW_INTENSITY)
             | (ice_intensity > FOG_MAX_LIQUID_INTENSITY)
         )
-        self.visibility_level = np.where(
-            too_wet_for_fog, 0, _visibility_levels(vis, temp, dew, wind, smoke)
-        ).tolist()
+        # 0 for clear air, otherwise 1 + the index in VISIBILITY_TEXTS
+        self.visibility_level = [0] * len(self.time)
+        for row in np.flatnonzero((vis < MIST_THRESHOLD_METERS) & ~too_wet_for_fog):
+            text = calculate_vis_text(
+                vis[row], self.temp[row], self.dew[row], self.wind[row], smoke[row]
+            )
+            if text:
+                self.visibility_level[row] = 1 + VISIBILITY_TEXTS.index(text)
         # Thunderstorm text by row, scored on first use (see thunder)
         self._thunder = {}
 
@@ -781,7 +676,6 @@ class HourColumns:
         if row not in self._thunder:
             self._thunder[row] = calculate_thunderstorm_text(
                 self.cape[row],
-                mode="summary",
                 pop=self.pop[row],
                 lifted_index=self.lifted_index[row],
                 cin=self.cin[row],
@@ -789,7 +683,7 @@ class HourColumns:
                 k_index=self.k_index[row],
                 dewpoint=self.dew[row],
                 temperature=self.temp[row],
-            )
+            )[0]
         return self._thunder[row]
 
 
@@ -1212,6 +1106,23 @@ def _expected_accumulation_sentence(
     return ["of-expected", amount, type_text]
 
 
+def _overall_sky(cloud_covers):
+    """
+    The sky cover that stands for the whole window, from the cloud cover of each
+    period: the most common level (the first one on a tie), or the cloudiest
+    period when they all differ.
+
+    Returns:
+    - tuple: (index in SKY_LEVELS, indices of the periods with it)
+    """
+    levels = [sky_level(cover) for cover in cloud_covers]
+    if len(levels) > 1 and len(set(levels)) == len(levels):
+        cloudiest = max(range(len(levels)), key=cloud_covers.__getitem__)
+        return levels[cloudiest], [cloudiest]
+    common = most_common(levels)
+    return common, [idx for idx, level in enumerate(levels) if level == common]
+
+
 def _smoothed_cloud_cover(cloud_covers, hour_idx):
     """
     Centred rolling median of the hourly cloud cover at one hour
@@ -1256,15 +1167,13 @@ def _cloud_transition(cloud_covers, hour_period_idx):
     # Most windows end near the level they start at, so check the ends before
     # smoothing every hour (this runs for every summary on the request path)
     num_hours = len(cloud_covers)
-    _, start_level = calculate_cloud_text(_smoothed_cloud_cover(cloud_covers, 0))
-    _, end_level = calculate_cloud_text(
-        _smoothed_cloud_cover(cloud_covers, num_hours - 1)
-    )
+    start_level = sky_level(_smoothed_cloud_cover(cloud_covers, 0))
+    end_level = sky_level(_smoothed_cloud_cover(cloud_covers, num_hours - 1))
     if abs(end_level - start_level) < CLOUD_TRANSITION_MIN_LEVELS:
         return None
 
     smoothed = [_smoothed_cloud_cover(cloud_covers, i) for i in range(num_hours)]
-    levels = [calculate_cloud_text(cover)[1] for cover in smoothed]
+    levels = [sky_level(cover) for cover in smoothed]
     direction = 1 if end_level > start_level else -1
 
     # First hour from which the cloud stays near the new level
@@ -1290,8 +1199,8 @@ def _cloud_transition(cloud_covers, hour_period_idx):
 
     becoming_text = [
         "becoming",
-        CLOUD_LEVEL_TEXT_AND_COVER[start_level][0],
-        CLOUD_LEVEL_TEXT_AND_COVER[end_level][0],
+        SKY_LEVELS[start_level][0],
+        SKY_LEVELS[end_level][0],
     ]
     return becoming_text, [hour_period_idx[settle_hour]]
 
@@ -1318,17 +1227,17 @@ def _cloud_range(cloud_levels, cloud_covers):
 
     # Raw hours are enough here: a one or two hour spike changes the share by
     # less than a tenth, and smoothing every hour costs time on every request
-    hourly_levels = [calculate_cloud_text(cover)[1] for cover in cloud_covers]
+    hourly_levels = [sky_level(cover) for cover in cloud_covers]
     for level in (low_level, high_level):
         if (
             hourly_levels.count(level)
             >= len(hourly_levels) * GENERALLY_CLOUD_MIN_FRACTION
         ):
-            return ["generally", CLOUD_LEVEL_TEXT_AND_COVER[level][0]]
+            return ["generally", SKY_LEVELS[level][0]]
     return [
         "to",
-        CLOUD_LEVEL_TEXT_AND_COVER[low_level][0],
-        CLOUD_LEVEL_TEXT_AND_COVER[high_level][0],
+        SKY_LEVELS[low_level][0],
+        SKY_LEVELS[high_level][0],
     ]
 
 
@@ -1484,54 +1393,18 @@ def calculate_day_text(
                 *p_data["visibility_levels"],
             )
 
-        _, cloud_level = calculate_cloud_text(p_data["median_cloud_cover"])
+        cloud_level = sky_level(p_data["median_cloud_cover"])
         cloud_levels.append(cloud_level)
 
     overall_avg_cloud_cover = (
         overall_cloud_cover_sum / len(period_stats) if period_stats else 0
     )
 
-    # --- 3b. Overall cloud cover text and icon ---
-    final_cloud_text = "clear"
-    derived_avg_cloud_for_icon = 0.0
-    overall_cloud_idx = []
-
-    if cloud_levels:
-        # The periods with the most common cloud level (the first level on a tie)
-        most_common_cloud_level = most_common(cloud_levels)
-        overall_cloud_idx = [
-            idx
-            for idx, level in enumerate(cloud_levels)
-            if level == most_common_cloud_level
-        ]
-
-        if len(cloud_levels) > 1 and len(set(cloud_levels)) == len(cloud_levels):
-            # All cloud levels are different: use the period with the highest
-            # cloud cover (the first one on a tie, skipping missing data)
-            cloudiest_idx = None
-            max_avg_cloud_value = -1.0
-            for idx, p_data in enumerate(period_stats):
-                if p_data["median_cloud_cover"] > max_avg_cloud_value:
-                    max_avg_cloud_value = p_data["median_cloud_cover"]
-                    cloudiest_idx = idx
-
-            if cloudiest_idx is not None:
-                final_cloud_text, _ = calculate_cloud_text(max_avg_cloud_value)
-                derived_avg_cloud_for_icon = max_avg_cloud_value
-                overall_cloud_idx = [cloudiest_idx]
-            else:  # Every period is missing cloud cover
-                final_cloud_text, _ = calculate_cloud_text(overall_avg_cloud_cover)
-                derived_avg_cloud_for_icon = overall_avg_cloud_cover
-        else:
-            # Otherwise use the most common cloud level, with a representative
-            # cloud cover for the icon
-            final_cloud_text, derived_avg_cloud_for_icon = CLOUD_LEVEL_TEXT_AND_COVER[
-                most_common_cloud_level
-            ]
-
-    # With a single period use its actual cloud cover for the icon
-    if len(period_stats) == 1:
-        derived_avg_cloud_for_icon = period_stats[0]["median_cloud_cover"]
+    # --- 3b. Overall sky cover ---
+    overall_sky_level, overall_cloud_idx = _overall_sky(
+        [p_data["median_cloud_cover"] for p_data in period_stats]
+    )
+    final_cloud_text = SKY_LEVELS[overall_sky_level][0]
 
     # --- 4. Precipitation text and icon for the whole window ---
     most_common_overall_precip_type = (
@@ -1631,7 +1504,6 @@ def calculate_day_text(
             total_ice_accum,
             overall_max_pop,
             icon_set,
-            "both",
             isDayTime=is_day_time,
             eff_rain_intensity=overall_max_rain_intensity,
             eff_snow_intensity=overall_max_snow_intensity,
@@ -1727,9 +1599,11 @@ def calculate_day_text(
     vis_text = vis_icon = None
     if has_vis:
         vis_text = VISIBILITY_TEXTS[overall_visibility_level - 1]
-        vis_icon = vis_text if icon_set == "pirate" else "fog"
+        vis_icon = condition_icon(vis_text, icon_set)
     wind_icon = (
-        calculate_wind_text(overall_max_wind, icon_set, "icon") if has_wind else None
+        condition_icon(calculate_wind_text(overall_max_wind), icon_set)
+        if has_wind
+        else None
     )
 
     # --- 5. Time phrase summary for each condition ---
@@ -1918,7 +1792,7 @@ def calculate_day_text(
     if has_wind:
         wind_only_summary, _, _ = period_summary_text(
             wind_periods,
-            calculate_wind_text(overall_max_wind, icon_set, "summary"),
+            calculate_wind_text(overall_max_wind),
             "wind",
             all_period_names,
             [],
@@ -1987,7 +1861,7 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 1,
-                "severity": CONDITION_SEVERITY[vis_text],
+                "severity": CONDITIONS[vis_text].severity,
                 "all_day": len(vis_periods) == num_periods,
                 "start_idx": vis_periods[0],
                 "text": vis_only_summary,
@@ -2000,9 +1874,7 @@ def calculate_day_text(
         candidate_summaries.append(
             {
                 "priority": 2,
-                "severity": CONDITION_SEVERITY[
-                    calculate_wind_text(overall_max_wind, icon_set, "summary")
-                ],
+                "severity": CONDITIONS[calculate_wind_text(overall_max_wind)].severity,
                 "all_day": len(wind_periods) == num_periods,
                 "start_idx": wind_periods[0],
                 "text": wind_only_summary,
@@ -2056,9 +1928,7 @@ def calculate_day_text(
                 "all_day": len(cloud_idx) == num_periods,
                 "start_idx": 0,  # Cloud is always "present" from the start of the forecast
                 "text": cloud_full_summary,
-                "icon": calculate_sky_icon(
-                    derived_avg_cloud_for_icon, is_day_time, icon_set
-                ),
+                "icon": calculate_sky_icon(overall_sky_level, is_day_time, icon_set),
             }
         )
 
@@ -2107,7 +1977,7 @@ def calculate_day_text(
         current_c_icon = vis_icon or wind_icon
     if current_c_icon is None:
         current_c_icon = calculate_sky_icon(
-            overall_avg_cloud_cover, is_day_time, icon_set
+            sky_level(overall_avg_cloud_cover), is_day_time, icon_set
         )
 
     return current_c_icon, final_constructed_summary

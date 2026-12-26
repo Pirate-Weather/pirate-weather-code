@@ -17,9 +17,12 @@ from API.constants.text_const import (
 from API.PirateDailyText import get_zone
 from API.PirateTextHelper import (
     INTENSITY_LEVELS,
-    PRECIP_LEVEL_TEXT,
     PRECIPITATION_ICONS,
+    PRECIPITATION_TEXT_ICONS,
+    VISIBILITY_TEXTS,
+    WIND_TEXTS,
     calculate_precip_text,
+    condition_icon,
     most_common,
 )
 
@@ -33,51 +36,15 @@ MIN_THUNDERSTORM_DAYS = 2
 STEADY_TEMPERATURE_RANGE_C = 2
 # A week without precipitation mentions a condition lasting at least this many days
 MIN_CONDITION_DAYS = 2
-# Summary text keys, most severe first, in the order calculate_vis_text and
-# calculate_wind_text choose them
-VISIBILITY_TEXTS = ("fog", "smoke", "mist", "haze")
-WIND_TEXTS = ("heavy-wind", "medium-wind", "light-wind")
 # Summary text keys that state precipitation (strongest intensity first), and the
 # hedged ones
-PRECIPITATION_TEXTS = (
-    *(
-        f"{level}-{text}"
-        for level in reversed(INTENSITY_LEVELS)
-        for text in ("precipitation", *(text for text, _ in PRECIP_LEVEL_TEXT.values()))
-    ),
-    "mixed-precipitation",
-    "thunderstorm",
-)
+PRECIPITATION_TEXTS = tuple(PRECIPITATION_TEXT_ICONS)
 POSSIBLE_PRECIPITATION_TEXTS = {f"possible-{text}" for text in PRECIPITATION_TEXTS}
 # The ones that can be a trace, unlike stronger, icy or thundery precipitation
 LIGHT_PRECIPITATION_TEXTS = {
     f"{level}-{text}"
     for level in INTENSITY_LEVELS[:2]
     for text in ("precipitation", "rain", "snow")
-}
-# The Dark Sky and Pirate icon of each precipitation text
-PRECIPITATION_TEXT_ICONS = {
-    "mixed-precipitation": (PRECIP_TYPES["mixed"], PRECIP_TYPES["mixed"]),
-    "thunderstorm": ("thunderstorm", "thunderstorm"),
-    **{
-        f"{level}-{text}": (type_icon, level_icon or type_icon)
-        for precip_type, (text, level_icons) in PRECIP_LEVEL_TEXT.items()
-        for type_icon in (
-            PRECIP_TYPES["sleet"]
-            if precip_type == PRECIP_TYPES["ice"]
-            else precip_type,
-        )
-        for level, level_icon in zip(INTENSITY_LEVELS, level_icons, strict=True)
-    },
-}
-PIRATE_CONDITION_ICONS = {
-    "fog": "fog",
-    "smoke": "smoke",
-    "mist": "mist",
-    "haze": "haze",
-    "heavy-wind": "dangerous-wind",
-    "medium-wind": "wind",
-    "light-wind": "breezy",
 }
 
 
@@ -291,7 +258,9 @@ def _dry_week_condition(week_days, icon):
                     "start_idx": days[0][0],
                     "priority": priority,
                     "days": days,
-                    "text": next(text for text in condition_texts if text in seen),
+                    "text": next(
+                        text for text in reversed(condition_texts) if text in seen
+                    ),
                 }
             )
     if not candidates:
@@ -310,9 +279,7 @@ def _dry_week_condition(week_days, icon):
             else ["during", best["text"], days_text]
         )
 
-    if icon == "pirate":
-        return summary, PIRATE_CONDITION_ICONS[best["text"]]
-    return summary, "fog" if best["text"] in VISIBILITY_TEXTS else "wind"
+    return summary, condition_icon(best["text"], icon)
 
 
 def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
@@ -334,7 +301,9 @@ def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
     if precip_type == "mixed-precipitation":
         if max_pop < PRECIP_PROB_THRESHOLD:
             return "possible-mixed-precipitation", None
-        return "mixed-precipitation", "mixed"
+        return "mixed-precipitation", PRECIPITATION_TEXT_ICONS["mixed-precipitation"][
+            icon == "pirate"
+        ]
 
     text, c_icon = calculate_precip_text(
         precip_type,
@@ -342,7 +311,6 @@ def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
         *accums,
         max_pop,
         icon,
-        "both",
         eff_rain_intensity=intensities[0],
         eff_snow_intensity=intensities[1],
         eff_ice_intensity=intensities[2],
@@ -365,8 +333,7 @@ def _week_precip_text(precipitationDays, accums, max_pop, intensities, icon):
         ]
         stated = min(filter(None, texts), key=PRECIPITATION_TEXTS.index, default=None)
         if stated is not None:
-            icons = PRECIPITATION_TEXT_ICONS.get(stated, ("rain", "precipitation"))
-            return stated, icons[icon == "pirate"]
+            return stated, PRECIPITATION_TEXT_ICONS[stated][icon == "pirate"]
     return text, c_icon
 
 
@@ -692,6 +659,7 @@ def calculate_weekly_text(
     # If we somehow have a generic precipitation icon we use rain instead
     if c_icon == "precipitation":
         c_icon = PRECIP_TYPES["rain"]
+    # A day whose text failed can have the mixed icon, which Dark Sky doesn't have
     elif c_icon == PRECIP_TYPES["mixed"] and icon != "pirate":
         c_icon = PRECIP_TYPES["sleet"]
 

@@ -114,7 +114,6 @@ def test_ice_sleet_and_mixed_precip_text(precip_type, other_accum, icon_set, exp
             sleetAccum=2.0,
             pop=1.0,
             icon=icon_set,
-            mode="both",
             eff_ice_intensity=0.5,
         )
         == expected
