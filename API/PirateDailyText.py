@@ -440,6 +440,7 @@ def _new_period_data():
         "num_hours_fog": 0,
         "num_hours_wind": 0,
         "num_hours_thunderstorm": 0,
+        "has_definite_thunderstorm": False,
         "num_hours_precip": 0,
         "rain_accum": 0.0,
         "snow_accum": 0.0,
@@ -459,14 +460,6 @@ def _new_period_data():
         "median_cloud_cover": 0.0,
         "min_visibility": float("inf"),
         "max_smoke": 0.0,
-        "max_cape_with_precip": 0.0,
-        "min_li_with_precip": None,  # Most-unstable (minimum) Lifted Index during precip
-        "max_cin_with_precip": None,  # Least-inhibiting (maximum) CIN during precip
-        "max_ki_with_precip": None,  # Maximum K Index during precip
-        "max_vert_vel_with_precip": None,  # Strongest upward (minimum) vertical velocity during precip
-        "max_dewpoint_depression": None,  # Maximum dewpoint depression
-        "temp_at_max_depression": None,  # Temperature at max depression
-        "dewpoint_at_max_depression": None,  # Dewpoint at max depression
     }
 
 
@@ -696,8 +689,8 @@ class HourColumns:
         ).tolist()
         # Temperature-dew point spread, for the foggiest hour
         self.spread = np.abs(temp - dew).tolist()
-        # Thunderstorm presence of an hour, scored on first use (see thunder)
-        self._thunder = [None] * len(self.time)
+        # Thunderstorm text by row, scored on first use (see thunder)
+        self._thunder = {}
 
     @classmethod
     def from_hours(cls, hours):
@@ -772,27 +765,22 @@ class HourColumns:
         return HourWindow(self, start, end)
 
     def thunder(self, row):
-        """Whether hour ``row`` has thunderstorms by all available stability
-        indices. Each hour lies in two or three summary windows, so the
-        score is kept after the first window asks for it."""
-        present = self._thunder[row]
-        if present is None:
-            present = (
-                calculate_thunderstorm_text(
-                    self.cape[row],
-                    mode="summary",
-                    pop=self.pop[row],
-                    lifted_index=self.lifted_index[row],
-                    cin=self.cin[row],
-                    vertical_velocity=self.vertical_velocity[row],
-                    k_index=self.k_index[row],
-                    dewpoint=self.dew[row],
-                    temperature=self.temp[row],
-                )
-                is not None
+        """The thunderstorm text of hour ``row`` by all available stability
+        indices, None without thunderstorms. Each hour lies in two or three
+        summary windows, so the score is kept after the first window asks for it."""
+        if row not in self._thunder:
+            self._thunder[row] = calculate_thunderstorm_text(
+                self.cape[row],
+                mode="summary",
+                pop=self.pop[row],
+                lifted_index=self.lifted_index[row],
+                cin=self.cin[row],
+                vertical_velocity=self.vertical_velocity[row],
+                k_index=self.k_index[row],
+                dewpoint=self.dew[row],
+                temperature=self.temp[row],
             )
-            self._thunder[row] = present
-        return present
+        return self._thunder[row]
 
 
 class HourWindow:
@@ -855,8 +843,6 @@ def _aggregate_periods(window, zone, mode, min_pop):
     mixed_freezing_rain = cols.mixed_freezing_rain
     pop = cols.pop
     precip_type = cols.precip_type
-    temp = cols.temp
-    dew = cols.dew
     light_wind = WIND_THRESHOLDS["light"]
     sleet_type = PRECIP_TYPES["sleet"]
     # A mixed hour's accumulation is stored as ice (see the hourly block); a
@@ -938,55 +924,15 @@ def _aggregate_periods(window, zone, mode, min_pop):
         data["precip_types_in_period"] = [precip_type[row] for row in accum_rows]
         data["max_pop"] = max([0.0, *[pop[row] for row in accum_rows]])
 
-        # Stability indices are tracked for hours with likely precipitation.
-        # Missing CAPE never raises the max; the thunderstorm score can still
-        # use the other indices.
-        likely_rows = [row for row in accum_rows if pop[row] >= PRECIP_PROB_THRESHOLD]
-        if likely_rows:
-            data["max_cape_with_precip"] = max(
-                [0.0, *[cols.cape[row] for row in likely_rows]]
-            )
-        for row in likely_rows:
-            hour_temp = temp[row]
-            hour_dew = dew[row]
-            # The hour with the highest dew point depression (the first on a tie)
-            if not math.isnan(hour_temp) and not math.isnan(hour_dew):
-                depression = hour_temp - hour_dew
-                if (
-                    data["max_dewpoint_depression"] is None
-                    or depression > data["max_dewpoint_depression"]
-                ):
-                    data["max_dewpoint_depression"] = depression
-                    data["temp_at_max_depression"] = hour_temp
-                    data["dewpoint_at_max_depression"] = hour_dew
-            # Most-unstable (minimum) Lifted Index, strongest upward (minimum)
-            # vertical velocity, least-inhibiting (maximum) CIN, maximum K Index
-            hour_li = cols.lifted_index[row]
-            if not math.isnan(hour_li) and (
-                data["min_li_with_precip"] is None
-                or hour_li < data["min_li_with_precip"]
-            ):
-                data["min_li_with_precip"] = hour_li
-            hour_vert_vel = cols.vertical_velocity[row]
-            if not math.isnan(hour_vert_vel) and (
-                data["max_vert_vel_with_precip"] is None
-                or hour_vert_vel < data["max_vert_vel_with_precip"]
-            ):
-                data["max_vert_vel_with_precip"] = hour_vert_vel
-            hour_cin = cols.cin[row]
-            if not math.isnan(hour_cin) and (
-                data["max_cin_with_precip"] is None
-                or hour_cin > data["max_cin_with_precip"]
-            ):
-                data["max_cin_with_precip"] = hour_cin
-            hour_ki = cols.k_index[row]
-            if not math.isnan(hour_ki) and (
-                data["max_ki_with_precip"] is None
-                or hour_ki > data["max_ki_with_precip"]
-            ):
-                data["max_ki_with_precip"] = hour_ki
-            if cols.thunder(row):
-                data["num_hours_thunderstorm"] += 1
+        # Thunderstorms need likely precipitation
+        storm_texts = [
+            text
+            for row in accum_rows
+            if pop[row] >= PRECIP_PROB_THRESHOLD
+            and (text := cols.thunder(row)) is not None
+        ]
+        data["num_hours_thunderstorm"] = len(storm_texts)
+        data["has_definite_thunderstorm"] = "thunderstorm" in storm_texts
 
         data["median_cloud_cover"], data["cloud_cover_missing"] = _period_cloud_cover(
             data["cloud_covers"]
@@ -1474,15 +1420,6 @@ def calculate_day_text(
     overall_max_pop = 0.0
     overall_min_visibility = float("inf")
     overall_max_smoke = 0.0
-    # Peak instability that occurs with precipitation, and the temperature and
-    # dew point from the period with the highest CAPE
-    overall_max_cape_with_precip = 0.0
-    overall_min_li_with_precip = None
-    overall_max_cin_with_precip = None
-    overall_max_ki_with_precip = None
-    overall_max_vert_vel_with_precip = None
-    overall_temp_at_max_instability = None
-    overall_dewpoint_at_max_instability = None
     overall_precip_types = []
 
     for i, p_data in enumerate(period_stats):
@@ -1510,37 +1447,6 @@ def calculate_day_text(
             precip_periods.append(i)
             overall_precip_types.extend(p_data["precip_types_in_period"])
             overall_max_pop = max(overall_max_pop, p_data["max_pop"])
-
-            if p_data["max_cape_with_precip"] > overall_max_cape_with_precip:
-                overall_max_cape_with_precip = p_data["max_cape_with_precip"]
-                overall_temp_at_max_instability = p_data["temp_at_max_depression"]
-                overall_dewpoint_at_max_instability = p_data[
-                    "dewpoint_at_max_depression"
-                ]
-
-            if p_data["min_li_with_precip"] is not None and (
-                overall_min_li_with_precip is None
-                or p_data["min_li_with_precip"] < overall_min_li_with_precip
-            ):
-                overall_min_li_with_precip = p_data["min_li_with_precip"]
-
-            if p_data["max_cin_with_precip"] is not None and (
-                overall_max_cin_with_precip is None
-                or p_data["max_cin_with_precip"] > overall_max_cin_with_precip
-            ):
-                overall_max_cin_with_precip = p_data["max_cin_with_precip"]
-
-            if p_data["max_vert_vel_with_precip"] is not None and (
-                overall_max_vert_vel_with_precip is None
-                or p_data["max_vert_vel_with_precip"] < overall_max_vert_vel_with_precip
-            ):
-                overall_max_vert_vel_with_precip = p_data["max_vert_vel_with_precip"]
-
-            if p_data["max_ki_with_precip"] is not None and (
-                overall_max_ki_with_precip is None
-                or p_data["max_ki_with_precip"] > overall_max_ki_with_precip
-            ):
-                overall_max_ki_with_precip = p_data["max_ki_with_precip"]
 
         # Thunderstorms require both precipitation and sufficient atmospheric instability
         if is_precip_in_period and p_data["num_hours_thunderstorm"] >= min(
@@ -1777,22 +1683,18 @@ def calculate_day_text(
     thunderstorms_match_precip = False
 
     if has_thunderstorm:
-        # Use peak instability values that occurred with precipitation
-        thunderstorm_summary_text, thunderstorm_icon = calculate_thunderstorm_text(
-            overall_max_cape_with_precip,
-            mode="both",
-            pop=overall_max_pop,
-            lifted_index=overall_min_li_with_precip,
-            cin=overall_max_cin_with_precip,
-            vertical_velocity=overall_max_vert_vel_with_precip,
-            k_index=overall_max_ki_with_precip,
-            dewpoint=overall_dewpoint_at_max_instability,
-            temperature=overall_temp_at_max_instability,
-        )
+        # Certain only when one of the hours is. Scoring the window's strongest
+        # value of each index together made storms no single hour forecasts.
+        if any(
+            period_stats[i]["has_definite_thunderstorm"] for i in thunderstorm_periods
+        ):
+            thunderstorm_summary_text = thunderstorm_icon = "thunderstorm"
+        else:
+            thunderstorm_summary_text = "possible-thunderstorm"
         # Thunderstorms in exactly the precipitation periods replace the precipitation text
         if sorted(thunderstorm_periods) == sorted(precip_periods):
             thunderstorms_match_precip = True
-            if precip_summary_text and thunderstorm_summary_text:
+            if precip_summary_text:
                 precip_summary_text = thunderstorm_summary_text
                 if thunderstorm_icon:
                     precip_icon = thunderstorm_icon
@@ -1916,10 +1818,7 @@ def calculate_day_text(
     # afternoon." Listing both separately ("Rain throughout the day and
     # thunderstorms in the afternoon") reads awkwardly and can get very long.
     storms_accompany_precip = (
-        has_precip
-        and has_thunderstorm
-        and not thunderstorms_match_precip
-        and thunderstorm_summary_text is not None
+        has_precip and has_thunderstorm and not thunderstorms_match_precip
     )
 
     precip_only_summary = None
@@ -1975,7 +1874,7 @@ def calculate_day_text(
         # precipitation icon
         if thunderstorm_summary_text == "thunderstorm" and thunderstorm_icon:
             precip_icon = thunderstorm_icon
-    elif has_thunderstorm and not has_precip and thunderstorm_summary_text:
+    elif has_thunderstorm and not has_precip:
         # Without a precipitation summary the thunderstorms stand on their own
         (
             thunderstorm_only_summary,

@@ -154,6 +154,26 @@ def test_daily_thunderstorms_accompany_precipitation():
     assert icon == "thunderstorm"
 
 
+def test_daily_storms_need_an_hour_with_storms():
+    """Storms are only certain when one of the hours is. The highest CAPE of one
+    hour and the lowest lifted index of another used to be scored together, so a
+    day read "Thunderstorms" while all its hours said "Possible Thunderstorms".
+    """
+    hours = make_hours(3, BASE_TIME + 6 * HOUR, **RAIN, cape=1800)
+    # Each on its own scores 30-60 ("possible")
+    hours[0].update(cape=2000, liftedIndex=-2.0)
+    hours[1].update(liftedIndex=-6.0, kIndex=20.0, cape=1300)
+    hours[2].update(cape=1300, liftedIndex=-3.0, kIndex=35.0)
+    assert {calculate_text(hour, True, "hour")[0] for hour in hours} == {
+        "possible-thunderstorm"
+    }
+
+    icon, summary = calculate_day_text(hours, True, "UTC", "daily")
+
+    assert "possible-thunderstorm" in str(summary)
+    assert icon == "rain"
+
+
 def test_daily_storms_keep_their_rain_period():
     """A single spell of rain that only clips the morning drops the morning
     from its time phrase, but not when the storms it is accompanied by are in
