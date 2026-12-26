@@ -452,14 +452,16 @@ def test_possible_precipitation_day_keeps_other_conditions(
 
 
 @pytest.mark.parametrize(
-    ("chance", "expected"),
+    ("chance", "expected", "expected_icon"),
     [
-        pytest.param(0.9, ["during", "light-snow", "night"], id="likely"),
+        pytest.param(0.9, ["during", "light-snow", "night"], "snow", id="likely"),
         # Only possible snow doesn't push out mist that is there
-        pytest.param(0.1, ["during", "mist", "evening"], id="possible"),
+        pytest.param(0.1, ["during", "mist", "evening"], "fog", id="possible"),
     ],
 )
-def test_daily_summary_keeps_precipitation_that_comes_last(chance, expected):
+def test_daily_summary_keeps_precipitation_that_comes_last(
+    chance, expected, expected_icon
+):
     """Only two conditions fit, and the earliest used to win: a windy afternoon and
     a misty evening left the overnight snow out of the summary.
     """
@@ -483,7 +485,7 @@ def test_daily_summary_keeps_precipitation_that_comes_last(chance, expected):
         ["sentence", ["during", "light-wind", "afternoon"]],
         ["sentence", expected],
     ]
-    assert icon == "wind"
+    assert icon == expected_icon
 
 
 @pytest.mark.parametrize(
@@ -1124,6 +1126,8 @@ def test_trace_of_rain_does_not_replace_a_windy_week(rain_day, expected):
         day["icon"] = "wind"
     week[2].update(
         {
+            # Drizzle matters more than windy, so it gives the day its icon
+            "icon": "rain",
             "precipType": "rain",
             "precipProbability": 0.7,
             "rainIntensityMax": 0.3,
@@ -1366,6 +1370,14 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "very-light-freezing-rain",
             "sleet",
             id="freezing-rain-with-a-rain-rate",
+        ),
+        # The rain gave the icon of an hour with a hurricane's wind
+        pytest.param(
+            "hour",
+            LIGHT_RAIN | {"windSpeed": 20.0},
+            ["and", "light-rain", "heavy-wind"],
+            "wind",
+            id="icon-of-the-most-serious",
         ),
     ],
 )

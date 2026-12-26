@@ -21,7 +21,7 @@
 #   4. Choose what is said (PirateConditions.choose_sentences) and say when it happens
 #      (_sentence), e.g. ["until", "evening"]. Without anything to say describe the sky
 #      (_describe_sky).
-#   5. Take the icon of the first condition that has one.
+#   5. Take the icon of the most serious thing said.
 import bisect
 import datetime
 import functools
@@ -80,6 +80,7 @@ from API.PirateConditions import (
     is_too_wet_for_fog,
     join_sentences,
     join_with_and,
+    most_serious_icon,
     sky_level,
     visibility_text,
     wind_text,
@@ -705,13 +706,16 @@ def calculate_day_text(
                 said.insert(0, SKY_TEXTS[sky])
         texts.append(_sentence(day, join_with_and(said), periods))
 
-    # 4. The icon of the first one that has an icon. Possible precipitation has none in
-    # the Dark Sky set. Before falling back to the sky, use the icon of fog, haze, smoke or
+    # 4. The icon of the most serious thing said. Possible precipitation has none in the
+    # Dark Sky set. Before falling back to the sky, use the icon of fog, haze, smoke or
     # wind that isn't said: a hazy day with possible showers shouldn't get a partly-cloudy
     # icon.
-    candidates = [sentence[0].icon for sentence in sentences]
-    candidates += [condition.icon for condition in fog_and_wind]
-    c_icon = next((found for found in candidates if found), None)
+    said = [
+        condition
+        for condition in conditions
+        if any(condition in sentence for sentence in sentences)
+    ]
+    c_icon = most_serious_icon(said) or most_serious_icon(fog_and_wind)
     if c_icon is None:
         covers = [part.cloud_cover for part in day.parts]
         average = _sequential_sum(covers) / len(covers)
@@ -791,7 +795,7 @@ def _precipitation(day, others):
     main_type = _what_falls(day, falls, periods, set().union(*mentioned))
     if main_type is None:
         return None
-    main_text, icon, second_text, amount = main_type
+    main_text, second_text, amount = main_type
 
     text = ["and", main_text, second_text] if second_text else main_text
     hedged = main_text.startswith("possible-")
@@ -824,6 +828,7 @@ def _precipitation(day, others):
     seriousness = SERIOUSNESS[main_text]
     if seriousness > MILD and (amount or second_text in ICY_TEXTS):
         seriousness = SEVERE
+    icon = icon_of(main_text, day.icon_set, day.is_day_time)
     if certain_storm:
         seriousness, icon = SEVERE, "thunderstorm"
 
@@ -856,9 +861,8 @@ def _what_falls(day, falls, periods, mentioned):
       make "Rain" into "Rain and snow".
 
     Returns:
-    - tuple | None: The text and icon of the main type, the text of the second one or
-      None, and the amount or None. None when every hour with precipitation has a chance
-      of 0.
+    - tuple | None: The text of the main type, the text of the second one or None, and
+      the amount or None. None when every hour with precipitation has a chance of 0.
     """
     rain, snow, sleet, freezing_rain = (
         sum(part.amounts[kind] for part in falls) if kind in mentioned else 0.0
@@ -875,20 +879,17 @@ def _what_falls(day, falls, periods, mentioned):
         sleet,
         freezing_rain,
         most_common([hour_type for idx in periods for hour_type in falls[idx].types]),
-        day.icon_set,
     )
     rain_rate, snow_rate, ice_rate = (
         max(rates) for rates in zip(*(part.rates for part in falls))
     )
-    text, icon = calculate_precip_text(
+    text = calculate_precip_text(
         main_type,
         "hourly",
         rain,
         snow,
         ice,
         max_pop,
-        day.icon_set,
-        isDayTime=day.is_day_time,
         eff_rain_intensity=rain_rate,
         eff_snow_intensity=snow_rate,
         eff_ice_intensity=ice_rate,
@@ -911,7 +912,7 @@ def _what_falls(day, falls, periods, mentioned):
             day.hours, totals, ice_text, day.unit_system
         )
 
-    return text, icon, second, amount
+    return text, second, amount
 
 
 def _how_it_falls(day, falls, min_pop, periods, *, keep, hedged, others):

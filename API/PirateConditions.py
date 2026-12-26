@@ -333,6 +333,15 @@ def join_sentences(texts):
     return joined
 
 
+def most_serious_icon(conditions):
+    """The icon of the most serious condition that has one, or None. The first one wins a
+    tie: precipitation, then fog, then wind."""
+    with_icon = [condition for condition in conditions if condition.icon]
+    if not with_icon:
+        return None
+    return max(with_icon, key=lambda condition: condition.seriousness).icon
+
+
 def leaves(text):
     """The translation keys in a summary, in order."""
     if isinstance(text, str):

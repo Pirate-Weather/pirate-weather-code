@@ -4,8 +4,10 @@ import math
 from API.constants.shared_const import MISSING_DATA
 from API.constants.text_const import DEFAULT_POP, DEFAULT_VISIBILITY
 from API.PirateConditions import (
+    SERIOUSNESS,
     SKY_TEXTS,
     icon_of,
+    join_with_and,
     sky_level,
     visibility_text,
     wind_text,
@@ -35,8 +37,7 @@ def calculate_text(
 
     Precipitation comes first, a thunderstorm in its place or the wind beside it,
     then wind, then fog, then the sky.
-    The icon follows the same order, but precipitation that is only possible has no
-    Dark Sky icon and leaves it to the next condition.
+    The icon shows the most serious thing said.
 
     Parameters:
     - hourObject (dict): A dictionary containing hourly forecast data (in SI units).
@@ -77,15 +78,13 @@ def calculate_text(
     rain_rate = hourObject.get("rainIntensity", 0.0)
     snow_rate = hourObject.get("snowIntensity", 0.0)
     ice_rate = hourObject.get("iceIntensity", 0.0)
-    precip_text, precip_icon = calculate_precip_text(
+    precip_text = calculate_precip_text(
         hourObject["precipType"],
         type,
         hourObject.get("liquidAccumulation", 0.0),
         hourObject.get("snowAccumulation", 0.0),
         hourObject.get("iceAccumulation", 0.0),
         pop,
-        icon,
-        isDayTime,
         eff_rain_intensity=rain_rate,
         eff_snow_intensity=snow_rate,
         eff_ice_intensity=ice_rate,
@@ -100,7 +99,6 @@ def calculate_text(
     # mostly nowcast noise, reported as no precipitation
     if is_current and precip_text and precip_text.startswith("possible-"):
         precip_text = None
-        precip_icon = None
     if has_lightning:
         storm_text = "thunderstorm"
         precip_text = None
@@ -116,6 +114,9 @@ def calculate_text(
             dewpoint=dew_point,
             temperature=temperature,
         )
+        # Current conditions leave out a thunderstorm that is only possible
+        if is_current and storm_text != "thunderstorm":
+            storm_text = None
 
     fog_text = visibility_text(
         visibility,
@@ -127,27 +128,55 @@ def calculate_text(
     windy_text = wind_text(wind_speed)
     sky_text = SKY_TEXTS[sky_level(cloud_cover)]
 
-    # Current conditions leave out a thunderstorm that is only possible
-    says_storm = storm_text == "thunderstorm" or (storm_text and not is_current)
+    return _say(
+        precip_text, storm_text, fog_text, windy_text, sky_text, icon, isDayTime
+    )
 
-    # The most serious things found: precipitation with a thunderstorm in its place or the
-    # wind beside it, then wind, then fog, then the sky
-    if says_storm:
-        c_text = storm_text
-    elif precip_text and windy_text:
-        c_text = ["and", precip_text, windy_text]
-    elif windy_text and sky_text != "clear":
-        c_text = ["and", windy_text, sky_text]
-    else:
-        c_text = precip_text or windy_text or fog_text or sky_text
 
-    # The icon of the first of them that has one. Precipitation that is only possible has
-    # none in the Dark Sky set and leaves it to the next.
+def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
+    """
+    Chooses what an hour says of what it has, and its icon.
+
+    Parameters:
+    - precip_text, storm_text, fog_text, windy_text (str | None): What was found.
+      Without precip_text the thunderstorm is one that lightning was seen of.
+    - sky_text (str): The sky.
+    - icon (str): Which icon set to use
+    - is_day (bool): Whether it's currently daytime
+
+    Returns:
+    - tuple: The text and the icon.
+    """
+    # Most hours only have their sky or their precipitation. Precipitation that is only
+    # possible has no Dark Sky icon and leaves it to the sky.
+    if not (storm_text or fog_text or windy_text):
+        c_text = precip_text or sky_text
+        c_icon = icon_of(c_text, icon, is_day)
+        return c_text, c_icon or icon_of(sky_text, icon, is_day)
+
+    # What could be said, in the order it is said
+    # Wind hides fog, mist, haze and smoke
+    texts = [windy_text or fog_text] if windy_text or fog_text else []
+    main_text = storm_text or precip_text
+    if main_text:
+        # Fog, mist, haze and smoke go without saying beside precipitation, and wind beside
+        # a thunderstorm
+        texts = [windy_text] if windy_text and not storm_text else []
+        texts.insert(0, main_text)
+
+    # The icon of the most serious thing said. Precipitation that is only possible has
+    # none in the Dark Sky set and leaves it to fog or wind, said or not.
+    by_seriousness = sorted(texts, key=SERIOUSNESS.get, reverse=True)
+    if storm_text and precip_text:
+        # "Possible thunderstorms" have no Dark Sky icon, but the rain they replace may
+        by_seriousness.insert(by_seriousness.index(storm_text) + 1, precip_text)
     c_icon = None
-    if storm_text and (precip_icon or not precip_text):
-        c_icon = icon_of(storm_text, icon, isDayTime)
-    if c_icon is None and precip_text:
-        c_icon = precip_icon
-    if c_icon is None:
-        c_icon = icon_of(windy_text or fog_text or sky_text, icon, isDayTime)
+    for text in (*by_seriousness, fog_text, windy_text, sky_text):
+        if text and c_icon is None:
+            c_icon = icon_of(text, icon, is_day)
+
+    # Wind on its own takes the sky's text, unless the sky is clear
+    if texts == [windy_text] and sky_text != "clear":
+        texts.append(sky_text)
+    c_text = join_with_and(texts or [sky_text])
     return c_text, c_icon

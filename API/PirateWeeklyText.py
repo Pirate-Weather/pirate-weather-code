@@ -174,7 +174,8 @@ def _read_day(index, name, day):
         reaches_limit=reaches_limit,
         is_wet=is_wet,
         is_certain=is_certain,
-        is_trace=not reaches_limit and _is_trace(day, stated),
+        is_trace=not reaches_limit
+        and _is_trace(day, stated, has_other=bool(visibility_text or wind_text)),
     )
 
 
@@ -187,11 +188,13 @@ def _main_precipitation(said):
     return stated[0] if stated else None
 
 
-def _is_trace(day, stated):
+def _is_trace(day, stated, has_other):
     """Whether a day that stays under its own type's accumulation has only a trace of
-    precipitation: no icon of it, and at most light rain or snow in its summary
-    (``stated``)."""
-    only_precipitation = day["icon"] in PRECIPITATION_ICONS
+    precipitation beside its wind or fog (``has_other``): at most light rain or snow in
+    its summary (``stated``)."""
+    only_precipitation = not has_other and (
+        bool(stated) or day["icon"] in PRECIPITATION_ICONS
+    )
     liquid = (
         day["liquidAccumulation"]
         + day["snowAccumulation"] / SNOW_TO_LIQUID_RATIO
@@ -276,17 +279,16 @@ def _wind_and_fog(week, icon):
     ]
 
 
-def _week_precip_text(days, any_certain, icon):
+def _week_precip_text(days, any_certain):
     """
-    The text and icon of the week's precipitation.
+    The text of the week's precipitation.
 
     Parameters:
     - days (list): The _WeekDay entries with it.
     - any_certain (bool): Whether any of it is more than possible.
-    - icon (str): Which icon set to use - Dark Sky or Pirate Weather
 
     Returns:
-    - tuple: The text, None when nothing says what falls, and the icon or None.
+    - str | None: The text, None when nothing says what falls.
     """
     # Only possible on every day, so only possible for the week
     max_pop = max(day.pop for day in days) if any_certain else 0
@@ -297,8 +299,8 @@ def _week_precip_text(days, any_certain, icon):
     types = {day.precip_type for day in days} - {PRECIP_TYPES["none"]}
     if len(types) > 1:
         if max_pop < PRECIP_PROB_THRESHOLD:
-            return "possible-mixed-precipitation", None
-        return "mixed-precipitation", icon_of("mixed-precipitation", icon)
+            return "possible-mixed-precipitation"
+        return "mixed-precipitation"
 
     precip_type = types.pop() if types else PRECIP_TYPES["none"]
     amounts = []
@@ -309,12 +311,11 @@ def _week_precip_text(days, any_certain, icon):
         known_rates = [rate for rate in rates if not math.isnan(rate)]
         peak_rates.append(max(known_rates, default=measure.assumed_rate))
     rain_rate, snow_rate, ice_rate = peak_rates
-    text, c_icon = calculate_precip_text(
+    text = calculate_precip_text(
         precip_type,
         "week",
         *amounts,
         max_pop,
-        icon,
         eff_rain_intensity=rain_rate,
         eff_snow_intensity=snow_rate,
         eff_ice_intensity=ice_rate,
@@ -328,9 +329,8 @@ def _week_precip_text(days, any_certain, icon):
     )
     stated = [day.main_text for day in days if day.main_text]
     if stated and (text is None or misses_rate):
-        text = min(stated, key=PRECIPITATION_TEXTS.index)
-        return text, icon_of(text, icon)
-    return text, c_icon
+        return min(stated, key=PRECIPITATION_TEXTS.index)
+    return text
 
 
 def _precipitation(week, icon):
@@ -345,9 +345,10 @@ def _precipitation(week, icon):
     if not days:
         return []
 
-    text, c_icon = _week_precip_text(days, any_certain, icon)
+    text = _week_precip_text(days, any_certain)
     if text is None:
         return None
+    c_icon = icon_of(text, icon)
     seriousness = SERIOUSNESS[text]
     # Certain thunderstorms on enough of the days lead the text and take the icon. On
     # fewer they follow it as possible thunderstorms.

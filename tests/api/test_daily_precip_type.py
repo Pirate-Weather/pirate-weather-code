@@ -10,6 +10,7 @@ from API.constants.model_const import GEPS
 from API.constants.shared_const import ENSEMBLE_MEMBER_COUNTS, MISSING_DATA
 from API.data_inputs import prepare_data_inputs
 from API.hourly.block import build_hourly_block
+from API.PirateConditions import icon_of
 from API.PirateTextHelper import calculate_precip_text, estimate_snow_height
 from tests.helpers.hourly import hourly_block_kwargs
 
@@ -105,19 +106,17 @@ def test_ice_sleet_and_mixed_precip_text(precip_type, other_accum, icon_set, exp
 
     ``other_accum`` is the rain and snow accumulation (mm) next to 2 mm of ice.
     """
-    assert (
-        calculate_precip_text(
-            precipType=precip_type,
-            type="hourly",
-            rainAccum=other_accum,
-            snowAccum=other_accum,
-            sleetAccum=2.0,
-            pop=1.0,
-            icon=icon_set,
-            eff_ice_intensity=0.5,
-        )
-        == expected
+    text = calculate_precip_text(
+        precipType=precip_type,
+        type="hourly",
+        rainAccum=other_accum,
+        snowAccum=other_accum,
+        sleetAccum=2.0,
+        pop=1.0,
+        eff_ice_intensity=0.5,
     )
+
+    assert (text, icon_of(text, icon_set)) == expected
 
 
 @pytest.mark.parametrize(

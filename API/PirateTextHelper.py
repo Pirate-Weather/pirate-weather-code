@@ -41,7 +41,7 @@ from API.constants.text_const import (
     THUNDERSTORM_STRONG_CAP_SHARE,
     VV_THRESHOLDS,
 )
-from API.PirateConditions import PRECIP_TEXTS, icon_of
+from API.PirateConditions import PRECIP_TEXTS
 
 # The rates at which precipitation becomes light, plain and heavy (mm/h)
 LIQUID_LIMITS = tuple(
@@ -96,15 +96,13 @@ def calculate_precip_text(
     snowAccum,
     sleetAccum,
     pop=1,
-    icon="darksky",
-    isDayTime=True,
     # Type-specific peak or instant intensities (mm/h)
     eff_rain_intensity=0,
     eff_snow_intensity=0,
     eff_ice_intensity=0,
 ):
     """
-    Calculates the precipitation text and icon.
+    Calculates the precipitation text. Its icon is in the table of PirateConditions.
     All inputs are expected in SI units (mm/h for intensity, mm for accumulation).
 
     Parameters:
@@ -115,15 +113,12 @@ def calculate_precip_text(
     - snowAccum (float): The snow accumulation during a period in mm
     - sleetAccum (float): The ice/sleet accumulation during a period in mm
     - pop (float): The current probability of precipitation defaulting to 1
-    - icon (str): Which icon set to use - Dark Sky or Pirate Weather
-    - isDayTime (bool): Whether its currently day or night
     - eff_rain_intensity (float): The effective rain intensity in mm/h
     - eff_snow_intensity (float): The effective snow intensity in mm/h
     - eff_ice_intensity (float): The effective ice intensity in mm/h
 
     Returns:
-    - tuple: The summary text and the icon of the precipitation, None for each it
-      doesn't have. Precipitation that is only possible has no Dark Sky icon.
+    - str | None: The summary text, None without precipitation.
     """
     rain_rate = eff_rain_intensity
     snow_rate = eff_snow_intensity
@@ -140,7 +135,7 @@ def calculate_precip_text(
         ice_rate = fill_missing(ice_rate, sleetAccum)
     # Nothing at all (most hours)
     if not (rainAccum or snowAccum or sleetAccum or rain_rate or snow_rate or ice_rate):
-        return None, None
+        return None
 
     # Some past dates have no type for the current conditions
     if precipType not in KNOWN_PRECIP_TYPES:
@@ -192,18 +187,6 @@ def calculate_precip_text(
         type != "week" and (0 < amount < limit or 0 < rate < rate_limit) and not adds_up
     )
 
-    c_icon = None
-    if pop >= PRECIP_PROB_THRESHOLD and (
-        rainAccum > liquid_limit
-        or rain_rate > liquid_rate_limit
-        or snowAccum >= snow_limit
-        or snow_rate > snow_rate_limit
-        or sleetAccum >= liquid_limit
-        or ice_rate > liquid_rate_limit
-        or adds_up
-    ):
-        c_icon = icon_of(PRECIP_TEXTS[precipType][2], icon)
-
     level = 0
     if num_types > 2:
         precipType = PRECIP_TYPES["mixed"]
@@ -214,30 +197,25 @@ def calculate_precip_text(
             rate = peak_rate
             falls = total > 0 or rain_rate > 0 or snow_rate > 0 or ice_rate > 0
         if not falls:
-            return None, c_icon
+            return None
         limits = SNOW_LIMITS if precipType == PRECIP_TYPES["snow"] else LIQUID_LIMITS
         level = bisect_right(limits, rate)
     text = PRECIP_TEXTS[precipType][level]
-    if possible:
-        text = f"possible-{text}"
-    if icon == "pirate" and (possible or precipType != PRECIP_TYPES["mixed"]):
-        c_icon = icon_of(text, icon, isDayTime)
-    return text, c_icon
+    return f"possible-{text}" if possible else text
 
 
-def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set):
+def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type):
     """
     The main precipitation type of a window and the text of the second one.
 
     The type with the largest accumulation leads (mm; snow as depth) and the next
     one follows as plain "medium-..." text. Sleet and freezing rain count together
     as ice, named after the larger of the two (freezing rain on a tie). When rain,
-    snow and ice all fall it is mixed, which the Dark Sky set shows as sleet.
+    snow and ice all fall it is mixed.
 
     Parameters:
     - rain, snow, sleet, freezing_rain (float): Accumulations in mm.
     - common_type (str): The most common hourly type.
-    - icon_set (str): Which icon set to use - Dark Sky or Pirate Weather.
 
     Returns:
     - tuple: (precipitation type, text of the second type or None)
@@ -257,7 +235,7 @@ def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set
         if entry[0] > 0
     ]
     if len(falling) == 3:
-        return PRECIP_TYPES["mixed" if icon_set == "pirate" else "sleet"], None
+        return PRECIP_TYPES["mixed"], None
 
     if len(falling) == 2:
         # On a tie the most common hourly type leads

@@ -6,6 +6,7 @@ from itertools import groupby
 import numpy as np
 
 from API.constants.api_const import PRECIP_TYPES
+from API.PirateConditions import icon_of
 from API.PirateTextHelper import calculate_precip_text
 
 # Number of minutes in an hour
@@ -158,17 +159,17 @@ def calculate_minutely_text(minuteArr, currentIcon, icon):
                 (PRECIP_TYPES["sleet"], PRECIP_TYPES["ice"]),
             )
         )
-        text, c_icon = calculate_precip_text(
+        text = calculate_precip_text(
             first_type,
             "minute",
             0,
             0,
             0,
-            icon=icon,
             eff_rain_intensity=rain,
             eff_snow_intensity=snow,
             eff_ice_intensity=frozen,
         )
+        c_icon = icon_of(text, icon)
 
     # Timing uses the start/end of precipitation as a whole, not each type
     precip_periods = calculate_consecutive_indexes(precip_minutes)
