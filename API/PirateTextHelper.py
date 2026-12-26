@@ -454,7 +454,8 @@ def calculate_thunderstorm_text(
         if value is not None and not math.isnan(value):
             available += points
             share = (value - none_at) / (all_at - none_at)
-            earned += points * max(0.0, min(share, 1.0))
+            if share > 0:
+                earned += points * min(share, 1.0)
 
     if available < THUNDERSTORM_MIN_WEIGHT:
         return None, None

@@ -8,14 +8,6 @@ CLOUD_COVER_THRESHOLDS = {
     "mostly_clear": 0.125,
     "clear": 0.0,
 }
-# Cloud cover thresholds for daily text generation
-CLOUD_COVER_DAILY_THRESHOLDS = {
-    "cloudy": 1.0,
-    "mostly_cloudy": 0.75,
-    "partly_cloudy": 0.50,
-    "mostly_clear": 0.25,
-    "clear": 0.0,
-}
 
 # Precipitation intensity thresholds (mm/h liquid equivalent)
 PRECIP_INTENSITY_THRESHOLDS = {
@@ -59,7 +51,6 @@ WIND_THRESHOLDS = {
 # Other constants
 DEFAULT_VISIBILITY = 10000
 DEFAULT_POP = 1
-DEFAULT_HUMIDITY = 0.5
 PRECIP_PROB_THRESHOLD = 0.25
 
 # CAPE thresholds (J/kg)
@@ -98,11 +89,6 @@ DEWPOINT_DEPRESSION_FOR_STORM = {
     "high": 20,
 }
 
-# Lifted Index threshold
-LIFTED_INDEX_THRESHOLD = -4
-
-# Temperature thresholds
-WARM_TEMPERATURE_THRESHOLD = {"c": 20, "f": 68}
 LIQUID_DENSITY_CONVERSION = 1000
 
 # Snow density and snow height calculation constants

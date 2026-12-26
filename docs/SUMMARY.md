@@ -66,24 +66,17 @@ Adding a completely new summary (e.g., "Slightly Breezy" or "Dust Storm") involv
 
     * **Guidance for PR**: In your PR, specify the new `text` key and provide their English translations, and ideally, translations for other supported languages. The translation library is dynamically loaded by `responseLocal.py`.
 
-3.  **Integrate into API Text Generation (`API/Pirate*Text.py` and Response Builders)**:
+3.  **Integrate into API Text Generation (`API/PirateTextHelper.py`)**:
 
-    * **Modify `calculate_*_text` Function**: In the appropriate text generation file (`API/PirateText.py`, `API/PirateMinutelyText.py`, `API/PirateDailyText.py`, or `API/PirateWeeklyText.py`), add a new `elif` (or `if`, if it's a high-priority condition) block for your new summary.
+    What holds in one hour, its words, its icon and how serious it is are decided once in `API/PirateTextHelper.py`, for the hourly, daily and weekly summaries alike.
 
-        * Place this block strategically within the `if/elif` chain, considering its priority relative to other summaries. For instance, "Dust Storm" might have a higher priority than "Cloudy."
+    * **Say what the condition is**: add it to `CONDITIONS` with its seriousness (1 to `SEVERE`) and its icon in either icon set, and to `VISIBILITY_TEXTS` or `WIND_TEXTS`, mildest first.
 
-        * Assign your chosen `text` identifier and `icon` identifier within this new block.
+    * **Say when it holds**: add the rule to `calculate_vis_text` or the limit to `WIND_THRESHOLDS` in `API/constants/text_const.py`. The hours, days and weeks then pick it up.
 
-        * **Example**:
+    * **Check the wind**: wind hides fog, mist, haze and smoke, in `calculate_text` for an hour and in `_foggy_periods` (`API/PirateDailyText.py`) for a part of the day. A condition that comes with wind, such as a dust storm, needs an exception in both.
 
-            ```python
-            # In calculate_text function (PirateText.py)
-            elif (weather_data["windSpeed"] > (15 * windUnit)) and (weather_data["visibility"] < (5000 * visUnits)):
-                hourText = "dusty"
-                hourIcon = "dusty"
-            ```
-
-        * **Icon Guidelines**: Please try to stick to the existing icon fields (`clear-day`, `clear-night`, `rain`, `snow`, `sleet`, `wind`, `fog`, `cloudy`, `partly-cloudy-day`, `partly-cloudy-night`, `thunderstorm`, `hail`, `mixed`) and if needed you can add a new icon to be accessible only when the `icon=pirate` query string is included in the API request. A new icon not accessible by the `icon=pirate` query string parameter should only be added if an existing icon does not accurately match the summary you are trying to add.
+    * **Icon Guidelines**: Please try to stick to the existing icon fields (`clear-day`, `clear-night`, `rain`, `snow`, `sleet`, `wind`, `fog`, `cloudy`, `partly-cloudy-day`, `partly-cloudy-night`, `thunderstorm`, `hail`, `mixed`) and if needed you can add a new icon to be accessible only when the `icon=pirate` query string is included in the API request. A new icon not accessible by the `icon=pirate` query string parameter should only be added if an existing icon does not accurately match the summary you are trying to add.
 
     * **Update Response Builder Integration**:
 

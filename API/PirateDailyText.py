@@ -14,15 +14,18 @@
 #          6pm-6am (evening, night)
 #        - next 24 hours (mode "hour"): from the current hour, with today-/
 #          tomorrow- prefixes, so the first and last periods can be partial
-#   2. Aggregate each period (accumulations, maxima, hours of fog/wind/storms).
-#   3. Decide which periods have precipitation, thunderstorms, fog and wind,
-#      and the most common cloud cover.
-#   4. Build the precipitation/thunderstorm text for the whole window.
-#   5. Describe when each condition happens with a time phrase
-#      (_get_time_phrase), e.g. ["until", "evening"].
-#   6. Keep the one or two most important conditions and give each its own
-#      sentence, followed by the expected precipitation amount when it is
+#   2. HourColumns describes every hour and every part of the day once, for all
+#      windows that hold it: accumulations, maxima, hours of fog, wind and storms.
+#   3. Decide which periods have precipitation (_precipitation_condition, with its
+#      thunderstorms), fog and wind, and describe when each happens with a time
+#      phrase (_get_time_phrase), e.g. ["until", "evening"]. Without any of them
+#      describe the sky (_sky_condition).
+#   4. Keep the two or three most serious conditions (_most_serious) and give each
+#      its own sentence, followed by the expected precipitation amount when it is
 #      significant.
+#   5. Take the icon of the first condition that has one.
+# What counts as rain, fog, wind or a storm in one hour, the words and the icons are
+# in PirateTextHelper, shared with the hourly and weekly summaries.
 import bisect
 import datetime
 import functools
@@ -369,7 +372,8 @@ DRY = PartPrecipitation(
 
 
 def _kept(method):
-    """Keeps what a method of HourColumns returns, for the next window that asks."""
+    """Keeps what a method of HourColumns returns, for the next window that asks. No
+    functools.cache, which would keep every forecast alive."""
 
     @functools.wraps(method)
     def kept(self, *args):
@@ -397,6 +401,7 @@ class HourColumns:
         """``fields`` holds an array per attribute of HOUR_FIELDS, NaN where missing.
         ``mixed_freezing_rain`` is the freezing-rain part of a mixed GEPS/REPS
         hour's ice; the rest is sleet."""
+        self.fields = fields
         for name, values in fields.items():
             setattr(self, name, values.tolist())
         self.time = list(time)
@@ -420,6 +425,7 @@ class HourColumns:
         # Whether anything falls at all, missing values included
         rates = (fields["rain_rate"], fields["snow_rate"], fields["ice_rate"])
         self.falls = np.any((rain, snow, ice, *rates), axis=0).tolist()
+        self.has_accum = ((rain > 0) | (snow > 0) | (ice > 0)).tolist()
 
         # An hour's ice is sleet or freezing rain; a mixed hour holds both
         types = np.array(self.precip_type, dtype=object)
@@ -498,34 +504,45 @@ class HourColumns:
         """The hours [start, end) as one summary window."""
         return HourWindow(self, start, min(end, len(self)))
 
-    @_kept
-    def thunder(self, row):
-        """The thunderstorm text of an hour by all available stability indices, None
-        without thunderstorms."""
-        return calculate_thunderstorm_text(
-            self.cape[row],
-            pop=self.pop[row],
-            lifted_index=self.lifted_index[row],
-            cin=self.cin[row],
-            vertical_velocity=self.vertical_velocity[row],
-            k_index=self.k_index[row],
-            dewpoint=self.dew[row],
-            temperature=self.temp[row],
-        )[0]
+    @functools.cached_property
+    def storms(self):
+        """The thunderstorm text of each hour by all available stability indices, None
+        without thunderstorms or without likely precipitation, which they need."""
+        return [
+            calculate_thunderstorm_text(
+                self.cape[row],
+                pop=self.pop[row],
+                lifted_index=self.lifted_index[row],
+                cin=self.cin[row],
+                vertical_velocity=self.vertical_velocity[row],
+                k_index=self.k_index[row],
+                dewpoint=self.dew[row],
+                temperature=self.temp[row],
+            )[0]
+            if self.has_accum[row] and self.pop[row] >= PRECIP_PROB_THRESHOLD
+            else None
+            for row in range(len(self))
+        ]
 
-    @_kept
-    def accum_error(self, row):
-        """The accumulation error of an hour as (total, mm), the total being "rain",
-        "snow" (as depth) or "ice", or None without error data. Only the error of
-        the hour's own precipitation type counts."""
-        error_mm = self.error[row]
-        total = TOTAL_OF_TYPE.get(self.precip_type[row])
-        if total is None or math.isnan(error_mm) or not getattr(self, total)[row] > 0:
-            return None
-        # Snow as depth; if the temperature is missing, the error directly
-        if total == "snow" and not math.isnan(self.temp[row]):
-            error_mm = estimate_snow_height(error_mm, self.temp[row], self.wind[row])
-        return total, error_mm
+    @functools.cached_property
+    def accum_errors(self):
+        """The accumulation error (mm) of each hour, 0.0 without one, and which hours
+        have one, keyed by the total it belongs to: "rain", "snow" (as depth) or
+        "ice". Only the error of the hour's own precipitation type counts."""
+        totals = np.array(
+            [TOTAL_OF_TYPE.get(precip_type) for precip_type in self.precip_type]
+        )
+        error, temp = self.fields["error"], self.fields["temp"]
+        errors = {}
+        for total in ("rain", "snow", "ice"):
+            has_error = (totals == total) & (self.fields[total] > 0) & ~np.isnan(error)
+            value = error
+            if total == "snow" and has_error.any():
+                # As depth; if the temperature is missing, the error directly
+                depth = estimate_snow_height(error, temp, self.fields["wind"])
+                value = np.where(np.isnan(temp), error, depth)
+            errors[total] = np.where(has_error, value, 0.0).tolist(), has_error.tolist()
+        return errors
 
     @_kept
     def day_runs(self, time_zone):
@@ -539,12 +556,13 @@ class HourColumns:
                 datetime.datetime.fromtimestamp(t, zone).utcoffset() for t in self.time
             ]
         seconds = np.array([offset.total_seconds() for offset in offsets])
-        local_hours = (np.array(self.time) + seconds) // 3600
-        # Parts of the day counted from the epoch
-        parts = (local_hours // HOURS_PER_PART).astype(int)
-        firsts = np.flatnonzero(np.diff(parts, prepend=parts[0] - 1)).tolist()
+        # Parts of the day in local time, counted from the epoch
+        parts = (np.array(self.time) + seconds) // (3600 * HOURS_PER_PART)
+        firsts = [0, *(np.flatnonzero(parts[1:] != parts[:-1]) + 1).tolist()]
+        num_parts = len(PARTS_OF_DAY)
         return [
-            (row, *divmod(int(parts[row]), len(PARTS_OF_DAY))[::-1]) for row in firsts
+            (row, int(part) % num_parts, int(part) // num_parts)
+            for row, part in zip(firsts, parts[firsts].tolist())
         ]
 
     @_kept
@@ -558,14 +576,17 @@ class HourColumns:
         known_cloud = [cover for cover in cloud if not math.isnan(cover)]
         missing = len(known_cloud) * 2 < len(cloud)
         wind = pick(self.wind)
+        # From 0.0, so a missing (NaN) hour never replaces the maximum
+        max_wind = max([0.0, *wind])
+        light_wind = WIND_THRESHOLDS["light"]
+        windy = max_wind >= light_wind
         foggy = [level for level in pick(self.visibility) if level]
         return PartOfDay(
             num_hours=len(cloud),
             cloud_cover=0.0 if missing else statistics.median(known_cloud),
             cloud_cover_missing=missing,
-            # From 0.0, so a missing (NaN) hour never replaces the maximum
-            max_wind=max([0.0, *wind]),
-            windy_hours=sum(speed >= WIND_THRESHOLDS["light"] for speed in wind),
+            max_wind=max_wind,
+            windy_hours=sum(speed >= light_wind for speed in wind) if windy else 0,
             foggy_hours=len(foggy),
             visibility=max(foggy, default=0),
         )
@@ -582,21 +603,14 @@ class HourColumns:
         ]
         if not rows:
             return DRY
+        first, end = rows[0], rows[-1] + 1
+        is_slice = end - first == len(rows)
 
         def pick(values):
-            return [values[row] for row in rows]
+            return values[first:end] if is_slice else [values[row] for row in rows]
 
-        accum_rows = [
-            row
-            for row in rows
-            if self.rain[row] > 0 or self.snow[row] > 0 or self.ice[row] > 0
-        ]
-        # Thunderstorms need likely precipitation
-        storms = [
-            self.thunder(row)
-            for row in accum_rows
-            if self.pop[row] >= PRECIP_PROB_THRESHOLD
-        ]
+        accum_rows = [row for row in rows if self.has_accum[row]]
+        storms = [text for text in pick(self.storms) if text]
         return PartPrecipitation(
             amounts={
                 "rain": _sequential_sum(pick(self.rain)),
@@ -610,8 +624,8 @@ class HourColumns:
             ),
             wet_hours=sum(pick(self.wet)),
             types=[self.precip_type[row] for row in accum_rows],
-            max_pop=max([0.0, *[self.pop[row] for row in accum_rows]]),
-            storm_hours=len(storms) - storms.count(None),
+            max_pop=max((self.pop[row] for row in accum_rows), default=0.0),
+            storm_hours=len(storms),
             has_certain_storm="thunderstorm" in storms,
         )
 
@@ -708,12 +722,11 @@ class HourWindow:
             "snow": _sequential_sum(cols.snow[hours]),
             "ice": _sequential_sum(cols.ice[hours]),
         }
-        errors = {}
-        for row in range(self.start, self.end):
-            hour_error = cols.falls[row] and cols.accum_error(row)
-            if hour_error:
-                total, error_mm = hour_error
-                errors[total] = errors.get(total, 0.0) + error_mm
+        errors = {
+            total: _sequential_sum(error_mm[hours])
+            for total, (error_mm, has_error) in cols.accum_errors.items()
+            if any(has_error[hours])
+        }
         freezing_rain = _sequential_sum(cols.freezing_rain[hours])
         is_sleet = _sequential_sum(cols.sleet[hours]) > freezing_rain
         return totals, errors, "medium-sleet" if is_sleet else "medium-freezing-rain"
@@ -1212,14 +1225,10 @@ def _precipitation_condition(day, joining):
         if not storm_periods:
             return None
         # Without precipitation text (a missing amount) the storms stand alone
-        periods = storm_periods
-        text = storm_text
-        for other_periods, other_text in joining:
-            if other_periods == periods:
-                text = ["and", text, other_text]
+        text = _join_same_periods(storm_text, storm_periods, joining)
         return _Condition(
-            periods,
-            _sentence(day, text, periods, for_night=True),
+            storm_periods,
+            _sentence(day, text, storm_periods, for_night=True),
             storm_icon,
             SEVERE if certain_storm else 1,
         )
@@ -1249,9 +1258,7 @@ def _precipitation_condition(day, joining):
     )
     if manner:
         text = [manner, text]
-    for other_periods, other_text in joining:
-        if other_periods == periods:
-            text = ["and", text, other_text]
+    text = _join_same_periods(text, periods, joining)
 
     # Thunderstorms in only some of the precipitation periods are attached to it:
     # "Rain, with possible thunderstorms starting in the afternoon." Listing both
@@ -1283,6 +1290,14 @@ def _precipitation_condition(day, joining):
         SEVERE if certain_storm else rain.severity,
         rain.amount,
     )
+
+
+def _join_same_periods(text, periods, joining):
+    """Adds the wind and fog that happen in exactly the same periods: "rain and windy"."""
+    for other_periods, other_text in joining:
+        if other_periods == periods:
+            text = ["and", text, other_text]
+    return text
 
 
 def _what_falls(day, falls, periods, mentioned):
