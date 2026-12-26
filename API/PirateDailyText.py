@@ -80,6 +80,7 @@ from API.PirateConditions import (
     Condition,
     choose_sentences,
     icon_of,
+    is_dense_fog,
     is_too_wet_for_fog,
     join_sentences,
     join_with_and,
@@ -172,14 +173,14 @@ def _median(values):
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def _strongest_that_lasts(texts, mild_to_severe):
+def _strongest_that_lasts(texts, mild_to_severe, one_hour_is_enough):
     """The strongest of the texts of a part of the day's hours (None for hours without),
     or None when fewer than CONDITION_MIN_HOURS or half of a shorter part have one."""
     found = [text for text in texts if text]
     if not found:
         return None
     min_hours = min(CONDITION_MIN_HOURS, len(texts) / 2)
-    if len(found) < min_hours:
+    if len(found) < min_hours and not one_hour_is_enough:
         return None
     return max(found, key=mild_to_severe.index)
 
@@ -301,6 +302,7 @@ class HourColumns:
         visibility = fields["vis"].tolist()
         wind = fields["wind"].tolist()
         self.visibility_texts = [None] * len(self.time)
+        self.dense_fog = [False] * len(self.time)
         for row in np.flatnonzero(fields["vis"] < MIST_THRESHOLD_METERS).tolist():
             text = visibility_text(
                 visibility[row],
@@ -316,6 +318,7 @@ class HourColumns:
                 self.pop[row],
             ):
                 self.visibility_texts[row] = text
+                self.dense_fog[row] = is_dense_fog(text, visibility[row])
         self.wind_texts = [
             wind_text(speed, gust) for speed, gust in zip(wind, fields["gust"].tolist())
         ]
@@ -447,8 +450,14 @@ class HourColumns:
             num_hours=len(cloud),
             cloud_cover=0.0 if cloud_cover_missing else _median(known_cloud),
             cloud_cover_missing=cloud_cover_missing,
-            visibility_text=_strongest_that_lasts(visibility_texts, VISIBILITY_TEXTS),
-            wind_text=_strongest_that_lasts(wind_texts, WIND_TEXTS),
+            visibility_text=_strongest_that_lasts(
+                visibility_texts,
+                VISIBILITY_TEXTS,
+                one_hour_is_enough=any(pick(self.dense_fog)),
+            ),
+            wind_text=_strongest_that_lasts(
+                wind_texts, WIND_TEXTS, one_hour_is_enough="heavy-wind" in wind_texts
+            ),
         )
         return self._parts[spans]
 

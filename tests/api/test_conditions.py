@@ -1,9 +1,13 @@
 """What no summary may get wrong, whatever the weather: words that can't be translated,
 icons nobody draws, and severe weather that is left out."""
 
+import random
+
 import pytest
 
-from API.PirateConditions import CONDITIONS, icon_of
+from API.PirateConditions import CONDITIONS, icon_of, leaves
+from API.PirateDailyText import calculate_day_text
+from tests.helpers.text import BASE_TIME, HOUR, make_hours
 
 # The icons apps know (docs/SUMMARY.md, and the Pirate set's additions)
 DARK_SKY_ICONS = {
@@ -41,3 +45,94 @@ def test_every_text_has_translations_and_icons():
         for is_day in (True, False):
             assert icon_of(text, "darksky", is_day) in DARK_SKY_ICONS | {None}
             assert icon_of(text, "pirate", is_day) in PIRATE_ICONS | {None}
+
+
+LIKELY_RAIN = {"precipType": "rain", "precipProbability": 0.95}
+# Severe weather of an hour, and the texts of which a summary has to say one
+SEVERE_HOURS = (
+    ({"windSpeed": 22.0}, {"heavy-wind"}),
+    ({"windSpeed": 12.0, "windGust": 31.0}, {"heavy-wind"}),
+    ({"windSpeed": 1.0, "visibility": 200, "dewPoint": 24.5}, {"fog"}),
+    (
+        {
+            **LIKELY_RAIN,
+            "rainIntensity": 6.0,
+            "liquidAccumulation": 6.0,
+            "cape": 5000,
+        },
+        {"thunderstorm"},
+    ),
+    (
+        {**LIKELY_RAIN, "rainIntensity": 30.0, "liquidAccumulation": 30.0},
+        {"heavy-rain", "thunderstorm"},
+    ),
+    (
+        {
+            "precipType": "snow",
+            "precipProbability": 0.95,
+            "rainIntensity": 0.0,
+            "liquidAccumulation": 0.0,
+            "snowIntensity": 50.0,
+            "snowAccumulation": 50.0,
+        },
+        {"heavy-snow"},
+    ),
+    (
+        {
+            "precipType": "ice",
+            "precipProbability": 0.95,
+            "rainIntensity": 0.0,
+            "liquidAccumulation": 0.0,
+            "iceIntensity": 0.5,
+            "iceAccumulation": 0.5,
+        },
+        {"very-light-freezing-rain", "light-freezing-rain"},
+    ),
+)
+PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
+# What the rest of the day can be like
+OTHER_WEATHER = (
+    {},
+    {"windSpeed": 8.0},
+    {"windSpeed": 12.0},
+    {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 23.0},
+    {"visibility": 3000, "dewPoint": 10.0},
+    {
+        "precipType": "rain",
+        "precipProbability": 0.15,
+        "rainIntensity": 0.5,
+        "liquidAccumulation": 0.5,
+    },
+)
+
+
+def _day_with_a_severe_hour(seed):
+    """24 hours from 06:00 with other weather in every part of the day, and one to three
+    severe hours, which can be in two parts."""
+    generator = random.Random(seed)
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, temperature=25.0)
+    for part in range(4):
+        weather = generator.choice(OTHER_WEATHER)
+        for hour in hours[part * 6 : part * 6 + 6]:
+            hour.update(weather)
+    severe, expected = generator.choice(SEVERE_HOURS)
+    start = generator.randrange(22)
+    severe_hours = range(start, start + generator.choice((1, 2, 3)))
+    for index in severe_hours:
+        hours[index].update(severe)
+    return hours, severe_hours, expected
+
+
+def test_severe_weather_is_always_said():
+    """The promise of the summaries: very strong wind, dense fog, a certain thunderstorm,
+    freezing rain and heavy rain or snow are said from a single hour on, whatever else
+    happens. "Drizzle and windy" for a day with a hurricane's gusts is the failure to
+    prevent."""
+    for seed in range(400):
+        hours, _, expected = _day_with_a_severe_hour(seed)
+
+        _, day_text = calculate_day_text(hours, True, "UTC", "day")
+        _, next_24_hours = calculate_day_text(hours, True, "UTC", "hour")
+
+        assert expected & set(leaves(day_text)), seed
+        assert expected & set(leaves(next_24_hours)), seed

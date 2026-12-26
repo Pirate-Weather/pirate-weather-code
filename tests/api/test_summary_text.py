@@ -1482,6 +1482,20 @@ def _sentences(text):
             ],
             id="windy-day-with-a-very-windy-evening",
         ),
+        # A real day of six hours at 10-12 m/s lost its wind to an hour of dense fog
+        pytest.param(
+            [
+                (0, 12, {"windSpeed": 11.0}),
+                (0, 5, LIGHT_RAIN),
+                (20, 21, DENSE_FOG),
+            ],
+            [
+                ["during", "light-rain", "morning"],
+                ["until", "medium-wind", "evening"],
+                ["during", "fog", "night"],
+            ],
+            id="hour-of-fog-in-a-windy-day",
+        ),
     ],
 )
 def test_what_a_day_says(changes, expected):

@@ -17,6 +17,7 @@ from typing import NamedTuple
 from API.constants.api_const import PRECIP_TYPES
 from API.constants.text_const import (
     CLOUD_COVER_THRESHOLDS,
+    DENSE_FOG_THRESHOLD_METERS,
     FOG_MAX_LIQUID_INTENSITY,
     FOG_MAX_SNOW_INTENSITY,
     FOG_THRESHOLD_METERS,
@@ -230,6 +231,11 @@ def visibility_text(visibility, temperature, dew_point, wind_speed, smoke):
     if spread > TEMP_DEWPOINT_SPREAD_FOR_MIST:
         return "haze"
     return "mist" if is_calm else None
+
+
+def is_dense_fog(text, visibility):
+    """Whether an hour's fog is dense enough (m) to be said of a day from one hour."""
+    return text == "fog" and visibility < DENSE_FOG_THRESHOLD_METERS
 
 
 def is_too_wet_for_fog(rain_rate, snow_rate, ice_rate, chance):

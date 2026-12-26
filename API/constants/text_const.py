@@ -36,6 +36,7 @@ HALF_DAY_PRECIP_ACCUM_TEXT_THRESHOLD_MM = 0.25  # (mm rain/sleet)
 
 # Visibility thresholds (metres)
 FOG_THRESHOLD_METERS = 1000
+DENSE_FOG_THRESHOLD_METERS = 500
 MIST_THRESHOLD_METERS = 5000
 # PM2.5 from which low visibility is smoke (µg/m³)
 SMOKE_CONCENTRATION_THRESHOLD_UGM3 = 25
@@ -58,7 +59,7 @@ WIND_THRESHOLDS = {
 WIND_GUST_HEAVY_THRESHOLD = 25.0
 
 # Hours of wind, fog, mist, haze or smoke that a part of the day needs to have it named
-# there, or half of a shorter part
+# there, or half of a shorter part. One hour of dense fog or very strong wind is enough.
 CONDITION_MIN_HOURS = 3
 # "Windy" is said beside "very windy" when it covers at least this many times its parts of
 # the day, or days of a week. "Very windy until night. Windy throughout the day" says
