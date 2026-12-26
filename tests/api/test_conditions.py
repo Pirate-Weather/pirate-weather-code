@@ -123,16 +123,52 @@ def _day_with_a_severe_hour(seed):
     return hours, severe_hours, expected
 
 
+def _parts_named(text, wanted):
+    """The indices of the parts of the day of which a summary says a ``wanted`` text."""
+    if isinstance(text, str):
+        return set(range(4)) if text in wanted else set()
+    kind, said, *names = text
+    if kind == "accompanied-by":
+        # "Rain in the evening, with thunderstorms": a bare storm has the parts of the rain
+        if names[0] in wanted:
+            return _parts_named(said, set(leaves(said)))
+        return _parts_named(said, wanted) | _parts_named(names[0], wanted)
+    if kind in ("sentence", "multiple-sentences", "and"):
+        return set().union(*(_parts_named(part, wanted) for part in text[1:]))
+    if kind == "of-expected" or not wanted & set(leaves(said)):
+        return set()
+    parts = [PARTS_OF_DAY.index(name) for name in leaves(names) if name in PARTS_OF_DAY]
+    if kind == "until" or "tapering-off" in said:
+        return set(range(parts[0] + (kind == "during")))
+    if kind == "starting":
+        return set(range(parts[0], 4))
+    if kind == "starting-continuing-until":
+        return set(range(parts[0], parts[1]))
+    if kind == "until-starting-again":
+        return set(range(parts[0])) | set(range(parts[1], 4))
+    # "during" its parts, or the whole day
+    return set(parts) or set(range(4))
+
+
 def test_severe_weather_is_always_said():
     """The promise of the summaries: very strong wind, dense fog, a certain thunderstorm,
-    freezing rain and heavy rain or snow are said from a single hour on, whatever else
-    happens. "Drizzle and windy" for a day with a hurricane's gusts is the failure to
+    freezing rain and heavy rain or snow are said from a single hour on and of the right
+    part of the day, whatever else happens. "Drizzle and windy" for a day with a
+    hurricane's gusts, or a storm named in the wrong half of the day, is the failure to
     prevent."""
     for seed in range(400):
-        hours, _, expected = _day_with_a_severe_hour(seed)
+        hours, severe_hours, expected = _day_with_a_severe_hour(seed)
+        severe_parts = {index // 6 for index in severe_hours}
 
         _, day_text = calculate_day_text(hours, True, "UTC", "day")
         _, next_24_hours = calculate_day_text(hours, True, "UTC", "hour")
 
-        assert expected & set(leaves(day_text)), seed
+        assert severe_parts <= _parts_named(day_text, expected), seed
+        for half, start in ((0, 0), (1, 12)):
+            _, half_text = calculate_day_text(
+                hours[start : start + 12], half == 0, "UTC", "daily", half_day=True
+            )
+            parts_of_half = {half * 2, half * 2 + 1}
+            named = _parts_named(half_text, expected)
+            assert severe_parts & parts_of_half <= named, seed
         assert expected & set(leaves(next_24_hours)), seed

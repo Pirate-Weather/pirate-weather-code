@@ -64,6 +64,7 @@ from API.constants.text_const import (
     PERSISTENT_PRECIP_PERIOD_FRACTION,
     PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
+    SNOW_INTENSITY_THRESHOLDS,
     SNOW_TO_LIQUID_RATIO,
     TAPERING_OFF_END_FRACTION,
     TAPERING_OFF_HOURS,
@@ -845,13 +846,15 @@ def _precipitation(day, others):
     # Keep a period with thunderstorms that accompany the precipitation, or they
     # would be described in a period the precipitation isn't ("rain from afternoon
     # until night, with thunderstorms in the morning"). Storms that replace the
-    # precipitation text are trimmed along with it.
+    # precipitation text are trimmed along with it, but never a period with a severe
+    # hour: heavy snow from 22:00 to 01:00 is "starting in the evening".
+    severe_periods = [idx for idx in periods if _has_severe_hour(falls[idx])]
     periods, manner = _how_it_falls(
         day,
         falls,
         min_pop,
         periods,
-        keep=[] if storms_match else storm_periods,
+        keep=severe_periods if storms_match else storm_periods + severe_periods,
         hedged=hedged,
         others=others,
     )
@@ -949,6 +952,18 @@ def _what_falls(day, falls, periods, mentioned):
         )
 
     return text, second, amount
+
+
+def _has_severe_hour(part):
+    """Whether an hour of a PartPrecipitation has something that CONDITIONS calls severe:
+    a certain thunderstorm, plain or heavy rain or snow, or any sleet or freezing rain."""
+    rain_rate, snow_rate, ice_rate = part.rates
+    return (
+        "thunderstorm" in part.storms
+        or rain_rate >= PRECIP_INTENSITY_THRESHOLDS["mid"]
+        or snow_rate >= SNOW_INTENSITY_THRESHOLDS["mid"]
+        or ice_rate > 0
+    )
 
 
 def _how_it_falls(day, falls, min_pop, periods, *, keep, hedged, others):
