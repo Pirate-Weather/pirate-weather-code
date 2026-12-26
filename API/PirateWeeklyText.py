@@ -265,37 +265,63 @@ def _wind_and_fog(week, icon):
     What the week could say of fog, smoke, mist or haze, and of the wind: what at least
     WEEK_CONDITION_MIN_DAYS have, or one day when it is severe. Read from each day's
     summary rather than its icon, which in the Dark Sky set is "fog" for mist, haze and
-    smoke as well. As in a day, the strongest text is said of all its days.
+    smoke as well.
     """
     visibility = {day.index: day.visibility_text for day in week if day.visibility_text}
     wind = {day.index: day.wind_text for day in week if day.wind_text}
 
     conditions = []
-    if visibility:
-        text = max(visibility.values(), key=VISIBILITY_TEXTS.index)
-        conditions.append(
-            Condition(list(visibility), text, SERIOUSNESS[text], icon_of(text, icon))
-        )
-    # But only the days with very strong wind are "very windy"
-    very_windy = [index for index, text in wind.items() if text == "heavy-wind"]
-    other_wind = [text for text in wind.values() if text != "heavy-wind"]
-    if other_wind and len(wind) >= MILDER_CONDITION_MIN_SHARE * len(very_windy):
-        text = max(other_wind, key=WIND_TEXTS.index)
-        is_background = bool(very_windy) and SERIOUSNESS[text] == MILD
-        seriousness = BACKGROUND if is_background else SERIOUSNESS[text]
-        conditions.append(Condition(list(wind), text, seriousness, icon_of(text, icon)))
-    if very_windy:
-        conditions.append(
-            Condition(very_windy, "heavy-wind", SEVERE, icon_of("heavy-wind", icon))
+    for text_by_day, mild_to_severe in (
+        (visibility, VISIBILITY_TEXTS),
+        (wind, WIND_TEXTS),
+    ):
+        if not text_by_day:
+            continue
+        # The strongest text, only on its days
+        strongest = max(text_by_day.values(), key=mild_to_severe.index)
+        days = _days_with(strongest, text_by_day)
+        is_said = (
+            len(days) >= WEEK_CONDITION_MIN_DAYS or SERIOUSNESS[strongest] == SEVERE
         )
 
-    # A condition on fewer days isn't worth a sentence
-    return [
-        condition
-        for condition in conditions
-        if len(condition.periods) >= WEEK_CONDITION_MIN_DAYS
-        or condition.seriousness == SEVERE
+        # The next one, when it covers clearly more days: "Windy throughout the week. Very
+        # windy on Monday." A breeze or mist is only background to what is said.
+        milder_texts = [
+            text for index, text in text_by_day.items() if index not in days
+        ]
+        if milder_texts:
+            milder = max(milder_texts, key=mild_to_severe.index)
+            milder_days = _days_with(milder, text_by_day)
+            seriousness = SERIOUSNESS[milder]
+            if is_said and seriousness == MILD:
+                seriousness = BACKGROUND
+            if len(milder_days) >= MILDER_CONDITION_MIN_SHARE * len(days):
+                conditions.append(
+                    Condition(milder_days, milder, seriousness, icon_of(milder, icon))
+                )
+        if is_said:
+            conditions.append(
+                Condition(
+                    days, strongest, SERIOUSNESS[strongest], icon_of(strongest, icon)
+                )
+            )
+    return conditions
+
+
+def _days_with(text, text_by_day):
+    """The days with a text or a more serious one. Unless it is severe, a milder day
+    between them is skipped when most have it: "windy throughout the week" with one
+    breezy day."""
+    seriousness = SERIOUSNESS[text]
+    days = [
+        index
+        for index, day_text in text_by_day.items()
+        if SERIOUSNESS[day_text] >= seriousness
     ]
+    if seriousness == SEVERE:
+        return days
+    days_between = [index for index in text_by_day if days[0] <= index <= days[-1]]
+    return days_between if len(days) * 2 > len(days_between) else days
 
 
 def _week_precip_text(days, any_certain):

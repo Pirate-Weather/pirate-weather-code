@@ -868,8 +868,11 @@ WINDY = ["during", "medium-wind", "afternoon"]
         ),
         pytest.param(
             {3: MIST, 5: FOG},
-            [["during", "fog", ["and", "monday", "wednesday"]]],
-            id="most-severe-of-the-kind",
+            [
+                ["during", "mist", ["and", "monday", "wednesday"]],
+                ["during", "fog", "wednesday"],
+            ],
+            id="each-word-on-its-days",
         ),
         pytest.param(
             {1: BREEZY, 2: BREEZY},
@@ -1583,6 +1586,35 @@ def _wet(precip_type, text, amount, rate, wind=None):
             ],
             "wind",
             id="trace-of-drizzle-in-a-breezy-week",
+        ),
+        # Gave way to "Very windy on Sunday"
+        pytest.param(
+            {
+                **dict.fromkeys(range(8), _dry("medium-wind")),
+                2: _dry("heavy-wind"),
+                4: _wet("rain", "medium-rain", 20, 5.0, wind="medium-wind"),
+            },
+            [
+                ["for-week", "medium-wind"],
+                ["during", "heavy-wind", "sunday"],
+                ["during", "medium-rain", "tuesday"],
+            ],
+            "wind",
+            id="one-very-windy-day-in-a-windy-week",
+        ),
+        # Two windy days made the whole breezy week windy
+        pytest.param(
+            {
+                **dict.fromkeys(range(8), _dry("light-wind")),
+                4: _dry("medium-wind"),
+                5: _dry("medium-wind"),
+            },
+            [
+                ["for-week", "light-wind"],
+                ["during", "medium-wind", ["and", "tuesday", "wednesday"]],
+            ],
+            "wind",
+            id="windy-on-its-days",
         ),
     ],
 )
