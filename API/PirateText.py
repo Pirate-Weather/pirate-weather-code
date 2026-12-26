@@ -125,7 +125,7 @@ def calculate_text(
         wind_speed,
         hourObject.get("smoke", MISSING_DATA),
     )
-    windy_text = wind_text(wind_speed)
+    windy_text = wind_text(wind_speed, hourObject.get("windGust", MISSING_DATA))
     sky_text = SKY_TEXTS[sky_level(cloud_cover)]
 
     return _say(

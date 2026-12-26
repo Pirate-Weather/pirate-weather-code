@@ -18,6 +18,7 @@ from API.legacy.summary import (
     build_hourly_summary,
     build_minutely_summary,
 )
+from API.PirateConditions import join_sentences
 from API.PirateDailyText import HourColumns, calculate_day_text
 from API.PirateMinutelyText import calculate_minutely_text
 from API.PirateText import calculate_text
@@ -683,7 +684,10 @@ def test_daily_visibility_word_comes_from_an_hour(foggy_hours, expected):
             {"windSpeed": 7.0},
             {"windSpeed": 25.0},
             (7, 8),
-            ["for-day", ["and", "light-clouds", "heavy-wind"]],
+            [
+                ["for-day", ["and", "light-clouds", "light-wind"]],
+                ["during", "heavy-wind", "afternoon"],
+            ],
             id="two-hours-of-violent-wind",
         ),
         # 10:00-14:00, two hours on each side of noon
@@ -691,33 +695,33 @@ def test_daily_visibility_word_comes_from_an_hour(foggy_hours, expected):
             {"windSpeed": 7.0},
             {"windSpeed": 12.0},
             (4, 5, 6, 7),
-            ["for-day", ["and", "light-clouds", "medium-wind"]],
+            [["for-day", ["and", "light-clouds", "medium-wind"]]],
             id="windy-across-noon",
         ),
         pytest.param(
             {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0},
             {"visibility": 200},
             (4, 5, 6, 7),
-            ["for-day", "fog"],
+            [["for-day", "fog"]],
             id="dense-fog-across-noon",
         ),
         pytest.param(
             {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0},
             {"visibility": 100},
             (1, 2),
-            ["for-day", "fog"],
+            [["for-day", "fog"]],
             id="two-hours-of-dense-fog",
         ),
     ],
 )
 def test_short_severe_wind_or_fog_sets_the_word(base, severe, severe_hours, expected):
     """A dangerous spell keeps its word however short it is, and whichever periods
-    of the day it falls in."""
+    of the day it falls in. Very strong wind doesn't lend its word to the rest."""
     hours = make_hours(24, BASE_TIME + 6 * HOUR, **base)
     for i in severe_hours:
         hours[i].update(severe)
 
-    assert calculate_day_text(hours, True, "UTC", "day")[1] == ["sentence", expected]
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == join_sentences(expected)
 
 
 @pytest.mark.parametrize(
@@ -1379,6 +1383,14 @@ DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
             "wind",
             id="icon-of-the-most-serious",
         ),
+        # Hurricane Ian at Fort Myers read "windy" like any blustery day
+        pytest.param(
+            "hour",
+            {"windSpeed": 14.0, "windGust": 36.0},
+            ["and", "heavy-wind", "light-clouds"],
+            "wind",
+            id="violent-gusts",
+        ),
     ],
 )
 def test_what_an_hour_says(kind, conditions, expected, expected_icon):
@@ -1434,6 +1446,41 @@ def _sentences(text):
             [(0, 6, DENSE_FOG), (3, 4, {"windSpeed": 7.0})],
             [["during", "fog", "morning"]],
             id="breezy-hour-in-the-fog",
+        ),
+        # Two violent hours made a breezy day "very windy throughout the day"
+        pytest.param(
+            [(0, 24, {"windSpeed": 7.0}), (6, 12, {"windSpeed": 20.0})],
+            [
+                ["for-day", ["and", "light-clouds", "light-wind"]],
+                ["during", "heavy-wind", "afternoon"],
+            ],
+            id="very-windy-in-one-part",
+        ),
+        # Readers preferred "very windy throughout" from two parts of a windy day on, and
+        # to hear of the wind once when it is only one part
+        pytest.param(
+            [
+                (0, 24, {"windSpeed": 12.0}),
+                (0, 3, LIGHT_RAIN),
+                (12, 24, {"windGust": 30.0}),
+            ],
+            [
+                ["for-day", ["and", "light-clouds", "heavy-wind"]],
+                ["during", "light-rain", "morning"],
+            ],
+            id="windy-day-with-a-very-windy-evening-and-night",
+        ),
+        pytest.param(
+            [
+                (0, 24, {"windSpeed": 12.0}),
+                (0, 3, LIGHT_RAIN),
+                (12, 15, {"windGust": 30.0}),
+            ],
+            [
+                ["during", "light-rain", "morning"],
+                ["during", "heavy-wind", "evening"],
+            ],
+            id="windy-day-with-a-very-windy-evening",
         ),
     ],
 )

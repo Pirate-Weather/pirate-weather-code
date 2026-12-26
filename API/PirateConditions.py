@@ -25,6 +25,7 @@ from API.constants.text_const import (
     SMOKE_CONCENTRATION_THRESHOLD_UGM3,
     TEMP_DEWPOINT_SPREAD_FOR_FOG,
     TEMP_DEWPOINT_SPREAD_FOR_MIST,
+    WIND_GUST_HEAVY_THRESHOLD,
     WIND_THRESHOLDS,
 )
 
@@ -244,9 +245,9 @@ def is_too_wet_for_fog(rain_rate, snow_rate, ice_rate, chance):
     )
 
 
-def wind_text(wind_speed):
+def wind_text(wind_speed, wind_gust):
     """Breezy, windy or very windy in one hour (m/s), or None."""
-    if wind_speed >= WIND_THRESHOLDS["heavy"]:
+    if wind_speed >= WIND_THRESHOLDS["heavy"] or wind_gust >= WIND_GUST_HEAVY_THRESHOLD:
         return "heavy-wind"
     if wind_speed >= WIND_THRESHOLDS["mid"]:
         return "medium-wind"
@@ -294,6 +295,10 @@ def choose_sentences(conditions, num_periods):
     """
     Joins the conditions of the same periods into sentences and keeps the most serious.
 
+    A background condition is only said when there is nothing else. A third sentence is
+    for what lasts half the window beside something severe that is shorter: an hour of
+    dense fog mustn't hide a windy day.
+
     Parameters:
     - conditions (list): The Conditions, in the order a sentence names them.
     - num_periods (int): The number of periods of the window.
@@ -302,6 +307,12 @@ def choose_sentences(conditions, num_periods):
     - list: The sentences, each a list of Conditions: those of the whole window first,
       then by start.
     """
+    worth_saying = [
+        condition for condition in conditions if condition.seriousness > BACKGROUND
+    ]
+    if len(worth_saying) > 1:
+        conditions = worth_saying
+
     by_periods = {}
     for condition in conditions:
         by_periods.setdefault(tuple(condition.periods), []).append(condition)
@@ -314,7 +325,20 @@ def choose_sentences(conditions, num_periods):
     if len(sentences) <= SUMMARY_SENTENCES:
         return sentences
 
-    return _most_serious(sentences, SUMMARY_SENTENCES)
+    kept = _most_serious(sentences, SUMMARY_SENTENCES)
+    shortest_severe = min(
+        (len(sentence[0].periods) for sentence in kept if is_severe(sentence)),
+        default=num_periods,
+    )
+    lasting = [
+        sentence
+        for sentence in sentences
+        if sentence not in kept
+        and len(sentence[0].periods) * 2 >= num_periods
+        and len(sentence[0].periods) > shortest_severe
+    ]
+    kept += _most_serious(lasting, room=1)
+    return [sentence for sentence in sentences if sentence in kept]
 
 
 def join_with_and(texts):

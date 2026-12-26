@@ -54,10 +54,20 @@ WIND_THRESHOLDS = {
     "mid": 10.0,
     "heavy": 17.8816,
 }
+# Hourly gusts from here are "very windy" whatever the mean wind (m/s)
+WIND_GUST_HEAVY_THRESHOLD = 25.0
 
 # Hours of wind, fog, mist, haze or smoke that a part of the day needs to have it named
 # there, or half of a shorter part
 CONDITION_MIN_HOURS = 3
+# "Windy" is said beside "very windy" when it covers at least this many times its parts of
+# the day, or days of a week. "Very windy until night. Windy throughout the day" says
+# little more than its start.
+MILDER_CONDITION_MIN_SHARE = 2
+# A day that is windy in every part is "very windy throughout the day" from this many parts
+# with such an hour. One violent hour isn't enough.
+VERY_WINDY_DAY_MIN_PARTS = 2
+
 # What a missing visibility (metres) and chance of precipitation (0 to 1) count as
 DEFAULT_VISIBILITY = 10000
 DEFAULT_POP = 1

@@ -55,6 +55,7 @@ from API.constants.text_const import (
     LESS_THAN_TOLERANCE,
     MAX_HALF_DAY_HOURS,
     MAX_HOURS,
+    MILDER_CONDITION_MIN_SHARE,
     MIST_THRESHOLD_METERS,
     MM_PER_CENTIMETER,
     MM_PER_INCH,
@@ -66,8 +67,10 @@ from API.constants.text_const import (
     SNOW_TO_LIQUID_RATIO,
     TAPERING_OFF_END_FRACTION,
     TAPERING_OFF_HOURS,
+    VERY_WINDY_DAY_MIN_PARTS,
 )
 from API.PirateConditions import (
+    BACKGROUND,
     MILD,
     SERIOUSNESS,
     SEVERE,
@@ -109,6 +112,7 @@ ICY_TEXTS = ("medium-sleet", "medium-freezing-rain")
 HOUR_FIELDS = (
     ("cloud", "cloudCover", "cloud"),
     ("wind", "windSpeed", "wind"),
+    ("gust", "windGust", "gust"),
     ("rain_rate", "rainIntensity", "rain_intensity"),
     ("snow_rate", "snowIntensity", "snow_intensity"),
     ("ice_rate", "iceIntensity", "ice_intensity"),
@@ -312,7 +316,9 @@ class HourColumns:
                 self.pop[row],
             ):
                 self.visibility_texts[row] = text
-        self.wind_texts = [wind_text(speed) for speed in wind]
+        self.wind_texts = [
+            wind_text(speed, gust) for speed, gust in zip(wind, fields["gust"].tolist())
+        ]
 
         # What was already worked out for another window (see day_runs, part and
         # part_precipitation)
@@ -751,10 +757,31 @@ def _wind_and_fog(day):
 
     # So is the wind: "windy throughout the day" with a breezy evening
     wind = {idx: part.wind_text for idx, part in enumerate(day.parts) if part.wind_text}
-    if wind:
-        text = max(wind.values(), key=WIND_TEXTS.index)
+    very_windy = [idx for idx, text in wind.items() if text == "heavy-wind"]
+    is_windy_throughout = all(
+        part.wind_text in ("medium-wind", "heavy-wind") for part in day.parts
+    )
+    if is_windy_throughout and len(very_windy) >= VERY_WINDY_DAY_MIN_PARTS:
+        # Readers preferred this to "windy throughout the day, very windy until evening"
+        very_windy = list(wind)
+
+    # Otherwise only the parts with such an hour are very windy. The wind of the others is
+    # said beside it, but only as background when it is a breeze or lasts all day: "windy
+    # throughout the day" adds little to "very windy in the evening".
+    other_wind = [text for idx, text in wind.items() if idx not in very_windy]
+    if other_wind and len(wind) >= MILDER_CONDITION_MIN_SHARE * len(very_windy):
+        text = max(other_wind, key=WIND_TEXTS.index)
+        seriousness = SERIOUSNESS[text]
+        if very_windy and (seriousness == MILD or is_windy_throughout):
+            seriousness = BACKGROUND
         conditions.append(
-            Condition(list(wind), text, SERIOUSNESS[text], icon_of(text, day.icon_set))
+            Condition(list(wind), text, seriousness, icon_of(text, day.icon_set))
+        )
+    if very_windy:
+        conditions.append(
+            Condition(
+                very_windy, "heavy-wind", SEVERE, icon_of("heavy-wind", day.icon_set)
+            )
         )
     return conditions
 

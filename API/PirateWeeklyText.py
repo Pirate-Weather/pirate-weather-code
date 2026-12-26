@@ -13,6 +13,7 @@ from API.constants.text_const import (
     DAILY_SNOW_ACCUM_ICON_THRESHOLD_MM,
     DEFAULT_POP,
     FORECAST_DAYS,
+    MILDER_CONDITION_MIN_SHARE,
     PRECIP_INTENSITY_THRESHOLDS,
     PRECIP_PROB_THRESHOLD,
     SNOW_INTENSITY_THRESHOLDS,
@@ -22,6 +23,8 @@ from API.constants.text_const import (
     WEEK_THUNDERSTORM_MIN_SHARE,
 )
 from API.PirateConditions import (
+    BACKGROUND,
+    MILD,
     PRECIP_TEXTS,
     SERIOUSNESS,
     SEVERE,
@@ -265,10 +268,17 @@ def _wind_and_fog(week, icon):
         conditions.append(
             Condition(list(visibility), text, SERIOUSNESS[text], icon_of(text, icon))
         )
-    if wind:
-        text = max(wind.values(), key=WIND_TEXTS.index)
+    # But only the days with very strong wind are "very windy"
+    very_windy = [index for index, text in wind.items() if text == "heavy-wind"]
+    other_wind = [text for text in wind.values() if text != "heavy-wind"]
+    if other_wind and len(wind) >= MILDER_CONDITION_MIN_SHARE * len(very_windy):
+        text = max(other_wind, key=WIND_TEXTS.index)
+        is_background = bool(very_windy) and SERIOUSNESS[text] == MILD
+        seriousness = BACKGROUND if is_background else SERIOUSNESS[text]
+        conditions.append(Condition(list(wind), text, seriousness, icon_of(text, icon)))
+    if very_windy:
         conditions.append(
-            Condition(list(wind), text, SERIOUSNESS[text], icon_of(text, icon))
+            Condition(very_windy, "heavy-wind", SEVERE, icon_of("heavy-wind", icon))
         )
 
     # A condition on fewer days isn't worth a sentence
