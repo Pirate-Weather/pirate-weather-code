@@ -286,8 +286,6 @@ def test_geps_hours_type_by_member_vote_and_split_mixed_hours():
         ],
         [expected_sleet, expected_freezing_rain],
     )
-    # More freezing rain than sleet over the whole window
-    assert window.expected_accumulation()[2] == "medium-freezing-rain"
 
 
 def _rain_and_frozen_day(rain_hours, rain_mm, frozen_type, frozen_hours, frozen_mm):

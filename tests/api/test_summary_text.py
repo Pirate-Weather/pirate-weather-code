@@ -20,6 +20,7 @@ from API.legacy.summary import (
 )
 from API.PirateDailyText import HourColumns, calculate_day_text
 from API.PirateMinutelyText import calculate_minutely_text
+from API.PirateText import calculate_text
 from API.PirateWeeklyText import calculate_weekly_text
 from tests.helpers.text import BASE_TIME, HOUR, make_hour, make_hours
 
@@ -518,15 +519,18 @@ def test_daily_summary_leaves_out_traces_of_a_second_type(snow_mm, expected):
 
 
 @pytest.mark.parametrize(
-    ("missing", "expected_amount"),
+    ("hour_index", "missing", "expected_amount"),
     [
-        pytest.param({"snowAccumulation": math.nan}, True, id="another-type"),
-        pytest.param({"liquidAccumulation": math.nan}, False, id="unlikely-hour"),
+        pytest.param(22, {"snowAccumulation": math.nan}, 20, id="another-type"),
+        pytest.param(22, {"liquidAccumulation": math.nan}, 20, id="unlikely-hour"),
+        pytest.param(4, {"liquidAccumulation": math.nan}, 19, id="rainy-hour"),
     ],
 )
-def test_daily_rain_with_a_missing_amount_in_one_hour(missing, expected_amount):
-    """A missing amount in an hour without likely rain must neither hide the rest
-    of the day's rain nor make text generation fail on the expected amount.
+def test_daily_rain_with_a_missing_amount_in_one_hour(
+    hour_index, missing, expected_amount
+):
+    """One missing amount must neither hide the rest of the day's rain nor its expected
+    amount: it counts as none.
     """
     hours = make_hours(24, BASE_TIME + 6 * HOUR)
     for hour in hours[:20]:
@@ -536,12 +540,13 @@ def test_daily_rain_with_a_missing_amount_in_one_hour(missing, expected_amount):
             liquidAccumulation=1.0,
             precipProbability=0.9,
         )
-    hours[22].update(missing)
+    hours[hour_index].update(missing)
 
     _, text = calculate_day_text(hours, True, "UTC", "day")
 
     assert "light-rain" in str(text)
-    assert ("of-expected" in str(text)) is expected_amount
+    amount = ["of-expected", ["millimeters", expected_amount], "medium-rain"]
+    assert text[-1] == ["sentence", amount]
 
 
 FOG_HOURS = {"windSpeed": 1.0, "visibility": 200, "dewPoint": 21.5}
@@ -1318,3 +1323,143 @@ def test_single_day_hourly_summary_is_the_forecast_sentence(
     assert "tonight" not in text.lower()
     assert ("rain" in text.lower()) == rain_in_day
     assert icon == "snow"
+
+
+LIKELY_RAIN = {"precipType": "rain", "precipProbability": 0.9}
+LIGHT_RAIN = {**LIKELY_RAIN, "rainIntensity": 1.0, "liquidAccumulation": 1.0}
+DRIZZLE = {**LIKELY_RAIN, "rainIntensity": 0.1, "liquidAccumulation": 0.1}
+DENSE_FOG = {"windSpeed": 1.0, "visibility": 50, "dewPoint": 22.0}
+
+
+@pytest.mark.parametrize(
+    ("kind", "conditions", "expected", "expected_icon"),
+    [
+        # Without a type the rain was left out and the icon was NaN
+        pytest.param(
+            "current",
+            {"precipType": math.nan, "rainIntensity": 3.0},
+            "medium-precipitation",
+            "rain",
+            id="missing-type",
+        ),
+        # The missing sky became part of the text, which then couldn't be translated
+        pytest.param(
+            "hour",
+            {"windSpeed": 12.0, "cloudCover": math.nan},
+            "medium-wind",
+            "wind",
+            id="missing-cloud-cover",
+        ),
+        # The day takes the air as saturated then, the hour said nothing of the fog
+        pytest.param(
+            "hour",
+            DENSE_FOG | {"dewPoint": math.nan},
+            "fog",
+            "fog",
+            id="missing-dew-point",
+        ),
+    ],
+)
+def test_what_an_hour_says(kind, conditions, expected, expected_icon):
+    """Real hours that left out what mattered, or had words that couldn't be translated.
+    Each case names what it read before."""
+    hour = make_hour(**conditions)
+
+    assert calculate_text(hour, True, kind) == (expected, expected_icon)
+
+
+def _ice(precip_type, amount, chance):
+    return {
+        "precipType": precip_type,
+        "iceIntensity": amount,
+        "iceAccumulation": amount,
+        "precipProbability": chance,
+    }
+
+
+def _sentences(text):
+    """The sentences of a summary, without the temperatures that follow a week's last."""
+    if text[0] == "multiple-sentences":
+        return [sentence for part in text[1:] for sentence in _sentences(part)]
+    if text[0] == "sentence":
+        return _sentences(text[1])
+    return [text[1] if text[0] == "with" else text]
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        # One hour of 12 m/s in the morning made a breezy evening "windy"
+        pytest.param(
+            [(2, 3, {"windSpeed": 12.0}), (12, 18, {"windSpeed": 7.0})],
+            [["during", "light-wind", "evening"]],
+            id="wind-of-the-parts-it-names",
+        ),
+        # Read "Light sleet in the morning. 10 mm of freezing rain expected." The
+        # freezing rain at night is unlikely.
+        pytest.param(
+            [
+                (0, 6, _ice("sleet", 0.5, 0.9)),
+                (18, 24, _ice("ice", 1.5, 0.1)),
+            ],
+            [
+                ["during", "light-sleet", "morning"],
+                ["of-expected", ["millimeters", 12], "medium-sleet"],
+            ],
+            id="amount-of-the-ice-it-names",
+        ),
+    ],
+)
+def test_what_a_day_says(changes, expected):
+    """Real days whose summary hid something or said it of the wrong part of the day.
+    ``changes`` are (first hour from 06:00, end, values)."""
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for start, end, values in changes:
+        for hour in hours[start:end]:
+            hour.update(values)
+
+    _, text = calculate_day_text(hours, True, "UTC", "day")
+
+    assert _sentences(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "expected"),
+    [
+        # Had no words at all
+        pytest.param(
+            ("none", 1.0), ("snow", 0.5), "light-precipitation", id="unknown-type"
+        ),
+        # Heavy freezing rain later in the hour made the sleet before it heavy
+        pytest.param(("sleet", 0.5), ("ice", 20.0), "light-sleet", id="own-strength"),
+    ],
+)
+def test_the_next_hour_describes_the_type_that_starts_first(first, then, expected):
+    """The words of the next hour are those of its first type, with its own strength."""
+    minutes = [
+        {
+            "precipType": precip_type,
+            "precipIntensity": rate,
+            "snowIntensity": rate * 10,
+        }
+        for precip_type, rate in [first] * 20 + [then] * 41
+    ]
+
+    text, _ = calculate_minutely_text(minutes, "cloudy", "darksky")
+
+    assert text == ["for-hour", expected]
+
+
+def test_a_week_names_only_its_own_days():
+    """Asked on a Monday "tomorrow" and "sunday" are five days apart, not a weekend, and
+    five windy days of a requested range aren't "throughout the week"."""
+    week = _dry_week({1: BREEZY, 6: BREEZY})
+    for day in week:
+        day["time"] += 3 * 86400
+    windy_range = _dry_week(dict.fromkeys(range(5), WINDY))[:5]
+
+    text, _ = calculate_weekly_text(week, "UTC")
+    range_text, _ = calculate_weekly_text(windy_range, "UTC", relative_day_names=False)
+
+    assert text[1] == ["during", "light-wind", ["and", "tomorrow", "sunday"]]
+    assert range_text == ["during", "medium-wind", ["through", "friday", "tuesday"]]

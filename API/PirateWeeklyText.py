@@ -145,22 +145,25 @@ class _WeekDay:
         )
 
 
-def _on_days(text, days, whole_week):
+def _on_days(text, days):
     """
     Says on which days of the week something happens.
 
     Parameters:
     - text (str | list): What happens.
-    - days (list): The _WeekDay entries, in order.
-    - whole_week (bool): Whether they are the whole week.
+    - days (list): The _WeekDay entries, in order. Only all days of a forecast are
+      "throughout the week": a requested range can be shorter.
 
     Returns:
     - list: The phrase, e.g. ["during", "light-rain", ["and", "today", "friday"]].
     """
-    if whole_week:
+    if len(days) == FORECAST_DAYS:
         return ["for-week", text]
     names = [day.name for day in days]
-    if names in (["saturday", "sunday"], ["tomorrow", "sunday"]):
+    # Before a Sunday "tomorrow" is Saturday, when they are next to each other
+    if names in (["saturday", "sunday"], ["tomorrow", "sunday"]) and (
+        days[1].index == days[0].index + 1
+    ):
         return ["over-weekend", text]
 
     # Describe each run of consecutive days, three or more as "through"
@@ -207,7 +210,7 @@ def _dry_week_condition(week, icon):
         return None
 
     days, text = min(candidates, key=lambda c: (len(c[0]) < len(week), c[0][0].index))
-    return _on_days(text, days, len(days) == len(week)), condition_icon(text, icon)
+    return _on_days(text, days), condition_icon(text, icon)
 
 
 def _week_precip_text(days, any_certain, icon):
@@ -287,8 +290,6 @@ def _day_icon_for_week(week, notable_icons):
     """The first of ``notable_icons`` that a day has, otherwise the most common one."""
     icons = [day.day["icon"] for day in week]
     found = next((icon for icon in notable_icons if icon in icons), None)
-    if found == "dangerous-wind":
-        return "dangerous-windy"
     return found or most_common(icons)
 
 
@@ -325,7 +326,7 @@ def _precip_summary(week, icon):
         summary = ["for-week", "unavailable"]
     else:
         text, c_icon = _add_week_storms(text, c_icon, days)
-        summary = _on_days(text, days, len(days) == FORECAST_DAYS)
+        summary = _on_days(text, days)
     return summary, c_icon or _day_icon_for_week(week, NOTABLE_ICONS)
 
 

@@ -14,6 +14,7 @@ from API.PirateTextHelper import (
     calculate_vis_text,
     calculate_wind_text,
     condition_icon,
+    fill_missing,
     sky_level,
 )
 
@@ -43,7 +44,7 @@ def calculate_text(
     - hourObject (dict): A dictionary containing hourly forecast data (in SI units).
         Expected keys: precipType, cloudCover, windSpeed, temperature. Optional:
         humidity, visibility, smoke, dewPoint, precipProbability,
-        liquidAccumulation, snowAccumulation, sleetAccumulation, rainIntensity,
+        liquidAccumulation, snowAccumulation, iceAccumulation, rainIntensity,
         snowIntensity, iceIntensity, cape and the other stability indices
     - isDayTime (bool): Whether it's currently daytime
     - type (str): The type of summary being generated ("current", "hour", "hourly")
@@ -70,19 +71,30 @@ def calculate_text(
     known = (temp, wind, vis, cloud_cover, get("humidity", MISSING_DATA), dew_point)
     if all(math.isnan(value) for value in known):
         return "unavailable", "none"
+    # Without a dew point the air is taken as saturated, as for the day
+    dew_point = fill_missing(dew_point, temp)
 
+    # A missing amount counts as none, a missing intensity as what falls in the hour
+    amounts = [
+        fill_missing(get(key, 0.0), 0.0)
+        for key in ("liquidAccumulation", "snowAccumulation", "iceAccumulation")
+    ]
+    rain_rate, snow_rate, ice_rate = (
+        fill_missing(get(key, 0.0), amount)
+        for key, amount in zip(
+            ("rainIntensity", "snowIntensity", "iceIntensity"), amounts
+        )
+    )
     precip_text, precip_icon = calculate_precip_text(
         hourObject["precipType"],
         type,
-        get("liquidAccumulation", 0.0),
-        get("snowAccumulation", 0.0),
-        get("sleetAccumulation", 0.0),
+        *amounts,
         pop,
         icon,
         isDayTime,
-        eff_rain_intensity=get("rainIntensity"),
-        eff_snow_intensity=get("snowIntensity"),
-        eff_ice_intensity=get("iceIntensity"),
+        eff_rain_intensity=rain_rate,
+        eff_snow_intensity=snow_rate,
+        eff_ice_intensity=ice_rate,
     )
 
     # Observed lightning overrides the stability score, including for
@@ -114,18 +126,18 @@ def calculate_text(
     # What there is to say without precipitation. Without cloud cover the sky is
     # taken as clear.
     sky = sky_level(cloud_cover)
-    sky_text = None if math.isnan(cloud_cover) else SKY_LEVELS[sky][0]
+    sky_text = SKY_LEVELS[sky][0]
     wind_text = calculate_wind_text(wind)
     vis_text = calculate_vis_text(
         vis, temp, dew_point, wind, get("smoke", MISSING_DATA)
     )
     if wind_text:
-        c_text = wind_text if sky == 0 and sky_text else ["and", wind_text, sky_text]
+        c_text = wind_text if sky == 0 else ["and", wind_text, sky_text]
         c_icon = condition_icon(wind_text, icon)
     elif vis_text:
         c_text, c_icon = vis_text, condition_icon(vis_text, icon)
     else:
-        c_text, c_icon = sky_text or "clear", calculate_sky_icon(sky, isDayTime, icon)
+        c_text, c_icon = sky_text, calculate_sky_icon(sky, isDayTime, icon)
 
     # A thunderstorm replaces the precipitation, except that current conditions
     # leave out one that is only possible

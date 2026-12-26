@@ -66,6 +66,7 @@ from API.PirateTextHelper import (
     condition_icon,
     dominant_precip_type,
     estimate_snow_height,
+    fill_missing,
     most_common,
     sky_level,
 )
@@ -401,6 +402,12 @@ class HourColumns:
         """``fields`` holds an array per attribute of HOUR_FIELDS, NaN where missing.
         ``mixed_freezing_rain`` is the freezing-rain part of a mixed GEPS/REPS
         hour's ice; the rest is sleet."""
+        # One missing amount mustn't lose the rain of the whole day: it counts as
+        # none, and a missing intensity as what falls in the hour
+        for amount in ("rain", "snow", "ice"):
+            fields[amount] = fill_missing(fields[amount], 0.0)
+            rate = f"{amount}_rate"
+            fields[rate] = fill_missing(fields[rate], fields[amount])
         self.fields = fields
         for name, values in fields.items():
             setattr(self, name, values.tolist())
@@ -422,7 +429,7 @@ class HourColumns:
             (rain + ice >= HOURLY_PRECIP_ACCUM_ICON_THRESHOLD_MM)
             | (snow >= HOURLY_SNOW_ACCUM_ICON_THRESHOLD_MM)
         ).tolist()
-        # Whether anything falls at all, missing values included
+        # Whether anything falls at all
         rates = (fields["rain_rate"], fields["snow_rate"], fields["ice_rate"])
         self.falls = np.any((rain, snow, ice, *rates), axis=0).tolist()
         self.has_accum = ((rain > 0) | (snow > 0) | (ice > 0)).tolist()
@@ -431,6 +438,7 @@ class HourColumns:
         types = np.array(self.precip_type, dtype=object)
         if mixed_freezing_rain is None:
             mixed_freezing_rain = np.zeros(len(self.time))
+        mixed_freezing_rain = fill_missing(mixed_freezing_rain, 0.0)
         is_mixed = types == PRECIP_TYPES["mixed"]
         self.freezing_rain = np.where(
             is_mixed,
@@ -707,9 +715,8 @@ class HourWindow:
     def expected_accumulation(self):
         """
         Accumulation over every hour of the window, likely or not, for the
-        expected-amount sentence: (totals, errors, main kind of ice). Totals and
-        errors are keyed by "rain", "snow" (depth) and "ice"; a type without error
-        data has no error.
+        expected-amount sentence: (totals, errors), keyed by "rain", "snow" (depth)
+        and "ice"; a type without error data has no error.
 
         The summary text only describes the hours where precipitation is likely,
         but the forecast amount is the model's mean, which the unlikely hours
@@ -727,9 +734,7 @@ class HourWindow:
             for total, (error_mm, has_error) in cols.accum_errors.items()
             if any(has_error[hours])
         }
-        freezing_rain = _sequential_sum(cols.freezing_rain[hours])
-        is_sleet = _sequential_sum(cols.sleet[hours]) > freezing_rain
-        return totals, errors, "medium-sleet" if is_sleet else "medium-freezing-rain"
+        return totals, errors
 
 
 def _enough_to_mention(amounts, limits):
@@ -788,7 +793,7 @@ def _accumulation_amount(total_accum, total_error, has_error_data, unit_str):
     - unit_str (str): "inches", "centimeters" or "millimeters".
 
     Returns:
-    - list | None: The accumulation text, or None if there is nothing to show.
+    - list: The accumulation text.
     """
     mm_per_unit = {
         "inches": MM_PER_INCH,
@@ -798,10 +803,6 @@ def _accumulation_amount(total_accum, total_error, has_error_data, unit_str):
     accum_display = total_accum / mm_per_unit
     spread_display = total_error / mm_per_unit / 2
     less_than_tolerance = LESS_THAN_TOLERANCE / mm_per_unit
-
-    # A missing hour makes the total or the spread NaN
-    if accum_display <= 0 or math.isnan(accum_display):
-        return None
 
     # Without error data (ERA5, etc.) or with a zero spread there is no range
     if not has_error_data or math.isnan(spread_display) or spread_display <= 0.01:
@@ -851,8 +852,6 @@ def _expected_accumulation_sentence(totals, errors, ice_text, unit_system):
         accum_type in errors,
         "inches" if unit_system == "us" else metric_unit,
     )
-    if amount is None:
-        return None
     type_text = ice_text if accum_type == "ice" else f"medium-{accum_type}"
     return ["of-expected", amount, type_text]
 
@@ -1147,8 +1146,8 @@ def calculate_day_text(
 
 
 def _windy_periods(day):
-    """The parts of the day with enough breezy hours, and the text for the strongest
-    wind of the window (None without such a part)."""
+    """The parts of the day with enough breezy hours, and the text for their strongest
+    wind (None without such a part)."""
     periods = [
         idx
         for idx, part in enumerate(day.parts)
@@ -1156,7 +1155,7 @@ def _windy_periods(day):
     ]
     if not periods:
         return periods, None
-    return periods, calculate_wind_text(max(part.max_wind for part in day.parts))
+    return periods, calculate_wind_text(max(day.parts[idx].max_wind for idx in periods))
 
 
 def _foggy_periods(day):
@@ -1222,16 +1221,7 @@ def _precipitation_condition(day, joining):
 
     rain = _what_falls(day, falls, periods, set().union(*mentioned))
     if rain is None:
-        if not storm_periods:
-            return None
-        # Without precipitation text (a missing amount) the storms stand alone
-        text = _join_same_periods(storm_text, storm_periods, joining)
-        return _Condition(
-            storm_periods,
-            _sentence(day, text, storm_periods, for_night=True),
-            storm_icon,
-            SEVERE if certain_storm else 1,
-        )
+        return None
 
     text = ["and", rain.text, rain.second] if rain.second else rain.text
     hedged = rain.text.startswith("possible-")
@@ -1312,8 +1302,8 @@ def _what_falls(day, falls, periods, mentioned):
       make "Rain" into "Rain and snow".
 
     Returns:
-    - _Precipitation | None: None when the amount is missing, or every hour with
-      precipitation has a chance of 0.
+    - _Precipitation | None: None when every hour with precipitation has a chance
+      of 0.
     """
     rain, snow, sleet, freezing_rain = (
         sum(part.amounts[kind] for part in falls) if kind in mentioned else 0.0
@@ -1321,7 +1311,7 @@ def _what_falls(day, falls, periods, mentioned):
     )
     ice = sleet + freezing_rain
     max_pop = max(falls[idx].max_pop for idx in periods)
-    if not (max_pop > 0 and rain + snow + sleet + freezing_rain > 0):
+    if not max_pop > 0:
         return None
 
     main_type, second = dominant_precip_type(
@@ -1356,10 +1346,12 @@ def _what_falls(day, falls, periods, mentioned):
     # must not add "12 cm of snow expected" to "Light rain overnight".
     amount = None
     if max_pop >= PRECIP_PROB_THRESHOLD:
-        totals, errors, ice_text = day.hours.expected_accumulation()
+        totals, errors = day.hours.expected_accumulation()
         for kind, likely_total in (("rain", rain), ("snow", snow), ("ice", ice)):
             if likely_total <= 0:
                 totals[kind] = 0.0
+        # Named as the summary names it, though the amount counts every kind of ice
+        ice_text = "medium-sleet" if sleet > freezing_rain else "medium-freezing-rain"
         amount = _expected_accumulation_sentence(
             totals, errors, ice_text, day.unit_system
         )

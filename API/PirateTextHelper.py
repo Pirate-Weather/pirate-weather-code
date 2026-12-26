@@ -162,6 +162,11 @@ THUNDERSTORM_MIN_WEIGHT = 35.0
 THUNDERSTORM_POP = {"low": PRECIP_PROB_THRESHOLD, "high": 0.7}
 
 
+KNOWN_PRECIP_TYPES = tuple(
+    PRECIP_TYPES[kind] for kind in ("rain", "snow", "sleet", "ice", "mixed", "none")
+)
+
+
 def most_common(lst):
     """
     Finds the most common icon to use as the icon
@@ -174,6 +179,13 @@ def most_common(lst):
     """
     data = Counter(lst)
     return data.most_common(1)[0][0]
+
+
+def fill_missing(value, default):
+    """``value``, or ``default`` where it is missing (NaN). For one hour or an array."""
+    if isinstance(value, np.ndarray):
+        return np.where(np.isnan(value), default, value)
+    return default if math.isnan(value) else value
 
 
 def sky_level(cloud_cover):
@@ -233,22 +245,16 @@ def calculate_precip_text(
     - tuple: The summary text and the icon of the precipitation, None for each it
       doesn't have. Precipitation that is only possible has no Dark Sky icon.
     """
-    # A missing accumulation of any type, or nothing at all (most hours)
+    # Nothing at all (most hours)
     rain_rate = eff_rain_intensity or 0
     snow_rate = eff_snow_intensity or 0
     ice_rate = eff_ice_intensity or 0
-    if (
-        math.isnan(rainAccum + snowAccum + sleetAccum)
-        or rainAccum
-        == snowAccum
-        == sleetAccum
-        == rain_rate
-        == snow_rate
-        == ice_rate
-        == 0
-    ):
+    if rainAccum == snowAccum == sleetAccum == rain_rate == snow_rate == ice_rate == 0:
         return None, None
 
+    # Some past dates have no type for the current conditions
+    if precipType not in KNOWN_PRECIP_TYPES:
+        precipType = PRECIP_TYPES["none"]
     # Without a chance of precipitation it is taken as certain
     if math.isnan(pop):
         pop = 1
@@ -316,7 +322,6 @@ def calculate_precip_text(
         if not falls:
             return None, c_icon
         type_text, level_icons = PRECIP_LEVEL_TEXT[precipType]
-        # A missing intensity counts as heavy
         limits = SNOW_LIMITS if precipType == PRECIP_TYPES["snow"] else LIQUID_LIMITS
         level = bisect_right(limits, rate)
         c_text = f"{INTENSITY_LEVELS[level]}-{type_text}"
@@ -341,7 +346,7 @@ def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set
 
     Parameters:
     - rain, snow, sleet, freezing_rain (float): Accumulations in mm.
-    - common_type (str): The most common hourly type, used when no type leads.
+    - common_type (str): The most common hourly type.
     - icon_set (str): Which icon set to use - Dark Sky or Pirate Weather.
 
     Returns:
@@ -364,16 +369,18 @@ def dominant_precip_type(rain, snow, sleet, freezing_rain, common_type, icon_set
     if len(falling) == 3:
         return PRECIP_TYPES["sleet" if icon_set != "pirate" else "mixed"], None
 
-    if len(falling) == 2 and falling[0][0] != falling[1][0]:
-        first, second = sorted(falling, key=lambda entry: -entry[0])
+    if len(falling) == 2:
+        # On a tie the most common hourly type leads
+        first, second = sorted(
+            falling, key=lambda entry: (-entry[0], entry[1] != common_type)
+        )
         return first[1], second[2]
     if sleet > 0 and freezing_rain > 0 and snow == 0:
-        # Both kinds of ice, alone or with as much rain
+        # Both kinds of ice, alone
         return ice_types[0][1], ice_types[1][2]
 
-    # One type, or as much of two: the most common hourly type when it falls
-    ice = sleet + freezing_rain
-    amounts = {"rain": rain, "snow": snow, "sleet": ice, "ice": ice}
+    # One type. The hours can say it is mixed, or not know it
+    amounts = {"rain": rain, "snow": snow, "sleet": sleet, "ice": freezing_rain}
     if amounts.get(common_type, 1) > 0:
         return common_type, None
     return falling[0][1], None
