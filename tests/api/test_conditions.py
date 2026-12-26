@@ -38,6 +38,10 @@ def test_every_text_has_translations_and_icons():
     nobody draws leaves an app without one, as "dangerous-windy" did."""
     loader = pytest.importorskip("pirateweather_translations.dynamic_loader")
     texts = list(CONDITIONS)
+    # Fog and very strong wind of a week can share a sentence
+    texts.append(
+        ["and", ["during", "fog", "monday"], ["during", "heavy-wind", "friday"]]
+    )
 
     for language, translation in loader.load_all_translations().items():
         for text in texts:

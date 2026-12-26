@@ -227,6 +227,8 @@ WEEK_CONDITION_MIN_DAYS = 2
 # Certain thunderstorms lead the week from this share of its days with precipitation.
 # Below it they are "possible".
 WEEK_THUNDERSTORM_MIN_SHARE = 0.5
+# From this many types of precipitation a week is mixed
+WEEK_MIXED_PRECIP_MIN_TYPES = 3
 # Highs that all fall within this range (°C) are "steady around" their mean rather than
 # rising, falling, peaking or valleying.
 STEADY_TEMPERATURE_RANGE_C = 2

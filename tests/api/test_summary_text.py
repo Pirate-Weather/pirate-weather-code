@@ -1616,6 +1616,40 @@ def _wet(precip_type, text, amount, rate, wind=None):
             "wind",
             id="windy-on-its-days",
         ),
+        # Read "Mixed precipitation" on all three days
+        pytest.param(
+            {
+                1: _wet("rain", "light-rain", 5, 1.0),
+                2: _wet("rain", "light-rain", 5, 1.0),
+                4: _wet("snow", "very-light-snow", 20, 1.0),
+            },
+            [
+                ["over-weekend", "light-rain"],
+                ["during", "very-light-snow", "tuesday"],
+            ],
+            "rain",
+            id="rain-and-snow-apart",
+        ),
+        # Rain, snow, fog and wind on other days made four sentences
+        pytest.param(
+            {
+                0: _wet("rain", "medium-rain", 20, 5.0),
+                2: _wet("snow", "medium-snow", 90, 20.0),
+                4: _dry("fog"),
+                6: _dry("heavy-wind"),
+            },
+            [
+                ["during", "medium-rain", "today"],
+                ["during", "medium-snow", "sunday"],
+                [
+                    "and",
+                    ["during", "fog", "tuesday"],
+                    ["during", "heavy-wind", "thursday"],
+                ],
+            ],
+            "wind",
+            id="at-most-three-sentences",
+        ),
     ],
 )
 def test_what_a_week_says(days, expected, expected_icon):
