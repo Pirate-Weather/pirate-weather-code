@@ -1030,14 +1030,18 @@ def _window_accumulation(window):
     return totals, errors, has_error_data, frzrain_accum, sleet_accum
 
 
-def _is_precip_in_period(p_data, precip_text_threshold):
-    """Whether a period has enough precipitation to be mentioned (mm)."""
-    return (
-        p_data["snow_accum"] > PRECIP_INTENSITY_THRESHOLDS["mid"]
-        or p_data["rain_accum"] > precip_text_threshold
-        or p_data["sleet_accum"] > precip_text_threshold
-        or p_data["frzrain_accum"] > precip_text_threshold
-    )
+def _precip_in_period(p_data, precip_text_threshold):
+    """The accumulations of a period that are large enough to be mentioned (mm)."""
+    return {
+        accum
+        for accum, threshold in (
+            ("snow_accum", PRECIP_INTENSITY_THRESHOLDS["mid"]),
+            ("rain_accum", precip_text_threshold),
+            ("sleet_accum", precip_text_threshold),
+            ("frzrain_accum", precip_text_threshold),
+        )
+        if p_data[accum] > threshold
+    }
 
 
 def _is_possible_text(summary_text):
@@ -1126,11 +1130,12 @@ def _accumulation_amount(total_accum, total_error, has_error_data, unit_str):
     spread_display = total_error / mm_per_unit / 2
     less_than_tolerance = LESS_THAN_TOLERANCE / mm_per_unit
 
-    if accum_display <= 0:
+    # A missing hour makes the total or the spread NaN
+    if accum_display <= 0 or math.isnan(accum_display):
         return None
 
     # Without error data (ERA5, etc.) or with a zero spread there is no range
-    if not has_error_data or spread_display <= 0.01:
+    if not has_error_data or math.isnan(spread_display) or spread_display <= 0.01:
         return [unit_str, math.ceil(accum_display)]
 
     low_accum = math.floor(accum_display**2 / (accum_display + spread_display))
@@ -1387,7 +1392,7 @@ def calculate_day_text(
     zone = get_zone(time_zone)
     aggregated = _aggregate_periods(hours, zone, mode, PRECIP_PROB_THRESHOLD)
     if not any(
-        _is_precip_in_period(p_data, precip_text_threshold) for p_data in aggregated[1]
+        _precip_in_period(p_data, precip_text_threshold) for p_data in aggregated[1]
     ):
         cols = hours.columns
         has_unlikely_precip = any(
@@ -1412,10 +1417,18 @@ def calculate_day_text(
     wind_periods = []
     cloud_levels = []
 
-    total_rain_accum = 0.0
-    total_snow_accum = 0.0
-    total_sleet_accum = 0.0
-    total_frzrain_accum = 0.0
+    # Only the types that some period has enough of to be mentioned: a trace of
+    # snow must not make "Rain" into "Rain and snow"
+    period_accums = [
+        _precip_in_period(p_data, precip_text_threshold) for p_data in period_stats
+    ]
+    mentioned_accums = set().union(*period_accums)
+    total_rain_accum, total_snow_accum, total_sleet_accum, total_frzrain_accum = (
+        sum(p_data[accum] for p_data in period_stats)
+        if accum in mentioned_accums
+        else 0.0
+        for accum in ("rain_accum", "snow_accum", "sleet_accum", "frzrain_accum")
+    )
     total_hours_precip = 0
     overall_max_rain_intensity = 0.0
     overall_max_snow_intensity = 0.0
@@ -1428,10 +1441,6 @@ def calculate_day_text(
     overall_precip_types = []
 
     for i, p_data in enumerate(period_stats):
-        total_rain_accum += p_data["rain_accum"]
-        total_snow_accum += p_data["snow_accum"]
-        total_sleet_accum += p_data["sleet_accum"]
-        total_frzrain_accum += p_data["frzrain_accum"]
         total_hours_precip += p_data["num_hours_precip"]
         overall_max_rain_intensity = max(
             overall_max_rain_intensity, p_data["precip_rain_intensity"]
@@ -1445,7 +1454,7 @@ def calculate_day_text(
         overall_max_wind = max(overall_max_wind, p_data["max_wind_speed"])
         overall_cloud_cover_sum += p_data["median_cloud_cover"]
 
-        is_precip_in_period = _is_precip_in_period(p_data, precip_text_threshold)
+        is_precip_in_period = bool(period_accums[i])
         if is_precip_in_period:
             precip_periods.append(i)
             overall_precip_types.extend(p_data["precip_types_in_period"])

@@ -485,6 +485,65 @@ def test_daily_summary_keeps_precipitation_that_comes_last(chance, expected):
     assert icon == "wind"
 
 
+@pytest.mark.parametrize(
+    ("snow_mm", "expected"),
+    [
+        pytest.param(0.5, "light-rain", id="trace-of-snow"),
+        pytest.param(3.0, ["and", "light-rain", "medium-snow"], id="enough-snow"),
+    ],
+)
+def test_daily_summary_leaves_out_traces_of_a_second_type(snow_mm, expected):
+    """A period only mentions precipitation from 0.2 mm of rain or 2.5 mm of snow,
+    but once a day had rain any trace of snow made it "Light rain and snow".
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for hour in hours[1:6]:
+        hour.update(
+            precipType="rain",
+            rainIntensity=1.0,
+            liquidAccumulation=1.0,
+            precipProbability=0.9,
+        )
+    hours[0].update(
+        precipType="snow",
+        snowIntensity=snow_mm,
+        snowAccumulation=snow_mm,
+        precipProbability=0.9,
+    )
+
+    assert calculate_day_text(hours, True, "UTC", "day")[1] == [
+        "sentence",
+        ["during", expected, "morning"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("missing", "expected_amount"),
+    [
+        pytest.param({"snowAccumulation": math.nan}, True, id="another-type"),
+        pytest.param({"liquidAccumulation": math.nan}, False, id="unlikely-hour"),
+    ],
+)
+def test_daily_rain_with_a_missing_amount_in_one_hour(missing, expected_amount):
+    """A missing amount in an hour without likely rain must neither hide the rest
+    of the day's rain nor make text generation fail on the expected amount.
+    """
+    hours = make_hours(24, BASE_TIME + 6 * HOUR)
+    for hour in hours[:20]:
+        hour.update(
+            precipType="rain",
+            rainIntensity=1.0,
+            liquidAccumulation=1.0,
+            precipProbability=0.9,
+        )
+    hours[22].update(missing)
+
+    _, text = calculate_day_text(hours, True, "UTC", "day")
+
+    assert "light-rain" in str(text)
+    assert ("of-expected" in str(text)) is expected_amount
+
+
 FOG_HOURS = {"windSpeed": 1.0, "visibility": 200, "dewPoint": 21.5}
 MIST_HOURS = {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 21.0}
 BREEZY_HOURS = {"windSpeed": 8.0}
