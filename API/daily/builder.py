@@ -1500,15 +1500,7 @@ def build_daily_section(
             "windSpeed": InterPday[idx, DATA_DAY["wind"]],
             "cloudCover": InterPday[idx, DATA_DAY["cloud"]],
             "visibility": InterPday[idx, DATA_DAY["vis"]],
-            "liftedIndexMin": InterPdayMin[idx, DATA_DAY["lifted_index"]],
-            "verticalVelocityMin": daily_display_min[
-                idx, DATA_DAY["vertical_velocity"]
-            ],
-            "convectiveInhibitionMax": InterPdayMax[
-                idx, DATA_DAY["convective_inhibition"]
-            ],
-            "kIndexMax": InterPdayMax[idx, DATA_DAY["k_index"]],
-            # The untranslated summary, for the weekly summary's conditions
+            # The untranslated summary, for the weekly summary's days and conditions
             "summaryText": day_summary_text,
         }
         dayList_si.append(dayObject_si)
