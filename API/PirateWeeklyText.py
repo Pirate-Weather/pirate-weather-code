@@ -362,9 +362,15 @@ def _week_precip_text(days, any_certain, precip_type):
     Returns:
     - str | None: The text, None when nothing says what falls.
     """
-    # The strongest text of the days' own summaries
+    # The strongest text of the days' own summaries. The midnight totals can hold a rate
+    # of another day's night or of an hour that is only possible. A day without a summary,
+    # or one that only says "thunderstorms", gives no strength.
     stated = [day.main_text for day in days if day.main_text]
     strongest_stated = min(stated, key=PRECIPITATION_TEXTS.index, default=None)
+    all_say_it = "thunderstorm" not in stated and all(day.texts for day in days)
+    if strongest_stated and all_say_it and precip_type != PRECIP_TYPES["mixed"]:
+        return strongest_stated
+
     # Otherwise the totals. Only the type's own amount counts, or a trace of the others
     # would make it mixed again.
     amounts = []

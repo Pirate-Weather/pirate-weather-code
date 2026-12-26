@@ -1650,6 +1650,16 @@ def _wet(precip_type, text, amount, rate, wind=None):
             "wind",
             id="at-most-three-sentences",
         ),
+        # The peak rate of the midnight totals made "Rain" of it
+        pytest.param(
+            {
+                2: _wet("rain", "light-rain", 5, 1.0) | {"rainIntensityMax": 9.0},
+                4: _wet("rain", "light-rain", 5, 1.0),
+            },
+            [["during", "light-rain", ["and", "sunday", "tuesday"]]],
+            "rain",
+            id="as-wet-as-its-days",
+        ),
     ],
 )
 def test_what_a_week_says(days, expected, expected_icon):
