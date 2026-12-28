@@ -808,9 +808,11 @@ Baselines, stage timings and open ideas are in `ingest/README.md` and `API/READM
   any processing tile that doesn't split into whole final shards: `CHUNK_SIZES`
   must divide `FINAL_SHARD_SIZES`, or tiles stay in memory until their neighbours
   are written.
-- Ingests run on 2 cores, and 4 cores saves 0-15% (measured on DWD, GFS, NBM and
-  ECMWF). Memory and working disk set the instance size; `TODO.md` lists
-  per-model peaks.
+- Ingests run on 2 cores, and 4 cores saves 0-15% (measured on DWD, GFS and
+  ECMWF). NBM gains more: about 830 s on one core, 458 s on all four (different
+  cycles). Don't set `OMP_PROC_BIND` or `OMP_PLACES`: they pin the whole ingest,
+  dask and wgrib2 included, to one core. Memory and working disk set the
+  instance size; `TODO.md` lists per-model peaks.
 - NOMADS pacing adapts (starts at 1 s, backs off on rate-limit responses). Avoid
   Herbie probes per file; AIGEFS downloads each file with a single GET. The AWS
   "EAGLE" AIGEFS objects are an experimental model, not a mirror of NOMADS.
