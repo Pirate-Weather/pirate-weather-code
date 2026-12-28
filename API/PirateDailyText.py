@@ -89,8 +89,10 @@ from API.PirateConditions import (
     join_with_and,
     most_serious_icon,
     sky_level,
+    visibility_scales,
     visibility_text,
     wind_text,
+    with_mild_visibility_behind,
 )
 from API.PirateTextHelper import (
     calculate_precip_text,
@@ -185,6 +187,29 @@ def _strongest_that_lasts(texts, mild_to_severe, one_hour_is_enough):
     return max(found, key=mild_to_severe.index)
 
 
+def _lasting_visibility(texts, has_dense_fog):
+    """What lasts in a part of the day of its hours' fog, smoke, mist and haze (None for
+    hours without): the strongest of each of visibility_scales."""
+    if not any(texts):
+        return ()
+    lasting = []
+    for scale in visibility_scales(texts):
+        text = _strongest_that_lasts(
+            [text if text in scale else None for text in texts],
+            scale,
+            one_hour_is_enough=has_dense_fog and "fog" in scale,
+        )
+        if text:
+            lasting.append(text)
+    if not lasting:
+        # Two hours of fog and two of haze: only together they are long enough
+        text = _strongest_that_lasts(texts, VISIBILITY_TEXTS, one_hour_is_enough=False)
+        return (text,) if text else ()
+    # Mist or haze beside fog or smoke in the same part goes without saying
+    serious = [text for text in lasting if SERIOUSNESS[text] > MILD]
+    return tuple(serious or lasting)
+
+
 class PartOfDay(NamedTuple):
     """What a morning, afternoon, evening or night holds, apart from precipitation.
     Worked out once and shared by a day, its two halves and the next 24 hours."""
@@ -194,9 +219,9 @@ class PartOfDay(NamedTuple):
     # whole part to a different cloud level. 0.0 when most hours are missing.
     cloud_cover: float
     cloud_cover_missing: bool
-    # The strongest fog, smoke, mist or haze and the strongest wind, None where they
-    # don't last
-    visibility_text: str | None
+    # The fog, smoke, mist or haze that lasts: fog and smoke can both
+    visibility_texts: tuple
+    # The strongest wind, None where it doesn't last
     wind_text: str | None
 
 
@@ -444,16 +469,13 @@ class HourColumns:
         cloud = pick(self.cloud)
         known_cloud = [cover for cover in cloud if not math.isnan(cover)]
         cloud_cover_missing = len(known_cloud) * 2 < len(cloud)
-        visibility_texts = pick(self.visibility_texts)
         wind_texts = pick(self.wind_texts)
         self._parts[spans] = PartOfDay(
             num_hours=len(cloud),
             cloud_cover=0.0 if cloud_cover_missing else _median(known_cloud),
             cloud_cover_missing=cloud_cover_missing,
-            visibility_text=_strongest_that_lasts(
-                visibility_texts,
-                VISIBILITY_TEXTS,
-                one_hour_is_enough=any(pick(self.dense_fog)),
+            visibility_texts=_lasting_visibility(
+                pick(self.visibility_texts), any(pick(self.dense_fog))
             ),
             wind_text=_strongest_that_lasts(
                 wind_texts, WIND_TEXTS, one_hour_is_enough="heavy-wind" in wind_texts
@@ -747,17 +769,21 @@ def _wind_and_fog(day):
     conditions = []
 
     # The strongest of the day is said of every part of the day that has any: readers
-    # preferred "foggy" to "misty" for a part with an hour or two of fog
-    visibility = {
-        idx: part.visibility_text
+    # preferred "foggy" to "misty" for a part with an hour or two of fog. Fog and smoke
+    # keep their own parts.
+    found = [
+        (idx, text)
         for idx, part in enumerate(day.parts)
-        if part.visibility_text
-    }
-    if visibility:
-        text = max(visibility.values(), key=VISIBILITY_TEXTS.index)
+        for text in part.visibility_texts
+    ]
+    for scale in visibility_scales([text for _, text in found]):
+        in_scale = [(idx, text) for idx, text in found if text in scale]
+        if not in_scale:
+            continue
+        text = max((text for _, text in in_scale), key=scale.index)
         conditions.append(
             Condition(
-                list(visibility),
+                [idx for idx, _ in in_scale],
                 text,
                 SERIOUSNESS[text],
                 icon_of(text, day.icon_set),
@@ -792,7 +818,7 @@ def _wind_and_fog(day):
                 very_windy, "heavy-wind", SEVERE, icon_of("heavy-wind", day.icon_set)
             )
         )
-    return conditions
+    return with_mild_visibility_behind(conditions)
 
 
 def _precipitation(day, others):

@@ -1490,6 +1490,24 @@ def _sentences(text):
             ],
             id="hour-of-fog-in-a-windy-day",
         ),
+        # Read "Foggy in the morning and evening"
+        pytest.param(
+            [
+                (0, 6, {"visibility": 2500, "smoke": 60.0, "dewPoint": 5.0}),
+                (12, 18, DENSE_FOG),
+            ],
+            [["during", "smoke", "morning"], ["during", "fog", "evening"]],
+            id="smoke-and-fog-apart",
+        ),
+        # Fog lasts three of these hours; the rest of the part of the day is only hazy
+        pytest.param(
+            [
+                (0, 3, DENSE_FOG),
+                (3, 12, {"visibility": 2500, "dewPoint": 5.0}),
+            ],
+            [["during", "fog", "morning"], ["during", "haze", "afternoon"]],
+            id="fog-and-haze-apart",
+        ),
     ],
 )
 def test_what_a_day_says(changes, expected):

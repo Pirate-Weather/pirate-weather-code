@@ -42,6 +42,8 @@ from API.PirateConditions import (
     join_with_and,
     leaves,
     most_serious_icon,
+    visibility_scales,
+    with_mild_visibility_behind,
 )
 from API.PirateDailyText import get_zone
 from API.PirateTextHelper import calculate_precip_text, most_common
@@ -124,9 +126,6 @@ class _WeekDay(NamedTuple):
     pop: float
     # Every text of its own summary, empty when that failed
     texts: set
-    # The strongest fog, smoke, mist or haze and the strongest wind of the summary, or None
-    visibility_text: str | None
-    wind_text: str | None
     # The main precipitation the summary states, and the sleet or freezing rain beside it,
     # or None
     main_text: str | None
@@ -167,8 +166,6 @@ def _read_day(index, name, day):
         and (text == "thunderstorm" or not is_only_possible)
     ]
     main_text, icy_text = _precipitation_stated(said, stated)
-    visibility_text = _strongest_said(texts, VISIBILITY_TEXTS)
-    wind_text = _strongest_said(texts, WIND_TEXTS)
 
     # The day's own summary decides, so the week doesn't name a day whose summary is dry
     # or leave out one that states precipitation. Its 6am-6am window puts rain before 6am
@@ -188,8 +185,6 @@ def _read_day(index, name, day):
         precip_type=day["precipType"],
         pop=pop,
         texts=texts,
-        visibility_text=visibility_text,
-        wind_text=wind_text,
         main_text=main_text,
         icy_text=icy_text,
         has_storms="thunderstorm" in texts or day["icon"] == "thunderstorm",
@@ -200,7 +195,7 @@ def _read_day(index, name, day):
         and _is_trace(
             day,
             stated,
-            has_other=bool(visibility_text or wind_text),
+            has_other=not texts.isdisjoint((*VISIBILITY_TEXTS, *WIND_TEXTS)),
         ),
     )
 
@@ -292,14 +287,17 @@ def _wind_and_fog(week, icon):
     summary rather than its icon, which in the Dark Sky set is "fog" for mist, haze and
     smoke as well.
     """
-    visibility = {day.index: day.visibility_text for day in week if day.visibility_text}
-    wind = {day.index: day.wind_text for day in week if day.wind_text}
+    visibility = [
+        text for text in VISIBILITY_TEXTS if any(text in day.texts for day in week)
+    ]
 
     conditions = []
-    for text_by_day, mild_to_severe in (
-        (visibility, VISIBILITY_TEXTS),
-        (wind, WIND_TEXTS),
-    ):
+    for mild_to_severe in (*visibility_scales(visibility), WIND_TEXTS):
+        text_by_day = {
+            day.index: text
+            for day in week
+            if (text := _strongest_said(day.texts, mild_to_severe))
+        }
         if not text_by_day:
             continue
         # The strongest text, only on its days
@@ -330,7 +328,7 @@ def _wind_and_fog(week, icon):
                     days, strongest, SERIOUSNESS[strongest], icon_of(strongest, icon)
                 )
             )
-    return conditions
+    return with_mild_visibility_behind(conditions)
 
 
 def _days_with(text, text_by_day):

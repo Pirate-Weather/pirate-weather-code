@@ -63,6 +63,7 @@ SEVERE_HOURS = (
             "windSpeed": 1.0,
             "visibility": 200,
             "dewPoint": 24.5,
+            "smoke": 0.0,
             "precipProbability": 0.0,
             "rainIntensity": 0.0,
             "liquidAccumulation": 0.0,
@@ -121,6 +122,7 @@ OTHER_WEATHER = (
     {"windSpeed": 12.0},
     {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 23.0},
     {"visibility": 3000, "dewPoint": 10.0},
+    {"visibility": 3000, "dewPoint": 10.0, "smoke": 60.0},
     {**LIKELY_RAIN, "rainIntensity": 0.5, "liquidAccumulation": 0.5},
     {
         "precipType": "snow",
@@ -181,6 +183,16 @@ def _parts_named(text, wanted):
     return set(parts) or set(range(4))
 
 
+def _parts_with(hours, is_damp):
+    """The parts of the day with low visibility in damp air (fog, mist) or in dry air."""
+    return {
+        index // 6
+        for index, hour in enumerate(hours)
+        if hour["visibility"] < 5000
+        and (hour["temperature"] - hour["dewPoint"] <= 3) == is_damp
+    }
+
+
 def _week_with(day_text, hours, index):
     """A dry week but for one day with these hours. Its chance and amounts are those of
     the calendar day, which can be likelier than the hours from 06:00 its text is about."""
@@ -211,8 +223,8 @@ def test_severe_weather_is_always_said():
     hurricane's gusts, a storm named in the wrong half of the day, or a week that only
     says "Light rain" of a day of rain and freezing rain, is the failure to prevent.
 
-    Nor is anything made worse than it is: precipitation that is only possible isn't
-    certain in the week."""
+    Nor is anything made worse than it is: smoke isn't called fog, and precipitation that
+    is only possible isn't certain in the week."""
     certain_precipitation = {text for texts in PRECIP_TEXTS.values() for text in texts}
     for seed in range(800):
         hours, severe_hours, expected = _day_with_a_severe_hour(seed)
@@ -222,6 +234,8 @@ def test_severe_weather_is_always_said():
         _, next_24_hours = calculate_day_text(hours, True, "UTC", "hour")
 
         assert severe_parts <= _parts_named(day_text, expected), seed
+        assert _parts_named(day_text, {"fog"}) <= _parts_with(hours, True), seed
+        assert _parts_named(day_text, {"smoke"}) <= _parts_with(hours, False), seed
         for half, start in ((0, 0), (1, 12)):
             _, half_text = calculate_day_text(
                 hours[start : start + 12], half == 0, "UTC", "daily", half_day=True

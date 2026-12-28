@@ -134,6 +134,9 @@ CONDITIONS = {
 
 # From mild to severe
 VISIBILITY_TEXTS = ("haze", "mist", "smoke", "fog")
+# The same apart: damp air and dry air (see visibility_scales)
+FOG_TEXTS = ("mist", "fog")
+SMOKE_TEXTS = ("haze", "smoke")
 WIND_TEXTS = ("light-wind", "medium-wind", "heavy-wind")
 SKY_TEXTS = (
     "clear",
@@ -249,6 +252,20 @@ def visibility_text(visibility, temperature, dew_point, wind_speed, smoke):
     return "mist" if is_calm else None
 
 
+def visibility_scales(texts):
+    """
+    Which of the visibility texts found in some hours, parts of the day or days can stand
+    for each other, each scale from mild to severe: the strongest of a scale names them.
+
+    "Foggy" can stand for mist but not for smoke or haze, and "smoky" for haze but not for
+    fog. Mist and haze alone stay together: a small change of the dew point turns one into
+    the other.
+    """
+    if any(text and SERIOUSNESS[text] > MILD for text in texts):
+        return FOG_TEXTS, SMOKE_TEXTS
+    return (VISIBILITY_TEXTS,)
+
+
 def is_dense_fog(text, visibility):
     """Whether an hour's fog is dense enough (m) to be said of a day from one hour."""
     return text == "fog" and visibility < DENSE_FOG_THRESHOLD_METERS
@@ -290,6 +307,19 @@ class Condition(NamedTuple):
     text: str | list
     seriousness: int
     icon: str | None
+
+
+def with_mild_visibility_behind(conditions):
+    """The Conditions with mist and haze as background when fog or smoke is among them:
+    the haze of a foggy day mustn't take the room of its rain or wind."""
+    if not any(condition.text in ("smoke", "fog") for condition in conditions):
+        return conditions
+    return [
+        condition._replace(seriousness=BACKGROUND)
+        if condition.text in ("haze", "mist")
+        else condition
+        for condition in conditions
+    ]
 
 
 def is_severe(sentence):
