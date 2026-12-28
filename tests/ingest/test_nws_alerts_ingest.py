@@ -245,6 +245,21 @@ def test_nws_alert_duplicates_and_superseded_messages(
     assert cell_alert_times(35.0, -84.0) == timestamps(other_cell_times)
 
 
+# An active alert CAP, without the elements CAP makes optional: <headline>,
+# <description> and <effective>.
+CAP_WITHOUT_OPTIONAL_TEXT = f"""
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <sent>{ORIGINAL_SENT}</sent>
+  <info>
+    <event>Wind Advisory</event>
+    <severity>Minor</severity>
+    <expires>{EXPIRATION}</expires>
+    <area><areaDesc>Fulton; DeKalb</areaDesc></area>
+  </info>
+</alert>
+""".encode()
+
+
 @pytest.mark.parametrize(
     ("record", "shapefile", "cap_xml", "shown"),
     [
@@ -275,6 +290,32 @@ def test_nws_alert_duplicates_and_superseded_messages(
                 "regions": ["Cherokee\u00a6Cobb"],
             },
             id="separators-in-text",
+        ),
+        # Asking for the .cap here would fail the test (cap_xml is None).
+        pytest.param({"headline": None}, {}, None, {}, id="no-headline"),
+        pytest.param(
+            None,
+            {},
+            CAP_WITHOUT_OPTIONAL_TEXT,
+            {
+                "title": "Wind Advisory",
+                "description": "Wind Advisory",
+                "regions": ["Fulton", "DeKalb"],
+                "severity": "Minor",
+            },
+            id="not-in-active-list",
+        ),
+        # Statements have no office or significance code in the shapefile.
+        pytest.param(
+            None,
+            {"WFO": None, "SIG": None},
+            b"not XML",
+            {
+                "description": "Special Weather Statement",
+                "regions": [""],
+                "severity": "",
+            },
+            id="cap-unreadable",
         ),
     ],
 )

@@ -221,61 +221,40 @@ def main() -> None:
 
     ns = {"ns": "urn:oasis:names:tc:emergency:cap:1.2"}
 
-    # Call the NWS API for any missing alerts
+    # Call the NWS API for alerts that are in the shapefile but not in the active
+    # list (no "id" after the merge). Not decided by the text fields: CAP makes
+    # <headline> and <description> optional, so an active alert can lack them.
     for row in range(len(nws_alert_merged)):
-        if pd.isna(nws_alert_merged.loc[row, "headline"]):
+        if pd.isna(nws_alert_merged.loc[row, "id"]):
+            cap_id = nws_alert_merged.loc[row, "CAP_ID"]
             try:
                 response = requests.get(
-                    "https://api.weather.gov/alerts/"
-                    + nws_alert_merged.loc[row, "CAP_ID"]
-                    + ".cap"
+                    "https://api.weather.gov/alerts/" + cap_id + ".cap"
                 )
                 root = ET.fromstring(response.content)
-
-                nws_alert_merged.loc[row, "headline"] = root.find(
-                    ".//ns:info/ns:headline", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "event"] = root.find(
-                    ".//ns:info/ns:event", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "description"] = root.find(
-                    ".//ns:info/ns:description", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "areaDesc"] = root.find(
-                    ".//ns:area/ns:areaDesc", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "severity"] = root.find(
-                    ".//ns:info/ns:severity", namespaces=ns
-                ).text
-                # The times rank this message against others with the same text
-                # below, and "effective" is the onset the API shows. CAP makes
-                # <effective> optional; without it a message is effective when sent.
-                sent = root.find("ns:sent", namespaces=ns).text
-                effective_element = root.find(".//ns:info/ns:effective", namespaces=ns)
-                nws_alert_merged.loc[row, "sent"] = sent
-                nws_alert_merged.loc[row, "effective"] = (
-                    sent if effective_element is None else effective_element.text
+            except (requests.RequestException, ET.ParseError) as exc:
+                logger.warning(
+                    "NWS alert %s: using shapefile fields only, CAP not read: %s",
+                    cap_id,
+                    exc,
                 )
+                continue
 
-            except (requests.RequestException, ET.ParseError, AttributeError):
-                nws_alert_merged.loc[row, "headline"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "event"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "description"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "areaDesc"] = nws_alert_merged.loc[row, "WFO"]
-                nws_alert_merged.loc[row, "severity"] = nws_alert_merged.loc[row, "SIG"]
-                # The shapefile's issuance time stands in for both CAP times.
-                nws_alert_merged.loc[row, "sent"] = nws_alert_merged.loc[
-                    row, "ISSUANCE"
-                ]
-                nws_alert_merged.loc[row, "effective"] = nws_alert_merged.loc[
-                    row, "ISSUANCE"
-                ]
+            nws_alert_merged.loc[row, "sent"] = root.findtext("ns:sent", namespaces=ns)
+            nws_alert_merged.loc[row, "areaDesc"] = root.findtext(
+                ".//ns:area/ns:areaDesc", namespaces=ns
+            )
+            for column in (
+                "headline",
+                "event",
+                "description",
+                "severity",
+                "effective",
+                "expires",
+            ):
+                nws_alert_merged.loc[row, column] = root.findtext(
+                    f".//ns:info/ns:{column}", namespaces=ns
+                )
 
     # An alert with a missing field is still shown, with the best stand-in
     for column, stand_in in NWS_ALERT_STAND_INS:
