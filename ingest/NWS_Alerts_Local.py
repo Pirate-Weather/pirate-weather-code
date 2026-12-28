@@ -67,6 +67,19 @@ NWS_ALERT_DISPLAY_KEY = ["event", "description", "areaDesc", "EXPIRATION", "seve
 # Stands in for "|" (the grid-cell alert separator) in alert text: U+00A6,
 # BROKEN BAR, which reads the same in a table.
 ALERT_TEXT_BAR = "\u00a6"
+# (field, stand-in) pairs, applied in order to fields that are missing or blank.
+# The upper-case stand-ins come from the shapefile. Its EXPIRATION is the CAP
+# <expires> time, and a message without <effective> is effective when sent.
+NWS_ALERT_STAND_INS = [
+    ("event", "PROD_TYPE"),
+    ("description", "headline"),
+    ("description", "event"),
+    ("areaDesc", "WFO"),
+    ("severity", "SIG"),
+    ("sent", "ISSUANCE"),
+    ("effective", "sent"),
+    ("EXPIRATION", "expires"),
+]
 
 
 def main() -> None:
@@ -264,6 +277,12 @@ def main() -> None:
                     row, "ISSUANCE"
                 ]
 
+    # An alert with a missing field is still shown, with the best stand-in
+    for column, stand_in in NWS_ALERT_STAND_INS:
+        values = nws_alert_merged[column].astype(object)
+        is_blank = values.fillna("").astype(str).str.strip() == ""
+        nws_alert_merged[column] = values.mask(is_blank, nws_alert_merged[stand_in])
+
     # Prepare the per-cell collapse of messages that look the same to a user
     # (done after the spatial join below). Times are parsed and the display text
     # numbered here, per shapefile row, so the collapse over the much larger
@@ -271,6 +290,21 @@ def main() -> None:
     for time_column in ("sent", "effective"):
         nws_alert_merged[time_column + "_utc"] = pd.to_datetime(
             nws_alert_merged[time_column], utc=True, errors="coerce", format="ISO8601"
+        )
+    # The API leaves out an alert when it cannot read its onset or expiry time
+    expiration_utc = pd.to_datetime(
+        nws_alert_merged["EXPIRATION"], utc=True, errors="coerce", format="ISO8601"
+    )
+    unreadable_time = nws_alert_merged["effective_utc"].isna() | expiration_utc.isna()
+    for alert in (
+        nws_alert_merged[unreadable_time].drop_duplicates("CAP_ID").itertuples()
+    ):
+        logger.warning(
+            "NWS alert %s (%s) will not be shown: effective time %r, expiration %r",
+            alert.CAP_ID,
+            alert.event,
+            alert.effective,
+            alert.EXPIRATION,
         )
     nws_alert_merged["display_id"] = nws_alert_merged.groupby(
         NWS_ALERT_DISPLAY_KEY, dropna=False, sort=False
@@ -284,7 +318,7 @@ def main() -> None:
     # "}{" separates fields and "|" separates alerts, and the API splits on both,
     # so neither may appear inside a field.
     def grid_field(column: str) -> pd.Series:
-        values = nws_alert_merged[column].astype(str)
+        values = nws_alert_merged[column].fillna("").astype(str)
         values = values.str.replace("}{", "} {", regex=False)
         return values.str.replace("|", ALERT_TEXT_BAR, regex=False)
 
@@ -298,8 +332,7 @@ def main() -> None:
         "URL",
     ):
         alert_text = alert_text + "}{" + grid_field(column)
-    # An alert with a missing field has no text, and is left out below
-    alert_text = alert_text.fillna("").astype(str).tolist()
+    alert_text = alert_text.tolist()
 
     # Convert to geodataframe. Only the geometry goes into the join: its rows point
     # back at the alerts, so no alert field is repeated per cell.
@@ -355,11 +388,7 @@ def main() -> None:
     # joined once and its cells share the one string.
     alerts_in_cell = points_in_polygons.groupby("INDEX")["alert"].agg(tuple)
     combined_text = {
-        cell_alerts: "|".join(
-            dict.fromkeys(
-                alert_text[alert] for alert in cell_alerts if alert_text[alert]
-            )
-        )
+        cell_alerts: "|".join(dict.fromkeys(alert_text[alert] for alert in cell_alerts))
         for cell_alerts in set(alerts_in_cell)
     }
 

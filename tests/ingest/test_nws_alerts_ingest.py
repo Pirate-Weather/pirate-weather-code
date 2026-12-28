@@ -249,6 +249,24 @@ def test_nws_alert_duplicates_and_superseded_messages(
     ("record", "shapefile", "cap_xml", "shown"),
     [
         pytest.param(
+            {"description": None},
+            {},
+            None,
+            {"description": "Special Weather Statement issued October 22"},
+            id="no-description",
+        ),
+        pytest.param(
+            {"areaDesc": None, "severity": " ", "event": None},
+            {},
+            None,
+            {"regions": ["KFFC"], "severity": ""},
+            id="no-area-severity-or-event",
+        ),
+        pytest.param(
+            {"effective": None}, {"EXPIRATION": None}, None, {}, id="times-elsewhere"
+        ),
+        pytest.param({}, {"URL": None}, None, {}, id="no-url"),
+        pytest.param(
             {"description": "Wind | Gusts\n\n20 }{ 35", "areaDesc": "Cherokee|Cobb"},
             {},
             None,
@@ -288,3 +306,22 @@ def test_incomplete_nws_alert_is_still_shown(
         "uri": "https://forecast.weather.gov/MapClick.php?lon=-84.5&lat=34.1",
     }
     assert read_alerts(34.1, -84.5) == [expected | shown]
+
+
+def test_nws_alert_without_a_usable_time_is_logged(tmp_path, monkeypatch, caplog):
+    """The API cannot show an alert without an expiry time. The log must name
+    it, or a missing alert leaves no trace anywhere.
+    """
+    record = _active_alert(ORIGINAL_ID, ORIGINAL_SENT, []) | {"expires": None}
+
+    read_alerts = _ingest_and_read(
+        monkeypatch,
+        tmp_path,
+        _shapefile_rows([ORIGINAL_ID], [ZONE]).assign(EXPIRATION=None),
+        [record],
+    )
+
+    assert read_alerts(34.1, -84.5) == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert ORIGINAL_ID in warnings[0]
