@@ -228,3 +228,34 @@ def test_previous_store_that_this_code_would_not_write_is_not_reused(
     # A malformed attribute is one of the errors main() turns into a full merge
     with pytest.raises(urma.PREVIOUS_STORE_ERRORS):
         decision(attributes("time", "not a list of times"))
+
+
+@pytest.mark.parametrize(
+    "var, shape",
+    [
+        ("t2m", (2, *GRID)),
+        ("t2m", (1, GRID[0] + 5, GRID[1])),
+        (urma.zarr_vars[0], (1, GRID[0] + 5, GRID[1])),
+    ],
+)
+def test_hourly_store_of_another_shape_is_never_published(
+    tmp_path, run_urma, var, shape
+):
+    """A new hour on another grid, or with two steps, was cropped to the first
+    store's grid or lost a step, and published. It must fail the run with a message
+    that names it, also when the run starts by rolling the previous store forward,
+    whose fallback would otherwise publish the cropped hour from the full merge.
+    """
+    published, _ = run_urma("2026-12-25 10:00")
+    new_hour = pd.Timestamp("2026-12-25 11:00")
+    archive_hour(tmp_path / "history", new_hour)
+    name = f"URMA_Hist_{new_hour.strftime(urma.HOURLY_STORE_TIMESTAMP_FORMAT)}.zarr"
+    group = zarr.open_group(tmp_path / "history" / name, mode="a")
+    del group[var]
+    array = group.create_array(var, shape=shape, chunks=(1, 200, 200), dtype="float32")
+    array[:] = 280.0
+
+    with pytest.raises(RuntimeError, match=f"{name} holds shapes .*{var}"):
+        run_urma("2026-12-25 11:00")
+    pointer = json.loads((published.parents[1] / "URMA_Hist.current.json").read_text())
+    assert pointer["store"].endswith(published.name)

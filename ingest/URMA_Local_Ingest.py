@@ -350,6 +350,21 @@ def merge_hourly_stores(
         hourly_store_vars,
         historic_process_dir + "/History",
     )
+    # Every store must hold one step on the same grid. The merge cuts its tiles from
+    # the first store's grid and reads step 0, so any other shape would be cropped
+    # without an error. If this stops a roll, the full merge checks every hour again.
+    ny, nx = hourly_stores[0][zarr_vars[0]].shape[-2:]
+    for name, hourly_store in zip(hourly_store_names, hourly_stores, strict=True):
+        wrong_shapes = {
+            var: hourly_store[var].shape
+            for var in hourly_store_vars
+            if hourly_store[var].shape != (1, ny, nx)
+        }
+        if wrong_shapes:
+            raise RuntimeError(
+                f"{name} holds shapes {wrong_shapes}, expected {(1, ny, nx)} as in "
+                f"{hourly_store_names[0]}"
+            )
     # Read one scalar from each store instead of constructing spatial Dask graphs
     # merely to extract their timestamps. The stored time is float32 (rounded by
     # up to a minute at current epochs), so it is compared in float32 and the
