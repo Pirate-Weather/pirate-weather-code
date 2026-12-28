@@ -872,7 +872,9 @@ def prepare_data_inputs(
         # Step 3 is done here because the hourly block's own wet-bulb fallback skips
         # an hour whose model probability is 0 %, which would drop its amount from the
         # rain and snow totals. Without an analysed temperature or dew point, GFS's
-        # type stands, and the block types an hour GFS has none for.
+        # type stands, and the block types an hour GFS has none for. That relies on
+        # these hours having no probability at all: in Time Machine only ERA5 has one,
+        # and it ends days before RTMA's 48 hours.
         gfs_type = (
             gfs_precip_type
             if gfs_precip_type is not None
