@@ -83,8 +83,23 @@ KJ_PER_M2_PER_HOUR_TO_W_PER_M2 = 3.6
 STATION_MAX_GAP_HOURS = 6
 # Longest run of missing time steps filled per grid cell after gridding
 GRID_MAX_GAP_HOURS = 3
-# Every one of the 5,648 stations of 2026-12-28 was usable. A file that loses more
-# than a few is itself broken, and is not published.
+# MOSMIX-S parameters the published variables are made from
+MOSMIX_PARAMETERS = (
+    "TTT",
+    "Td",
+    "PPPP",
+    "FF",
+    "DD",
+    "FX1",
+    "RR1c",
+    "N",
+    "VV",
+    "ww",
+    "Rad1h",
+)
+# On 2026-12-28, 5,617 of the 5,648 stations were usable; the other 31 had no
+# forecast values at all. A file that loses many more is itself broken, and is not
+# published.
 MIN_USABLE_STATION_SHARE = 0.9
 # Precipitation type (WW codes) is categorical, so its gaps take the nearest value
 nearest_neighbor_vars = ["PTYPE_surface"]
@@ -309,6 +324,18 @@ def parse_mosmix_kml(kml_filepath: str):
                         element_name,
                         station_id,
                     )
+
+        # The nearest station wins a grid cell whatever its values, so one without
+        # a forecast would blank the cells a neighbour could fill
+        if not any(
+            np.isfinite(station_forecast_data[name]).any()
+            for name in MOSMIX_PARAMETERS
+            if name in station_forecast_data
+        ):
+            logger.warning(
+                "No forecast values for station ID %s. Skipping.", station_id
+            )
+            continue
 
         # One row per forecast time. A parameter this station lacks is NaN in the
         # combined frame.
