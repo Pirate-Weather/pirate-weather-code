@@ -105,7 +105,6 @@ def calculate_text(
         precip_text = None
     if has_lightning:
         storm_text = "thunderstorm"
-        precip_text = None
     elif precip_text:
         # Thunderstorms need precipitation
         storm_text = calculate_thunderstorm_text(
@@ -147,7 +146,8 @@ def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
 
     Parameters:
     - precip_text, storm_text, fog_text, windy_text (str | None): What was found.
-      Without precip_text the thunderstorm is one that lightning was seen of.
+      Without precip_text the thunderstorm is one that lightning was seen of beside a
+      trace of precipitation.
     - sky_text (str): The sky.
     - icon (str): Which icon set to use
     - is_day (bool): Whether it's currently daytime

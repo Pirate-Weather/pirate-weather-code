@@ -58,7 +58,19 @@ LIKELY_RAIN = {"precipType": "rain", "precipProbability": 0.95}
 SEVERE_HOURS = (
     ({"windSpeed": 22.0}, {"heavy-wind"}),
     ({"windSpeed": 12.0, "windGust": 31.0}, {"heavy-wind"}),
-    ({"windSpeed": 1.0, "visibility": 200, "dewPoint": 24.5}, {"fog"}),
+    (
+        {
+            "windSpeed": 1.0,
+            "visibility": 200,
+            "dewPoint": 24.5,
+            "precipProbability": 0.0,
+            "rainIntensity": 0.0,
+            "liquidAccumulation": 0.0,
+            "snowIntensity": 0.0,
+            "snowAccumulation": 0.0,
+        },
+        {"fog"},
+    ),
     (
         {
             **LIKELY_RAIN,
@@ -180,6 +192,11 @@ def test_severe_weather_is_always_said():
         assert expected & set(leaves(next_24_hours)), seed
         hour_text, _ = calculate_text(hours[severe_hours[0]], True, "hour")
         assert expected & set(leaves(hour_text)), seed
+
+        # Lightning makes a thunderstorm of any precipitation and hides nothing severe
+        severe_hour = hours[severe_hours[0]]
+        text, _ = calculate_text(severe_hour, True, "current", lightning_nearby=True)
+        assert (expected - {"thunderstorm"} or expected) & set(leaves(text)), seed
 
         # A week of rain with few storms calls them possible
         if "thunderstorm" in expected:
