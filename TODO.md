@@ -56,12 +56,10 @@ to the rebuilt images.
 ### Remaining storage clean-up
 - Expire old history stores on the remote (nothing deletes them).
 
-### Tune the shard and cache sizes from real requests
-`FINAL_SHARD_SIZES` follow a ~150 MB-per-shard write-memory rule and
-`TS_CACHE_BYTES` defaults to 256 MB per worker; both were sized from the HRRR
-benchmarks. Replay a day of real request coordinates against the new reader to
-pick the cache size (the shard indexes alone are ~35 MB), and check the write
-peak of the largest shards (GFS, NBM, ECMWF) in the next end-to-end run.
+### Tune the shard sizes from real requests
+`FINAL_SHARD_SIZES` follow a ~150 MB-per-shard write-memory rule, sized from the
+HRRR benchmarks. Check the write peak of the largest shards (GFS, NBM, ECMWF) in
+the next end-to-end run. (The chunk cache was settled in #893: it is off.)
 
 ## Done
 

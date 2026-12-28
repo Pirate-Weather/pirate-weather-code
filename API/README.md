@@ -102,7 +102,9 @@ to the closer one. The path is load balancer → Kong (keys and quotas) → uvic
   19 ms in RBX, p95 39 and 47 ms, p99 68 and 88 ms. The gap from the handler's own time
   is worth explaining, especially at p95 and above.
 - **Workers are recycled** after 10,000 requests (plus up to 2,000 at random) because their
-  memory grows with use. The cause isn't known. `historic` grew from 0.8 to 5.8 GiB over 12
+  memory grew with use. Most of that was the tensorstore cache, which is off since #893: a
+  worker then stayed at 0.4 GiB for 31,600 requests. The memory of `prod` in the table is
+  from before that. `historic` grew from 0.8 to 5.8 GiB over 12
   days before recycling was added.
 - **The image** is built by `Docker/pirate-api-dockerfile`: Python 3.14, uvicorn and FastAPI.
 
@@ -110,7 +112,7 @@ Settings that affect performance:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `TS_CACHE_BYTES` | 256 MiB | Tensorstore cache of each worker |
+| `TS_CACHE_BYTES` | 0 (off) | Tensorstore cache of each worker; set it when reading stores over the network |
 | `STORE_POLL_SECONDS` | 10 | How often each worker checks for new stores |
 | `SYNC_INTERVAL` | 300 (60 in production) | How often the sync checks for new stores |
 | `STAGE` | `PROD` | Which stores are opened, and from where |
@@ -120,26 +122,22 @@ Settings that affect performance:
 
 Unproven ideas, roughly in order of likely value. Measure before building any of them.
 
-1. **Excluded blocks are still built.** Asking for `currently` alone takes 11 of the usual
-   13 ms. Hourly rows feed the daily and current blocks, so not everything can be skipped,
-   but the daily block, its text and the minutely block often could be. Check first how many
-   real requests use `exclude` or `blocks`.
-2. **Building the hourly and daily blocks** is about 40% of a request, mostly many small
+1. **Building the hourly and daily blocks** is about 40% of a request, mostly many small
    NumPy operations on short arrays and one Python dictionary per hour or day.
-3. **The slow tail.** Handlers share one event loop per worker and run for 10 ms or more
+2. **The slow tail.** Handlers share one event loop per worker and run for 10 ms or more
    without yielding, so requests queue behind each other. Opening new store versions,
    polling and worker restarts also happen there.
-4. **Worker memory.** Find out what grows. It would allow a smaller memory request, more
-   page cache or fewer workers.
-5. **The tensorstore cache** was sized from one model's benchmark, never from real request
-   locations. With four workers it is held four times.
-6. **Building every column, then choosing.** `prepare_data_inputs` lines up every source for
+3. **Building every column, then choosing.** `prepare_data_inputs` lines up every source for
    every variable, although most hours use the first.
 
 ## Already settled
 
 - **tensorstore instead of zarr-python:** 5 to 6 times the throughput. Don't add layers to
   the read path.
+- **The tensorstore cache is off** (#893). 256 MB held only a worker's last ~130 requests and
+  grew each worker to 1.5 GiB. A 64 MB cache was no faster than none.
+- **Excluded blocks aren't built** (#894). The hourly calculations still run, because the
+  daily and current blocks need them.
 - **Awaiting reads as one batch:** awaiting each separately cost 1.7 ms for 0.5 ms of reads.
 - **Serving from object storage** is too slow: 100–400 ms for a GET.
 - **Sunrise and sunset are cached** per location and day. Clients ask for the same places
@@ -156,7 +154,8 @@ You need the API requirements (`Docker/requirements-api.txt`) and a set of store
   `REMOTE_PATH` and read credentials for the bucket. A full set is about 80 GB. Then use
   `STAGE=PROD` and `save_dir=<BASE_DIR>`.
 - **Stores in object storage (fine for comparing output).** `STAGE=TESTING` with
-  `save_type=S3`, as in the main README. Nearly all of the time is then the network.
+  `save_type=S3`, as in the main README. Nearly all of the time is then the network. Set
+  `TS_CACHE_BYTES=268435456` too, or every request reads the shard indexes again.
 
 Stop the sync while comparing, so old and new code read the same data.
 

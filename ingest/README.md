@@ -117,7 +117,8 @@ missed.
 ## Where the time goes
 
 Single production runs on 24 December, from their logs. Download speed varies a lot.
-The URMA and MOSMIX rows are from before #892 and #891.
+Several are from before a change that made the ingest faster: URMA (#892), MOSMIX (#891),
+GEFS (#896), ECMWF (#898), RTMA (#902), and every final write (#897, NBM's most of all).
 
 | Ingest | Stages |
 |---|---|
@@ -141,22 +142,23 @@ Unproven ideas, roughly in order of likely value. Measure before building any of
    between nodes, so it would need somewhere to live.
 2. **MOSMIX** was about five times slower before #891, which rewrote its gap filling and station
    matching. Profile it again before spending more time there.
-3. **ECMWF works in sequence**: download all the ensemble files, then reduce them one lead
-   at a time, then the deterministic fields. Reducing leads while others download would
-   overlap the two longest stages.
-4. **GEFS handles one member at a time**, although downloading waits on the network and
-   converting uses the CPU. Its 14 GiB limit is also far above its 2.3 GiB peak.
-5. **NBM's final write** is the longest NBM stage. Check how much is interpolation, how much
+3. **GEFS's memory limit** is 14 GiB. Its process peaked at 2.0 GiB in a benchmark, but its
+   container at 7.6 GiB with page cache (#896), so there is less room than the first figure
+   suggests.
+4. **NBM's final write** is the longest NBM stage. Check how much is interpolation, how much
    rounding and how much compression.
-6. **The intermediate copies** (see "The common pipeline") cost every model CPU and disk.
-7. **GRIB validation** runs `wgrib2 -stats`, which decodes every field that the conversion
+5. **The intermediate copies** (see "The common pipeline") cost every model CPU and disk.
+6. **GRIB validation** runs `wgrib2 -stats`, which decodes every field that the conversion
    then decodes again.
-8. **`import metpy`** builds a matplotlib font cache at every pod start (seconds, visible in
+7. **`import metpy`** builds a matplotlib font cache at every pod start (seconds, visible in
    the logs as "generated new fontManager"). It adds up in the short, frequent jobs.
 
 ## Already settled
 
-- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS, NBM and ECMWF.
+- **Downloading while converting:** GEFS fetches the next member while one converts (#896),
+  and ECMWF reduces leads while later ones download (#898).
+- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS and ECMWF. NBM was
+  pinned to one core when it was measured; without that it gains more (#904).
 - **Processing tiles must divide final shards** (`CHUNK_SIZES` into `FINAL_SHARD_SIZES`).
   Otherwise tiles stay in memory waiting for their neighbours. A test pins this.
 - **Don't default threads to the node's core count.** Peak memory grows with threads.

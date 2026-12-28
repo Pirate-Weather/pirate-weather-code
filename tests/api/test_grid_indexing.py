@@ -681,6 +681,7 @@ def test_point_just_past_hrrr_edge_is_not_read_from_padding(lat, lon):
 
 
 def test_point_inside_hrrr_is_still_read():
+    """The check for points off the HRRR grid must not drop points on it."""
     reads, _ = _hrrr_reads(45.42, -75.70, lambda model: False)
     assert reads["SubH"] == (1465, 854)
 

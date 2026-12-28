@@ -61,6 +61,7 @@ FAILED_EARLY = JobState(
     ],
 )
 def test_who_a_problem_is_put_on(case, now, job, upstream, known, status, cause):
+    """The public page must not blame a provider for our failure, or us for theirs."""
     row = judge_model(GFS, now, GFS_12Z, job, upstream, known)
     assert (row["status"], row["cause"]) == (status, cause), case
 
@@ -123,6 +124,8 @@ def _listing(keys: list[str]) -> bytes:
 
 
 def test_bucket_listing_finds_holes_and_never_guesses(monkeypatch):
+    """A run with a missing file must not count as complete, and a failed listing
+    must not be read as missing files."""
     names = [f"gfs.%Y%m%d/%H/f{lead:03d}" for lead in (1, 2, 3)]
     probe = model_status.s3_files("bucket", "gfs.%Y%m%d/%H/f", names)
     run = datetime(2026, 12, 21, 18, tzinfo=UTC)
@@ -245,6 +248,8 @@ def test_source_names_match_the_api():
 
 
 def test_history_keeps_changes_and_marks_missing_collections():
+    """Hours without a collection must show as unknown, not as healthy."""
+
     def row(status, cause=None):
         return [{"key": "GFS", "status": status, "cause": cause}]
 
