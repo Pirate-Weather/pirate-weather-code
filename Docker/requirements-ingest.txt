@@ -22,9 +22,9 @@ pandas==3.1.2
 pyarrow==26.0.1
 python-dotenv==1.2.4
 pykml==0.2.0
-rioxarray==0.25.2
+rioxarray==0.25.3
 s3fs==2026.9.0
 scikit-learn==1.10.0
 tqdm==4.70.2
 xarray==2026.12.0
-zarr==3.4.2
+zarr==3.5.0
