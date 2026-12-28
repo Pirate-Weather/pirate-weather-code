@@ -8,6 +8,7 @@ that decide which model a user's minutely forecast actually comes from.
 import numpy as np
 import pytest
 
+from API.constants.api_const import PRECIP_IDX
 from API.constants.forecast_const import DATA_MINUTELY
 from API.constants.model_const import (
     DWD_MOSMIX,
@@ -20,6 +21,7 @@ from API.constants.model_const import (
     REPS,
 )
 from API.minutely.builder import build_minutely_block
+from API.PirateMinutelyText import calculate_minutely_text
 from API.utils.precip import dbz_to_rate
 
 MINUTES = np.arange(0, 61 * 60, 60, dtype=float)
@@ -303,6 +305,46 @@ def test_librewxr_echo_without_model_precip_is_typed_by_wet_bulb(
     assert minute_items[0]["precipType"] == expected
     assert minute_items[0]["precipIntensity"] > 0
     assert {"librewxr", temperature_source} <= used_sources
+
+
+def test_librewxr_echo_is_typed_when_the_model_type_has_a_gap():
+    """A gap in the model's type (one missing minute blanks all 61) must not
+    hide observed rain: the response had an intensity without a type, a
+    rainIntensity of 0, and a summary saying the forecast was unavailable. Radar
+    echoes are typed by temperature, and minutes the radar sees as dry have the
+    type none. Without radar the gap must stay missing, not become dry.
+    """
+    nbm = _source_array(NBM, temp=10.0, dew=8.0, accum=1.0, prob=80.0, rain=1.0)
+    nbm[30, NBM["rain"]] = np.nan
+    radar = _source_array(LIBREWXR, refc=0.0)
+    radar[:20, LIBREWXR["refc"]] = 35.0
+
+    def build(radar):
+        block = _build(
+            ["nbm", "librewxr"],
+            lat=40.7,
+            lon=-74.0,
+            nbm_data=nbm,
+            librewxr_data=radar,
+        )
+        return block[0], block[3], block[4]
+
+    minutely, minutes, type_index = build(radar)
+    assert [minute["precipType"] for minute in minutes] == ["rain"] * 20 + ["none"] * 41
+    assert (_column(minutely, "rain_intensity")[:20] > 0).all()
+    assert {minute["precipIntensity"] for minute in minutes[20:]} == {0.0}
+    assert (type_index[:20] == PRECIP_IDX["rain"]).all()
+    text, icon = calculate_minutely_text(minutes, "cloudy", "darksky")
+    assert (text[0], icon) == ("stopping-in", "rain")
+
+    # Radar that ends within the hour: the minutes after it are still unknown
+    radar[40:, LIBREWXR["refc"]] = np.nan
+    _, minutes, _ = build(radar)
+    assert [minute["precipType"] for minute in minutes[:40]] == ["rain"] * 20 + [
+        "none"
+    ] * 20
+    assert all(np.isnan(minute["precipType"]) for minute in minutes[40:])
+    assert calculate_minutely_text(minutes, "cloudy", "darksky")[1] == "none"
 
 
 def test_librewxr_lightning_without_radar_leaves_the_model_minutely_unchanged():
