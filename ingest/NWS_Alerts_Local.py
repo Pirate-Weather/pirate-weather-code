@@ -6,7 +6,9 @@ import logging
 import os
 import shutil
 import tarfile
+import time
 import xml.etree.ElementTree as ET
+import zlib
 
 import geopandas as gp
 import numpy as np
@@ -60,10 +62,77 @@ NWS_USERAGENT_ID = "api@alexanderrey.ca"
 # /alerts/active normally returns every active alert in one response; this only
 # bounds the pagination loop if NWS starts paging it (or keeps returning "next").
 NWS_ALERTS_MAX_PAGES = 20
-NWS_ALERTS_PAGE_TIMEOUT_S = 60
+NWS_ACTIVE_ALERTS_URL = "https://api.weather.gov/alerts/active"
+# The fields read from each active alert
+NWS_ACTIVE_ALERT_COLUMNS = [
+    "id",
+    "messageType",
+    "references",
+    "event",
+    "headline",
+    "description",
+    "areaDesc",
+    "severity",
+    "sent",
+    "effective",
+    "expires",
+]
+NWS_DOWNLOAD_RETRIES = positive_int_env("nws_download_retries", 3)
+NWS_RETRY_SLEEP_SECONDS = positive_int_env("nws_retry_sleep_seconds", 10)
+# (connect, read) timeouts for the shapefile and the active list
+NWS_REQUEST_TIMEOUT_SECONDS = (10, 60)
+# The per-alert .cap lookups only add text to alerts the shapefile already has, so
+# they are not retried, and all of them together may take this long: a run comes
+# every 10 minutes. Usually ~40 alerts need one, at ~0.5 s each (2026-12-28).
+NWS_CAP_TIMEOUT_SECONDS = 10
+NWS_CAP_BUDGET_SECONDS = 120
 # What the API shows for an NWS alert, apart from its onset time. Messages that
 # agree on all of these look identical to a user (see the collapse step below).
 NWS_ALERT_DISPLAY_KEY = ["event", "description", "areaDesc", "EXPIRATION", "severity"]
+# Stands in for "|" (the grid-cell alert separator) in alert text: U+00A6,
+# BROKEN BAR, which reads the same in a table.
+ALERT_TEXT_BAR = "\u00a6"
+# (field, stand-in) pairs, applied in order to fields that are missing or blank.
+# The upper-case stand-ins come from the shapefile. Its EXPIRATION is the CAP
+# <expires> time, and a message without <effective> is effective when sent.
+NWS_ALERT_STAND_INS = [
+    ("event", "PROD_TYPE"),
+    ("description", "headline"),
+    ("description", "event"),
+    ("areaDesc", "WFO"),
+    ("severity", "SIG"),
+    ("sent", "ISSUANCE"),
+    ("effective", "sent"),
+    ("EXPIRATION", "expires"),
+]
+
+
+def with_retries(action, description):
+    """Run ``action()``, retrying failed requests and cut-off or damaged files.
+
+    Raises after ``NWS_DOWNLOAD_RETRIES`` attempts: without the shapefile or the
+    active list there is nothing valid to publish, and the last map stays up.
+    """
+    for attempt in range(1, NWS_DOWNLOAD_RETRIES + 1):
+        try:
+            return action()
+        # OSError includes requests.RequestException and a bad gzip header. A
+        # gzip file that stops early raises EOFError.
+        except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
+            if attempt == NWS_DOWNLOAD_RETRIES:
+                raise RuntimeError(
+                    f"NWS {description} download failed after {attempt} attempts"
+                ) from exc
+            sleep_s = NWS_RETRY_SLEEP_SECONDS * attempt
+            logger.warning(
+                "NWS %s download attempt %d/%d failed (%s). Retrying in %ss",
+                description,
+                attempt,
+                NWS_DOWNLOAD_RETRIES,
+                exc,
+                sleep_s,
+            )
+            time.sleep(sleep_s)
 
 
 def main() -> None:
@@ -96,28 +165,50 @@ def main() -> None:
         "https://tgftp.nws.noaa.gov/SL.us008001/DF.sha/DC.cap/DS.WWA/current_all.tar.gz"
     )
 
-    r = requests.get(warningURL, allow_redirects=True)
+    def get_shapefile():
+        r = requests.get(
+            warningURL, allow_redirects=True, timeout=NWS_REQUEST_TIMEOUT_SECONDS
+        )
+        r.raise_for_status()
 
-    # Save to file in tmpDIR
-    savePath = os.path.join(forecast_process_dir, "current_all.tar.gz")
-    with open(savePath, "wb") as f:
-        f.write(r.content)
+        # Save to file in tmpDIR
+        savePath = os.path.join(forecast_process_dir, "current_all.tar.gz")
+        with open(savePath, "wb") as f:
+            f.write(r.content)
 
-    with tarfile.open(savePath, "r:gz") as tar:
-        # Python 3.14 changes default extract behavior; be explicit and keep compatibility.
-        try:
-            tar.extractall(path=forecast_process_dir, filter="data")
-        except TypeError:
-            tar.extractall(path=forecast_process_dir)
+        # Unpacked as part of the attempt, because that shows a cut-off file
+        with tarfile.open(savePath, "r:gz") as tar:
+            # Python 3.14 changes default extract behavior; be explicit and keep compatibility.
+            try:
+                tar.extractall(path=forecast_process_dir, filter="data")
+            except TypeError:
+                tar.extractall(path=forecast_process_dir)
+
+    with_retries(get_shapefile, "shapefile")
 
     # %% Read in KMZ using geopandas
     nws_alert_gdf = gp.read_file(os.path.join(forecast_process_dir, "current_all.shp"))
+    # The US and its waters always have alerts, so this is a fault at NWS. The API
+    # drops expired alerts itself, so the last map is better than an empty one.
+    if nws_alert_gdf.empty:
+        raise RuntimeError("NWS shapefile has no alerts; keeping the published map")
 
-    # %% Setup NWS ID
-    nws = nwswx.WxAPI(NWS_USERAGENT_ID)
+    # Active alerts. Not fetched with nwswx.WxAPI, which cannot set a timeout.
+    def get_active_alerts(url):
+        result = requests.get(
+            url,
+            headers={
+                "Accept": nwswx.formats.JSONLD,
+                "User-Agent": f"nwswx [{NWS_USERAGENT_ID}]",
+            },
+            timeout=NWS_REQUEST_TIMEOUT_SECONDS,
+        )
+        result.raise_for_status()
+        return result.json()
 
-    # Active alerts
-    alertsIN = nws.active_alerts(return_format=nwswx.formats.JSONLD)
+    alertsIN = with_retries(
+        lambda: get_active_alerts(NWS_ACTIVE_ALERTS_URL), "active alerts"
+    )
 
     nws_alerts = alertsIN["@graph"]
 
@@ -138,16 +229,9 @@ def main() -> None:
                 next_url,
             )
             break
-        result = requests.get(
-            next_url,
-            headers={
-                "Accept": nwswx.formats.JSONLD,
-                "User-Agent": f"nwswx [{NWS_USERAGENT_ID}]",
-            },
-            timeout=NWS_ALERTS_PAGE_TIMEOUT_S,
+        alertsIN = with_retries(
+            lambda url=next_url: get_active_alerts(url), "active alerts"
         )
-        result.raise_for_status()
-        alertsIN = result.json()
         n_pages += 1
         if not alertsIN["@graph"]:
             break
@@ -156,7 +240,12 @@ def main() -> None:
     logger.info(
         "NWS active alerts: %d records from %d page(s)", len(nws_alerts), n_pages
     )
-    nws_alert_df = pd.DataFrame.from_records(nws_alerts)
+    # Naming the columns creates the ones no record has: an optional field that
+    # every active alert leaves out, or all of them if the list is empty (every
+    # alert then takes its text from the .cap lookup or the shapefile below).
+    nws_alert_df = pd.DataFrame(
+        nws_alerts, columns=NWS_ACTIVE_ALERT_COLUMNS, dtype=object
+    )
 
     nws_alert_df["CAP_ID"] = nws_alert_df["id"]
     nws_alert_df = nws_alert_df.drop_duplicates(subset="CAP_ID")
@@ -205,61 +294,59 @@ def main() -> None:
 
     ns = {"ns": "urn:oasis:names:tc:emergency:cap:1.2"}
 
-    # Call the NWS API for any missing alerts
-    for row in range(len(nws_alert_merged)):
-        if pd.isna(nws_alert_merged.loc[row, "headline"]):
-            try:
-                response = requests.get(
-                    "https://api.weather.gov/alerts/"
-                    + nws_alert_merged.loc[row, "CAP_ID"]
-                    + ".cap"
-                )
-                root = ET.fromstring(response.content)
+    # Call the NWS API for alerts that are in the shapefile but not in the active
+    # list (no "id" after the merge). Not decided by the text fields: CAP makes
+    # <headline> and <description> optional, so an active alert can lack them.
+    cap_ids = nws_alert_merged.loc[nws_alert_merged["id"].isna(), "CAP_ID"].unique()
+    cap_deadline = time.monotonic() + NWS_CAP_BUDGET_SECONDS
+    for n_read, cap_id in enumerate(cap_ids):
+        if time.monotonic() >= cap_deadline:
+            logger.warning(
+                "NWS alerts: CAP lookups stopped after %d s; using shapefile fields "
+                "only for %d of %d alerts",
+                NWS_CAP_BUDGET_SECONDS,
+                len(cap_ids) - n_read,
+                len(cap_ids),
+            )
+            break
+        try:
+            response = requests.get(
+                "https://api.weather.gov/alerts/" + cap_id + ".cap",
+                timeout=NWS_CAP_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            root = ET.fromstring(response.content)
+        except (requests.RequestException, ET.ParseError) as exc:
+            logger.warning(
+                "NWS alert %s: using shapefile fields only, CAP not read: %s",
+                cap_id,
+                exc,
+            )
+            continue
 
-                nws_alert_merged.loc[row, "headline"] = root.find(
-                    ".//ns:info/ns:headline", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "event"] = root.find(
-                    ".//ns:info/ns:event", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "description"] = root.find(
-                    ".//ns:info/ns:description", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "areaDesc"] = root.find(
-                    ".//ns:area/ns:areaDesc", namespaces=ns
-                ).text
-                nws_alert_merged.loc[row, "severity"] = root.find(
-                    ".//ns:info/ns:severity", namespaces=ns
-                ).text
-                # The times rank this message against others with the same text
-                # below, and "effective" is the onset the API shows. CAP makes
-                # <effective> optional; without it a message is effective when sent.
-                sent = root.find("ns:sent", namespaces=ns).text
-                effective_element = root.find(".//ns:info/ns:effective", namespaces=ns)
-                nws_alert_merged.loc[row, "sent"] = sent
-                nws_alert_merged.loc[row, "effective"] = (
-                    sent if effective_element is None else effective_element.text
-                )
+        # An alert has one shapefile row per polygon
+        rows = nws_alert_merged["CAP_ID"] == cap_id
+        nws_alert_merged.loc[rows, "sent"] = root.findtext("ns:sent", namespaces=ns)
+        nws_alert_merged.loc[rows, "areaDesc"] = root.findtext(
+            ".//ns:area/ns:areaDesc", namespaces=ns
+        )
+        for column in (
+            "headline",
+            "event",
+            "description",
+            "severity",
+            "effective",
+            "expires",
+        ):
+            nws_alert_merged.loc[rows, column] = root.findtext(
+                f".//ns:info/ns:{column}", namespaces=ns
+            )
 
-            except (requests.RequestException, ET.ParseError, AttributeError):
-                nws_alert_merged.loc[row, "headline"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "event"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "description"] = nws_alert_merged.loc[
-                    row, "PROD_TYPE"
-                ]
-                nws_alert_merged.loc[row, "areaDesc"] = nws_alert_merged.loc[row, "WFO"]
-                nws_alert_merged.loc[row, "severity"] = nws_alert_merged.loc[row, "SIG"]
-                # The shapefile's issuance time stands in for both CAP times.
-                nws_alert_merged.loc[row, "sent"] = nws_alert_merged.loc[
-                    row, "ISSUANCE"
-                ]
-                nws_alert_merged.loc[row, "effective"] = nws_alert_merged.loc[
-                    row, "ISSUANCE"
-                ]
+    # An alert with a missing field is still shown, with the best stand-in
+    for column, stand_in in NWS_ALERT_STAND_INS:
+        values = nws_alert_merged[column].astype(object)
+        is_blank = values.fillna("").astype(str).str.strip() == ""
+        nws_alert_merged[column] = values.mask(is_blank, nws_alert_merged[stand_in])
 
     # Prepare the per-cell collapse of messages that look the same to a user
     # (done after the spatial join below). Times are parsed and the display text
@@ -269,6 +356,21 @@ def main() -> None:
         nws_alert_merged[time_column + "_utc"] = pd.to_datetime(
             nws_alert_merged[time_column], utc=True, errors="coerce", format="ISO8601"
         )
+    # The API leaves out an alert when it cannot read its onset or expiry time
+    expiration_utc = pd.to_datetime(
+        nws_alert_merged["EXPIRATION"], utc=True, errors="coerce", format="ISO8601"
+    )
+    unreadable_time = nws_alert_merged["effective_utc"].isna() | expiration_utc.isna()
+    for alert in (
+        nws_alert_merged[unreadable_time].drop_duplicates("CAP_ID").itertuples()
+    ):
+        logger.warning(
+            "NWS alert %s (%s) will not be shown: effective time %r, expiration %r",
+            alert.CAP_ID,
+            alert.event,
+            alert.effective,
+            alert.EXPIRATION,
+        )
     nws_alert_merged["display_id"] = nws_alert_merged.groupby(
         NWS_ALERT_DISPLAY_KEY, dropna=False, sort=False
     ).ngroup()
@@ -277,7 +379,15 @@ def main() -> None:
     # weather puts alerts on ~900,000 grid cells, and a copy of the text in every
     # cell took 9.8 GiB (evicted three times on 2026-12-23).
     nws_alert_merged = nws_alert_merged.reset_index(drop=True)
-    alert_text = nws_alert_merged["event"].astype(str)
+
+    # "}{" separates fields and "|" separates alerts, and the API splits on both,
+    # so neither may appear inside a field.
+    def grid_field(column: str) -> pd.Series:
+        values = nws_alert_merged[column].fillna("").astype(str)
+        values = values.str.replace("}{", "} {", regex=False)
+        return values.str.replace("|", ALERT_TEXT_BAR, regex=False)
+
+    alert_text = grid_field("event")
     for column in (
         "description",
         "areaDesc",
@@ -286,14 +396,13 @@ def main() -> None:
         "severity",
         "URL",
     ):
-        alert_text = alert_text + "}{" + nws_alert_merged[column].astype(str)
-    # An alert with a missing field has no text, and is left out below
-    alert_text = alert_text.fillna("").astype(str).tolist()
+        alert_text = alert_text + "}{" + grid_field(column)
+    alert_text = alert_text.tolist()
 
     # Convert to geodataframe. Only the geometry goes into the join: its rows point
     # back at the alerts, so no alert field is repeated per cell.
     nws_alert_merged_gdf = gp.GeoDataFrame(
-        nws_alert_merged[["geometry_x"]], geometry="geometry_x"
+        nws_alert_merged[["geometry"]], geometry="geometry"
     )
 
     # %% Create grid of points
@@ -344,11 +453,7 @@ def main() -> None:
     # joined once and its cells share the one string.
     alerts_in_cell = points_in_polygons.groupby("INDEX")["alert"].agg(tuple)
     combined_text = {
-        cell_alerts: "|".join(
-            dict.fromkeys(
-                alert_text[alert] for alert in cell_alerts if alert_text[alert]
-            )
-        )
+        cell_alerts: "|".join(dict.fromkeys(alert_text[alert] for alert in cell_alerts))
         for cell_alerts in set(alerts_in_cell)
     }
 

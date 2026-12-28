@@ -124,6 +124,8 @@ AREA_DESC_FIELD = 2
 # Stands in for "~" (the grid-cell alert separator) in alert text: U+223C,
 # TILDE OPERATOR, which reads the same as "approximately".
 ALERT_TEXT_TILDE = "\u223c"
+# Title of an alert whose CAP has neither an event name nor a headline.
+UNNAMED_ALERT_TITLE = "Weather Alert"
 
 # The alert data files live with the API package, one level up from ingest/
 DATA_DIR = os.path.join(
@@ -264,12 +266,13 @@ def _extract_polygons_from_cap(
         # If there is a headline and description, use headline for event and description for description
         # If there is a headline but no description, use headline for description and event for event
         # If there is a description but no headline, use description for description and event for event
-        # Treat blank strings as missing
-        event = _cap_text(info, "event", ns) or None
-        headline = _cap_text(info, "headline", ns) or None
-        description = _cap_text(info, "description", ns) or None
+        # If there is neither, use the event name for both, so the alert is still shown
+        # Blank strings count as missing
+        headline = _cap_text(info, "headline", ns)
+        event = _cap_text(info, "event", ns) or headline or UNNAMED_ALERT_TITLE
+        description = _cap_text(info, "description", ns)
 
-        description_text = description or headline
+        description_text = description or headline or event
 
         if headline and description:
             event_text = headline

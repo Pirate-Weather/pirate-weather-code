@@ -1,13 +1,16 @@
 """WMO alert ingest: catalog feed discovery, CAP parsing and grid output."""
 
 import asyncio
+import datetime
 import json
+import logging
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import zarr
 
+from API import alerts
 from ingest import WMO_Alerts_Local as wmo
 
 CAP_XML = """
@@ -316,6 +319,28 @@ INSIDE_CELL = (
             ),
             id="tilde-in-text-escaped",
         ),
+        pytest.param(
+            True,
+            CAP_XML.replace("<description>Strong winds expected.</description>", ""),
+            INSIDE_CELL.replace("Strong winds expected.", "Wind warning"),
+            id="only-event-name",
+        ),
+        pytest.param(
+            True,
+            CAP_XML.replace("<event>Wind warning</event>", "<event/>"),
+            INSIDE_CELL.replace("Wind warning", "Weather Alert"),
+            id="only-description",
+        ),
+        pytest.param(
+            True,
+            CAP_XML.replace(
+                "<event>Wind warning</event>", "<headline>Windy</headline>"
+            ).replace("<description>Strong winds expected.</description>", ""),
+            INSIDE_CELL.replace("Wind warning", "Windy").replace(
+                "Strong winds expected.", "Windy"
+            ),
+            id="only-headline",
+        ),
     ],
 )
 def test_main_writes_alert_grid(tmp_path, monkeypatch, current, cap_xml, inside_cell):
@@ -326,6 +351,8 @@ def test_main_writes_alert_grid(tmp_path, monkeypatch, current, cap_xml, inside_
     in alert text escaped (the API splits alerts on "~"; DWD writes
     "Minimum temperature: ~ -2 °C"), and
     cells outside all alerts (or every cell when nothing is active) are "".
+    One alert without a description or headline once stopped the whole job, so
+    an alert with missing text must be written and shown with what it does have.
     """
     _mock_downloads(monkeypatch, RSS_FEED, current=current, cap_xml=cap_xml)
     process_dir = tmp_path / "process"
@@ -354,6 +381,16 @@ def test_main_writes_alert_grid(tmp_path, monkeypatch, current, cap_xml, inside_
     # Rows are latitude, columns longitude.
     expected = np.array([[inside_cell, ""], ["", ""]], dtype=object)
     np.testing.assert_array_equal(result[:], expected)
+    shown = alerts._read_wmo_alerts(
+        wmo_alert_data=result[0, 0],
+        read_wmo_alerts=True,
+        now_utc=datetime.datetime(2026, 10, 14, 12, 0, tzinfo=datetime.UTC),
+        logger=logging.getLogger(__name__),
+        loc_tag="test",
+    )
+    assert [[alert["title"], alert["description"]] for alert in shown] == (
+        [inside_cell.split("}{")[:2]] if inside_cell else []
+    )
     assert not process_dir.exists()
 
 
