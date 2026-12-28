@@ -5,7 +5,15 @@ import random
 
 import pytest
 
-from API.PirateConditions import CONDITIONS, PRECIP_TEXTS, icon_of, leaves
+from API.PirateConditions import (
+    CONDITIONS,
+    ICY_TEXTS,
+    PRECIP_TEXTS,
+    SERIOUSNESS,
+    SEVERE,
+    icon_of,
+    leaves,
+)
 from API.PirateDailyText import calculate_day_text
 from API.PirateText import calculate_text
 from API.PirateWeeklyText import calculate_weekly_text
@@ -193,6 +201,35 @@ def _parts_with(hours, is_damp):
     }
 
 
+def _conditions_said(text):
+    """The conditions a summary says. Without the type of an expected amount and without
+    a day's second type of plain rain or snow, which don't say how strong it is, and
+    without the second type of a day whose "possible" covers both."""
+    if isinstance(text, str):
+        return [text] if text in CONDITIONS else []
+    if not isinstance(text, list) or text[0] == "of-expected":
+        return []
+    if text[0] == "and" and isinstance(text[1], str) and "-" in text[1]:
+        main, second = text[1], text[2]
+        is_hedged = main.startswith("possible-") and second in ICY_TEXTS
+        if is_hedged or second in ("medium-rain", "medium-snow"):
+            return _conditions_said(main)
+    return [said for part in text[1:] for said in _conditions_said(part)]
+
+
+def _icon_fits(text, icon, icon_set, is_day=True, only_severe=False):
+    """Whether no condition a summary says is more serious than the one its icon shows.
+    Conditions without an icon, as "possible" ones in the Dark Sky set, don't count."""
+    said = [said for said in _conditions_said(text) if icon_of(said, icon_set)]
+    most_serious = max((SERIOUSNESS[text] for text in said), default=0)
+    if only_severe and most_serious < SEVERE:
+        return True
+    shown = [
+        SERIOUSNESS[text] for text in said if icon_of(text, icon_set, is_day) == icon
+    ]
+    return max(shown, default=0) >= most_serious
+
+
 def _week_with(day_text, hours, index):
     """A dry week but for one day with these hours. Its chance and amounts are those of
     the calendar day, which can be likelier than the hours from 06:00 its text is about."""
@@ -224,7 +261,8 @@ def test_severe_weather_is_always_said():
     says "Light rain" of a day of rain and freezing rain, is the failure to prevent.
 
     Nor is anything made worse than it is: smoke isn't called fog, and precipitation that
-    is only possible isn't certain in the week."""
+    is only possible isn't certain in the week. The icon shows the most serious thing the
+    text says, and not the rain of "Rain and freezing rain"."""
     certain_precipitation = {text for texts in PRECIP_TEXTS.values() for text in texts}
     for seed in range(800):
         hours, severe_hours, expected = _day_with_a_severe_hour(seed)
@@ -259,3 +297,81 @@ def test_severe_weather_is_always_said():
         assert expected & set(leaves(week_text)), seed
         if all(hour["precipProbability"] < 0.25 for hour in hours):
             assert certain_precipitation.isdisjoint(leaves(week_text)), seed
+
+        for icon_set in ("darksky", "pirate"):
+            for start, end, mode in (
+                *((0, 24, "day"), (0, 24, "hour")),
+                *((0, 12, "half"), (12, 24, "half")),
+            ):
+                is_half = mode == "half"
+                icon, text = calculate_day_text(
+                    hours[start:end],
+                    True,
+                    "UTC",
+                    "daily" if is_half else mode,
+                    icon_set,
+                    half_day=is_half,
+                )
+                assert _icon_fits(text, icon, icon_set), (seed, icon_set, mode)
+            for kind, has_lightning in (
+                *(("hour", False), ("current", False)),
+                ("current", True),
+            ):
+                text, icon = calculate_text(
+                    severe_hour, True, kind, icon_set, lightning_nearby=has_lightning
+                )
+                assert _icon_fits(text, icon, icon_set), (seed, icon_set, kind)
+            # One light day doesn't give a week its icon, one severe day does
+            text, icon = calculate_weekly_text(week, "UTC", icon=icon_set)
+            assert _icon_fits(text, icon, icon_set, only_severe=True), (seed, icon_set)
+
+
+ICE = {"precipType": "ice", "iceIntensity": 0.1, "iceAccumulation": 0.1}
+
+
+@pytest.mark.parametrize(
+    ("main", "second", "chance", "expected"),
+    [
+        pytest.param(("snow", 2.0), ICE, 0.9, ("sleet", "sleet"), id="ice"),
+        # Both are severe, so the main type keeps its icon
+        pytest.param(("snow", 40.0), ICE, 0.9, ("snow", "heavy-snow"), id="tie"),
+        # "Possible light snow and freezing rain" is all only possible
+        pytest.param(
+            ("snow", 2.0),
+            ICE,
+            0.15,
+            ("partly-cloudy-day", "possible-snow-day"),
+            id="possible",
+        ),
+        # A second type of rain doesn't say how strong it is
+        pytest.param(
+            ("snow", 2.0),
+            {"precipType": "rain", "rainIntensity": 0.1, "liquidAccumulation": 0.1},
+            0.9,
+            ("snow", "light-snow"),
+            id="rain",
+        ),
+    ],
+)
+def test_icon_of_two_types(main, second, chance, expected):
+    """A day of snow and freezing rain had the icon of the snow while its week had that of
+    the freezing rain. Neither what is only possible nor plain rain takes it."""
+    kind, amount = main
+    hours = make_hours(24, BASE_TIME + 6 * HOUR, precipProbability=chance)
+    for hour in hours[:3]:
+        hour.update(
+            {
+                "precipType": kind,
+                f"{kind}Intensity": amount,
+                f"{kind}Accumulation": amount,
+            }
+        )
+    for hour in hours[3:6]:
+        hour.update(second)
+
+    icons = tuple(
+        calculate_day_text(hours, True, "UTC", "day", icon_set)[0]
+        for icon_set in ("darksky", "pirate")
+    )
+
+    assert icons == expected

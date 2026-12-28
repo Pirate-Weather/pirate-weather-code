@@ -895,13 +895,18 @@ def _precipitation(day, others):
     if manner:
         text = [manner, text]
 
-    # How much it matters against fog and wind: as its text does, and more when a second
-    # type is icy or an amount is worth giving. Certain thunderstorms are severe and take
-    # the icon, also when they only accompany light rain.
-    seriousness = SERIOUSNESS[main_text]
-    if seriousness > MILD and (amount or second_text in ICY_TEXTS):
+    # How much it matters against fog and wind, and its icon: as its most serious type, the
+    # main one on a tie. A second type of rain or snow says nothing of its strength, and
+    # one beside "possible" is only possible too. An amount worth giving makes it severe,
+    # and so do certain thunderstorms, which take the icon even beside light rain.
+    types = [main_text]
+    if SERIOUSNESS[main_text] > MILD and second_text in ICY_TEXTS:
+        types.append(second_text)
+    most_serious = max(types, key=SERIOUSNESS.get)
+    seriousness = SERIOUSNESS[most_serious]
+    if seriousness > MILD and amount:
         seriousness = SEVERE
-    icon = icon_of(main_text, day.icon_set, day.is_day_time)
+    icon = icon_of(most_serious, day.icon_set, day.is_day_time)
     if certain_storm:
         seriousness, icon = SEVERE, "thunderstorm"
 
