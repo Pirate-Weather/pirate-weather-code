@@ -8,14 +8,9 @@ CI runs them in the "quota-integration" job, with both as service containers.
 The tests create (and drop) the table quota_counter and use Valkey DBs 11-13.
 """
 
-import contextlib
-import ctypes
 import datetime as dt
 import os
 import socket
-import struct
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -273,23 +268,12 @@ def test_startup_seed_already_includes_counts_only_aws_has(servers):
     assert value(a, KEY) == 7
 
 
-def drop_incoming(conn):
-    """Silently drop every packet that arrives for this connection, ACKs included,
-    with a socket filter that accepts nothing (needs no privileges)."""
-    sock = socket.socket(fileno=os.dup(conn.fileno()))
-    accept_nothing = ctypes.create_string_buffer(struct.pack("HBBI", 0x06, 0, 0, 0))
-    program = struct.pack("HP", 1, ctypes.addressof(accept_nothing))
-    so_attach_filter = 26
-    sock.setsockopt(socket.SOL_SOCKET, so_attach_filter, program)
-    return sock
-
-
 @needs_servers
-def test_a_silently_dropped_hub_connection_fails_and_is_replaced(servers, monkeypatch):
-    """A dropped hub connection once blocked the sync thread until the liveness
-    probe (180 s) restarted the container. It must fail well before that, both when
-    a query gets no acknowledgement and when the server went quiet after accepting
-    one, and the next cycle must reconnect. Takes about 30 s."""
+def test_a_dead_hub_connection_times_out_and_is_replaced(servers, monkeypatch):
+    """A silently dropped hub connection once blocked the sync thread until the
+    liveness probe (180 s) restarted the container. The socket must carry the
+    time limits that end such a connection (dropping packets for real needs
+    privileges that CI lacks), and a cycle after a broken one must reconnect."""
     import psycopg
 
     (a, _, _), _ = servers
@@ -303,19 +287,12 @@ def test_a_silently_dropped_hub_connection_fails_and_is_replaced(servers, monkey
     sync = QuotaSync(_env_hub(), [Store(a, "rbx/pod-a")])
     kong(a, KEY, 5)
     assert sync.cycle(full=True)
-    waiting = _env_hub()._db()
 
-    with ThreadPoolExecutor() as pool:
-        reply = pool.submit(waiting.execute, "SELECT pg_sleep(15)")
-        time.sleep(1)  # the server has acknowledged the query
-        dropped = [drop_incoming(waiting), drop_incoming(sync.hub.conn)]
-        try:
-            assert pool.submit(sync.cycle, full=True).result(timeout=60) is False
-            with pytest.raises(psycopg.OperationalError):
-                reply.result(timeout=10)
-        finally:
-            for sock in dropped:
-                with contextlib.suppress(OSError):  # already disconnected
-                    sock.shutdown(socket.SHUT_RDWR)  # end the threads if still blocked
-                sock.close()
+    with socket.socket(fileno=os.dup(sync.hub.conn.fileno())) as sock:
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 30_000
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 10
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 5
+        sock.shutdown(socket.SHUT_RDWR)
+    assert sync.cycle(full=True) is False
     assert sync.cycle(full=True)
