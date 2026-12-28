@@ -1194,7 +1194,9 @@ def collect(remote, feed, now: float) -> dict:
     history["published"] = remembered
     skipped = earlier.get("skipped", {})
     for key, runs in find_skipped(read_feed(feed, "status.json"), rows, now).items():
-        skipped.setdefault(key, []).extend(runs)
+        # Already recorded if the last collection could not write its status.json
+        known = {run for _, run in skipped.setdefault(key, [])}
+        skipped[key].extend(item for item in runs if item[1] not in known)
     history["skipped"] = {
         key: recent
         for key, runs in skipped.items()

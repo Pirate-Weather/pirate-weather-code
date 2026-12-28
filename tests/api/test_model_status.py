@@ -283,6 +283,45 @@ def test_reply_cut_short_only_costs_its_own_check(tmp_path, monkeypatch):
     assert codes["HRRR"] == "provider_late"  # checked: nothing newer is posted
 
 
+def test_failed_status_write_records_a_skipped_run_once(tmp_path, monkeypatch):
+    """history.json is written before status.json. When the second write failed, the
+    next collection compared against the old status again and the page listed the same
+    skipped run twice. It must stay listed once, with the time it was first noticed.
+    """
+
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(model_status, "http_get", offline)
+    monkeypatch.setattr(model_status, "kubernetes_lists", offline)
+    monkeypatch.delenv("STATUS_API_STACKS", raising=False)
+    store = obstore.store.LocalStore(str(tmp_path))
+
+    def publish(run):
+        (tmp_path / "GFS.current.json").write_text(
+            json.dumps({"store": "GFS/20261221T172500Z.zarr", "run_time": run})
+        )
+
+    publish("2026-12-21 00:00:00")
+    model_status.collect(store, store, OVERDUE)
+    publish("2026-12-21 12:00:00")
+    write_feed = model_status.write_feed
+
+    def status_write_fails(feed, name, payload):
+        if name == "status.json":
+            raise OSError("object storage did not answer")
+        write_feed(feed, name, payload)
+
+    monkeypatch.setattr(model_status, "write_feed", status_write_fails)
+    with pytest.raises(OSError):
+        model_status.collect(store, store, OVERDUE + 300)
+    monkeypatch.setattr(model_status, "write_feed", write_feed)
+    model_status.collect(store, store, OVERDUE + 600)
+
+    history = json.loads((tmp_path / "history.json").read_text())
+    assert history["skipped"] == {"GFS": [[OVERDUE + 300, at("21 06:00")]]}
+
+
 def test_our_own_error_text_never_blames_the_provider():
     """ "is not posted" in our log is what our ingest saw, not a check of the provider."""
     for message in ("HRRR f18 is not posted with its index", "ConnectionError", "?"):
