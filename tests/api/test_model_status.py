@@ -2,8 +2,11 @@
 model, and above all whose side it puts a problem on."""
 
 import json
+import threading
 import urllib.error
+import urllib.request
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import obstore.store
 import pytest
@@ -222,6 +225,62 @@ def test_collection_end_to_end_keeps_internals_private(tmp_path, monkeypatch):
     public = "".join(path.read_text() for path in feed.iterdir())
     for private in ("private-bucket", "scratch", "ingest-gfs", "ConnectionError"):
         assert private not in public
+
+
+def test_reply_cut_short_only_costs_its_own_check(tmp_path, monkeypatch):
+    """A provider, or the Kubernetes API, that drops the connection part-way through a
+    reply ended the whole collection (IncompleteRead is not an OSError), so the page
+    went stale for every model. The other models must still be checked and written.
+    """
+    listing = _listing([])
+
+    class CutReply(BaseHTTPRequestHandler):
+        def do_GET(self):
+            cut = "noaa-gfs" in self.path or "/apis/batch" in self.path
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % len(listing))
+            self.wfile.write(listing[:50] if cut else listing + b"\r\n0\r\n\r\n")
+            self.close_connection = True
+
+        do_HEAD = do_GET
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), CutReply)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    local = f"http://127.0.0.1:{server.server_port}/"
+    urlopen = urllib.request.urlopen
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda request, **kwargs: urlopen(local + request.full_url, timeout=5),
+    )
+    monkeypatch.setenv("STATUS_K8S_API", "http://kubernetes")
+    monkeypatch.delenv("STATUS_API_STACKS", raising=False)
+    for key in ("GFS", "HRRR"):
+        (tmp_path / f"{key}.current.json").write_text(
+            json.dumps(
+                {
+                    "store": f"{key}/20261221T172500Z.zarr",
+                    "run_time": "2026-12-21 12:00:00",
+                }
+            )
+        )
+    store = obstore.store.LocalStore(str(tmp_path))
+    try:
+        model_status.collect(store, store, OVERDUE)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    status = json.loads((tmp_path / "status.json").read_text())
+    codes = {row["key"]: row["code"] for row in status["models"]}
+    assert codes["GFS"] == "overdue"  # late, and the provider could not be checked
+    assert codes["HRRR"] == "provider_late"  # checked: nothing newer is posted
 
 
 def test_our_own_error_text_never_blames_the_provider():

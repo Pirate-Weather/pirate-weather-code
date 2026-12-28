@@ -21,6 +21,7 @@ Run it with ``python -m API.model_status`` (once; a CronJob repeats it).
 from __future__ import annotations
 
 import calendar
+import http.client
 import json
 import logging
 import os
@@ -103,17 +104,25 @@ class Upstream:
 
 
 def http_get(url: str, *, method: str = "GET", headers: dict | None = None, **kwargs):
-    """Fetch ``url`` with a timeout and a size cap; returns ``(headers, body)``."""
+    """Fetch ``url`` with a timeout and a size cap; returns ``(headers, body)``.
+
+    Raises OSError if the server can't be read, or ValueError if it sends too much.
+    """
     request = urllib.request.Request(
         url, method=method, headers={"User-Agent": USER_AGENT, **(headers or {})}
     )
-    with urllib.request.urlopen(
-        request, timeout=HTTP_TIMEOUT_SECONDS, **kwargs
-    ) as response:
-        body = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(body) > MAX_RESPONSE_BYTES:
-            raise ValueError(f"Response larger than {MAX_RESPONSE_BYTES} bytes")
-        return response.headers, body
+    try:
+        with urllib.request.urlopen(
+            request, timeout=HTTP_TIMEOUT_SECONDS, **kwargs
+        ) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError(f"Response larger than {MAX_RESPONSE_BYTES} bytes")
+            return response.headers, body
+    except http.client.HTTPException as err:
+        # A reply cut short (IncompleteRead) is not an OSError, as every other
+        # connection failure is
+        raise OSError(f"Broken reply from {url}: {err!r}") from err
 
 
 def s3_files(
@@ -985,7 +994,6 @@ def fetch_source_times(address: str, host: str, api_key: str) -> dict | None:
     Every stack answers to the same hostname, so it is reached at its own load
     balancer's address with the public name for TLS and routing.
     """
-    import http.client
     import socket
 
     path = (
