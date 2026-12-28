@@ -22,6 +22,11 @@ LIBREWXR_GRID_WIDTH = 9000
 # the pipeline has stalled, so the minutely block falls back to the models.
 LIBREWXR_MAX_NOWCAST_AGE_SECONDS = 3600
 
+# Unix seconds from 2000 to 2100. A time outside it isn't Unix seconds: most
+# likely milliseconds, hours, or numpy's NaT turned into an integer.
+MIN_PLAUSIBLE_UNIX_TIME = 946_684_800
+MAX_PLAUSIBLE_UNIX_TIME = 4_102_444_800
+
 # Satellite lightning (GOES GLM, Meteosat-12 LI) from LibreWXR's lightning
 # artifact, exported with each nowcast as the distance and bearing from every
 # grid cell to the nearest recent strike (ingest/LibreWXR_Local_Ingest.py).
