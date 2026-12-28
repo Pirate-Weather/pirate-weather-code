@@ -1542,7 +1542,7 @@ async def PW_Forecast(
                 day_night=inc_day_night == 1 and not timeMachine,
                 time_machine=timeMachine,
                 base_time_offset=int(baseTimeOffset),
-                current_hour_offset=int(requestedHourOffset),
+                current_rows=current_section.hour_rows if current_section else [],
                 output_hours=ouputHours,
                 rrfs_grid=grid_result.rrfs_grid,
             )

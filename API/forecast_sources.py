@@ -484,7 +484,7 @@ def select_used_sources(
     base_time_offset: int,
     output_hours: int,
     rrfs_grid: str | None,
-    current_hour_offset: int = 0,
+    current_rows: list[int],
 ) -> list[str]:
     """Pick the sources that supplied at least one returned value (#554).
 
@@ -510,15 +510,16 @@ def select_used_sources(
             include=aimodels, where an AI model was merged into the array of
             the conventional model ``key``: the hours where each of the two
             supplied values, so each is listed only if it supplied a counted
-            hour. Minutely and currently selections count as the current hour
-            and the next. In time machine, ``"urma": ("rtma", rtma_hours,
-            urma_hours)`` does the same for the hourly RTMA filling URMA's array.
+            hour. Minutely selections count as the current hour and the next, and
+            currently's as ``current_rows``. In time machine, ``"urma": ("rtma",
+            rtma_hours, urma_hours)`` does the same for the hourly RTMA filling
+            URMA's array.
         ex_currently, ex_minutely, ex_hourly, ex_daily: The blocks excluded.
         day_night: Whether the day_night block is returned.
         time_machine: Whether this is a time machine request.
         base_time_offset: The current hour's row (forecast requests).
-        current_hour_offset: The requested time's row, which is ``currently``'s
-            in a time machine request, whose hourly rows start at midnight.
+        current_rows: The hourly rows ``currently`` was interpolated from: one at
+            the full hour, two between hours (``CurrentSection.hour_rows``).
         output_hours: The hourly rows returned (48, or 168 with extend=hourly).
         rrfs_grid: The RRFS grid read ("rrfs" or "rrfs_na"), if any.
 
@@ -526,8 +527,6 @@ def select_used_sources(
         The used sources (also set on ``metadata``).
     """
     hourly_start = 0 if time_machine else base_time_offset
-    current_start = current_hour_offset if time_machine else hourly_start
-    current_rows = slice(current_start, current_start + 2)
     counted = np.zeros_like(used_hours)
     if not ex_daily or day_night:
         counted[:] = used_hours
@@ -538,12 +537,12 @@ def select_used_sources(
         counted[hourly_rows] = used_hours[hourly_rows]
     selections = []
     if not ex_currently or not ex_minutely:
-        selections.append(minutely_used)
+        selections.append((minutely_used, slice(hourly_start, hourly_start + 2)))
     if not ex_currently:
-        selections.append(current_used)
-    for keys in selections:
+        selections.append((current_used, current_rows))
+    for keys, rows in selections:
         for key in keys:
-            counted[current_rows, USED_SOURCE_COLUMN[key]] = True
+            counted[rows, USED_SOURCE_COLUMN[key]] = True
 
     ai_blends = ai_blends or {}
     used_names = set()

@@ -18,6 +18,7 @@ from API.current.metrics import (
     _get_station_pressure,
     _get_temp,
     _urma_with_gfs_fallback,
+    build_current_section,
 )
 from API.data_inputs import prepare_data_inputs
 from API.forecast_sources import (
@@ -63,6 +64,46 @@ def _merge_kwargs(**overrides):
         "logger": logging.getLogger(__name__),
         "loc_tag": "test",
         **overrides,
+    }
+
+
+def _current_section_kwargs(hour_times, request_time):
+    """SI ``build_current_section`` arguments for a dry Time Machine minute."""
+    unused = ("dataOut_rtma_ru", "hrrrSubHInterpolation", "HRRR_Merged", "NBM_Merged")
+    unused += ("DWD_MOSMIX_Merged", "ECMWF_Merged", "ERA5_MERGED", "translation")
+    units = ("prepAccumUnit", "prepIntensityUnit", "windUnit", "visUnits", "tempUnits")
+    zeros = ("dayZeroRain", "dayZeroSnow", "dayZeroIce", "tz_offset", "ETOPO")
+    intensities = ("minuteRainIntensity", "minuteSnowIntensity", "minuteSleetIntensity")
+    minute = {
+        "precipIntensity": 0,
+        "precipProbability": 0,
+        "precipIntensityError": 0,
+        "precipType": "none",
+    }
+    return {
+        **dict.fromkeys(unused),
+        **dict.fromkeys(units, 1.0),
+        **dict.fromkeys(zeros, 0.0),
+        **dict.fromkeys(intensities, np.zeros(1)),
+        "hour_array_grib": hour_times,
+        "minute_array_grib": np.array([request_time]),
+        "InterPminute": np.zeros((1, 10)),
+        "minuteItems": [minute],
+        "InterSday": np.zeros((1, 21)),
+        "humidUnit": 0.01,
+        "elevUnit": 1.0,
+        "extraVars": [],
+        "summaryText": False,
+        "icon": "darksky",
+        "unitSystem": "si",
+        "version": 2,
+        "timeMachine": True,
+        "tmExtra": False,
+        "lat": 40,
+        "lon_IN": -105,
+        "tz_name": "UTC",
+        "logger": logging.getLogger(__name__),
+        "loc_tag": "test",
     }
 
 
@@ -342,7 +383,7 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
             "day_night": False,
             "time_machine": True,
             "base_time_offset": 0,
-            "current_hour_offset": 4,
+            "current_rows": [3, 4],
             "output_hours": 24,
             "rrfs_grid": None,
         }
@@ -356,8 +397,32 @@ def test_time_machine_hours_go_from_urma_to_rtma_to_gfs():
         "urma": "2026-12-24 03Z",
         "rtma": "2026-12-24 06Z",
     }
-    # Currently alone, at 04:00: credited to its own hour's analysis, not midnight's
-    assert used(result, ex_hourly=True, ex_daily=True) == ["rtma"]
+
+    # Currently alone is credited to the hours it was interpolated from: one within
+    # 2 minutes of a full hour (URMA's last at 03:00, RTMA's first at 04:00), else both
+    def current_sources(hour):
+        current_used = set()
+        section = build_current_section(
+            **_current_section_kwargs(
+                base + 3600 * np.arange(num_hours), base + 3600 * hour
+            ),
+            sourceList=result.metadata.source_list,
+            GFS_Merged=result.gfs,
+            URMA_Merged=result.urma,
+            used_sources=current_used,
+        )
+        return used(
+            result,
+            ex_hourly=True,
+            ex_daily=True,
+            current_used=current_used,
+            current_rows=section.hour_rows,
+        )
+
+    assert current_sources(3) == ["gfs", "urma"]
+    assert current_sources(3.5) == ["gfs", "urma", "rtma"]
+    assert current_sources(4 - 1 / 60) == ["gfs", "rtma"]
+    assert current_sources(4) == ["gfs", "rtma"]
 
     # No URMA hour yet: RTMA serves alone, and URMA is not reported
     rtma_only = merge(None)

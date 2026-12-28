@@ -91,6 +91,8 @@ class CurrentSection:
 
     currently: dict
     interp_current: np.ndarray
+    # The hourly rows with a share in the interpolated values: one at the full hour
+    hour_rows: list[int]
 
 
 @dataclass
@@ -2854,4 +2856,5 @@ def build_current_section(
     return CurrentSection(
         currently=currently,
         interp_current=InterPcurrent,
+        hour_rows=[int(row) for row, share in ((idx1, fac1), (idx2, fac2)) if share],
     )

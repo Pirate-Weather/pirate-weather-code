@@ -162,6 +162,7 @@ def test_used_sources_follow_the_returned_blocks(blocks, kwargs, expected):
         day_night=False,
         time_machine=False,
         base_time_offset=BASE_HOUR,
+        current_rows=[BASE_HOUR, BASE_HOUR + 1],
         output_hours=kwargs.get("output_hours", 48),
         rrfs_grid=None,
     )
