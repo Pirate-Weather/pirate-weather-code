@@ -102,8 +102,8 @@ FINAL_CHUNK_SIZES = {
     "GDPS": 5,
     "GEPS": 5,
     # A request decodes the whole chunk for one cell (RDAQA) or a 3 x 3 square
-    # (RAQDPS, up to four chunks). At 25 cells that was 0.9 and 0.6 MB a request,
-    # more than any weather model; 5 cells reads in a fifth of the time for 9%
+    # (RAQDPS, up to four chunks). At 25 cells that was 0.6 MB (RDAQA) and 0.9 MB
+    # (RAQDPS) a request, more than any weather model; 5 cells reads in a fifth of the time for 9%
     # (30 MB) more disk.
     "RAQDPS": 5,
     "RDAQA": 5,

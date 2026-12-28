@@ -512,6 +512,8 @@ def main() -> None:
             # Deterministic fields
             ifs_paths = oper_download.result()
         except BaseException:
+            # Any failure, an interrupt included: drop the queued downloads, or the
+            # run would wait for all of them before it could stop
             downloader.shutdown(cancel_futures=True)
             raise
     ifs_mf = open_ifs_oper(ifs_paths)
