@@ -1783,6 +1783,15 @@ def stack_process_tiles(
     grid_shape = variable_arrays[0][0].shape[1:]
     if len(set(time_steps)) != 1:
         raise ValueError(f"Variables have different time step counts: {time_steps}")
+    # Tiles are cut from the first array's grid, so any other grid would be cropped
+    # without an error
+    for var_index, parts in enumerate(variable_arrays):
+        wrong_shapes = [part.shape for part in parts if part.shape[1:] != grid_shape]
+        if wrong_shapes:
+            raise ValueError(
+                f"Variable {var_index} holds shapes {wrong_shapes}, expected the grid "
+                f"{grid_shape}"
+            )
     unmasked = set(unmasked_variables)
 
     def read_tile(block_info=None):
