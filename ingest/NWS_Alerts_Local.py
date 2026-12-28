@@ -64,6 +64,9 @@ NWS_ALERTS_PAGE_TIMEOUT_S = 60
 # What the API shows for an NWS alert, apart from its onset time. Messages that
 # agree on all of these look identical to a user (see the collapse step below).
 NWS_ALERT_DISPLAY_KEY = ["event", "description", "areaDesc", "EXPIRATION", "severity"]
+# Stands in for "|" (the grid-cell alert separator) in alert text: U+00A6,
+# BROKEN BAR, which reads the same in a table.
+ALERT_TEXT_BAR = "\u00a6"
 
 
 def main() -> None:
@@ -277,7 +280,15 @@ def main() -> None:
     # weather puts alerts on ~900,000 grid cells, and a copy of the text in every
     # cell took 9.8 GiB (evicted three times on 2026-12-23).
     nws_alert_merged = nws_alert_merged.reset_index(drop=True)
-    alert_text = nws_alert_merged["event"].astype(str)
+
+    # "}{" separates fields and "|" separates alerts, and the API splits on both,
+    # so neither may appear inside a field.
+    def grid_field(column: str) -> pd.Series:
+        values = nws_alert_merged[column].astype(str)
+        values = values.str.replace("}{", "} {", regex=False)
+        return values.str.replace("|", ALERT_TEXT_BAR, regex=False)
+
+    alert_text = grid_field("event")
     for column in (
         "description",
         "areaDesc",
@@ -286,7 +297,7 @@ def main() -> None:
         "severity",
         "URL",
     ):
-        alert_text = alert_text + "}{" + nws_alert_merged[column].astype(str)
+        alert_text = alert_text + "}{" + grid_field(column)
     # An alert with a missing field has no text, and is left out below
     alert_text = alert_text.fillna("").astype(str).tolist()
 

@@ -59,6 +59,99 @@ def _empty_tar_gz():
     return buffer.getvalue()
 
 
+def _shapefile_rows(cap_ids, polygons):
+    """Rows of current_all.shp, without the columns the ingest does not read."""
+    return gp.GeoDataFrame(
+        {
+            "CAP_ID": list(cap_ids),
+            "URL": "https://api.weather.gov/alerts/example",
+            "ISSUANCE": ORIGINAL_SENT,
+            "EXPIRATION": EXPIRATION,
+            "PROD_TYPE": "Special Weather Statement",
+            "WFO": "KFFC",
+            "SIG": "",
+        },
+        geometry=list(polygons),
+        crs="EPSG:4326",
+    )
+
+
+def _ingest_and_read(
+    monkeypatch, tmp_path, shapefile_rows, active_alerts, cap_xml=None
+):
+    """Run the ingest offline and return a function giving the alerts the API
+    reads from the published store at a location. cap_xml is what the
+    per-alert .cap address serves; without it, a request there fails the test.
+    """
+
+    class FakeWxAPI:
+        def __init__(self, useragent_id):
+            pass
+
+        def active_alerts(self, return_format=None):
+            return {"@graph": active_alerts}
+
+    tar_bytes = _empty_tar_gz()
+
+    def fake_get(url, *args, **kwargs):
+        if url.endswith("current_all.tar.gz"):
+            content = tar_bytes
+        else:
+            # When every shapefile row has an active record, a .cap fetch would
+            # mean a superseded message was being added back.
+            assert cap_xml is not None, url
+            content = cap_xml
+        return type("Response", (), {"content": content})()
+
+    monkeypatch.setattr(nws.requests, "get", fake_get)
+    monkeypatch.setattr(nws.gp, "read_file", lambda path: shapefile_rows.copy())
+    monkeypatch.setattr(nws.nwswx, "WxAPI", FakeWxAPI)
+
+    process_dir = tmp_path / "process"
+    forecast_dir = tmp_path / "forecast"
+    monkeypatch.setattr(nws, "forecast_process_dir", str(process_dir))
+    monkeypatch.setattr(nws, "tmpDIR", str(process_dir / "Downloads"))
+    monkeypatch.setattr(nws, "forecast_path", str(forecast_dir))
+    monkeypatch.setattr(nws, "historic_path", str(tmp_path / "history"))
+    monkeypatch.setattr(nws, "saveType", "Download")
+    # main() grids the CONUS at 0.025 degrees (~2.6M points). Shrink both the
+    # ingest grid and the API's matching lookup axes to the same 2x2 grid.
+    monkeypatch.setattr(
+        nws,
+        "np",
+        type(
+            "SmallGridNumpy",
+            (),
+            {
+                "arange": staticmethod(
+                    lambda start, stop, step: GRID_LONS if start < 0 else GRID_LATS
+                ),
+                "meshgrid": staticmethod(np.meshgrid),
+            },
+        ),
+    )
+    monkeypatch.setattr(alerts, "NWS_ALERT_LONS", GRID_LONS)
+    monkeypatch.setattr(alerts, "NWS_ALERT_LATS", GRID_LATS)
+
+    nws.main()
+
+    published = forecast_dir / nws.ingestVersion
+    version = json.loads((published / "NWS_Alerts.current.json").read_text())["store"]
+    alert_grid = zarr.open_array(str(published / version), mode="r")
+
+    def read_alerts(lat, lon):
+        return alerts._read_nws_alerts(
+            lat=lat,
+            az_lon=lon,
+            alerts_zarr=alert_grid,
+            now_utc=datetime.datetime(2026, 10, 22, 12, 0, tzinfo=datetime.UTC),
+            logger=logging.getLogger(__name__),
+            loc_tag="test",
+        )
+
+    return read_alerts
+
+
 @pytest.mark.parametrize(
     ("shapefile_polygons", "active_alerts", "cell_times", "other_cell_times"),
     [
@@ -138,83 +231,60 @@ def test_nws_alert_duplicates_and_superseded_messages(
     message's time, without the duplicate handling removing real coverage.
     """
     cap_ids, polygons = zip(*shapefile_polygons, strict=True)
-    shapefile_rows = gp.GeoDataFrame(
-        {
-            "CAP_ID": list(cap_ids),
-            "URL": "https://api.weather.gov/alerts/example",
-            "EXPIRATION": EXPIRATION,
-            "PROD_TYPE": "Special Weather Statement",
-            "WFO": "KFFC",
-            "SIG": "",
-        },
-        geometry=list(polygons),
-        crs="EPSG:4326",
+    read_alerts = _ingest_and_read(
+        monkeypatch, tmp_path, _shapefile_rows(cap_ids, polygons), active_alerts
     )
-
-    class FakeWxAPI:
-        def __init__(self, useragent_id):
-            pass
-
-        def active_alerts(self, return_format=None):
-            return {"@graph": active_alerts}
-
-    tar_bytes = _empty_tar_gz()
-
-    def fake_get(url, *args, **kwargs):
-        # Every shapefile row has an active record, so a .cap fallback fetch
-        # here would mean a superseded message was being added back.
-        assert url.endswith("current_all.tar.gz"), url
-        return type("Response", (), {"content": tar_bytes})()
-
-    monkeypatch.setattr(nws.requests, "get", fake_get)
-    monkeypatch.setattr(nws.gp, "read_file", lambda path: shapefile_rows.copy())
-    monkeypatch.setattr(nws.nwswx, "WxAPI", FakeWxAPI)
-
-    process_dir = tmp_path / "process"
-    forecast_dir = tmp_path / "forecast"
-    monkeypatch.setattr(nws, "forecast_process_dir", str(process_dir))
-    monkeypatch.setattr(nws, "tmpDIR", str(process_dir / "Downloads"))
-    monkeypatch.setattr(nws, "forecast_path", str(forecast_dir))
-    monkeypatch.setattr(nws, "historic_path", str(tmp_path / "history"))
-    monkeypatch.setattr(nws, "saveType", "Download")
-    # main() grids the CONUS at 0.025 degrees (~2.6M points). Shrink both the
-    # ingest grid and the API's matching lookup axes to the same 2x2 grid.
-    monkeypatch.setattr(
-        nws,
-        "np",
-        type(
-            "SmallGridNumpy",
-            (),
-            {
-                "arange": staticmethod(
-                    lambda start, stop, step: GRID_LONS if start < 0 else GRID_LATS
-                ),
-                "meshgrid": staticmethod(np.meshgrid),
-            },
-        ),
-    )
-    monkeypatch.setattr(alerts, "NWS_ALERT_LONS", GRID_LONS)
-    monkeypatch.setattr(alerts, "NWS_ALERT_LATS", GRID_LATS)
-
-    nws.main()
-
-    published = forecast_dir / nws.ingestVersion
-    version = json.loads((published / "NWS_Alerts.current.json").read_text())["store"]
-    alert_grid = zarr.open_array(str(published / version), mode="r")
 
     def cell_alert_times(lat, lon):
-        cell_alerts = alerts._read_nws_alerts(
-            lat=lat,
-            az_lon=lon,
-            alerts_zarr=alert_grid,
-            now_utc=datetime.datetime(2026, 10, 22, 12, 0, tzinfo=datetime.UTC),
-            logger=logging.getLogger(__name__),
-            loc_tag="test",
-        )
-        return [alert["time"] for alert in cell_alerts]
+        return [alert["time"] for alert in read_alerts(lat, lon)]
 
     def timestamps(times):
         return [int(datetime.datetime.fromisoformat(t).timestamp()) for t in times]
 
     assert cell_alert_times(34.1, -84.5) == timestamps(cell_times)
     assert cell_alert_times(35.0, -84.0) == timestamps(other_cell_times)
+
+
+@pytest.mark.parametrize(
+    ("record", "shapefile", "cap_xml", "shown"),
+    [
+        pytest.param(
+            {"description": "Wind | Gusts\n\n20 }{ 35", "areaDesc": "Cherokee|Cobb"},
+            {},
+            None,
+            {
+                "description": "Wind \u00a6 Gusts\n\n20 } { 35",
+                "regions": ["Cherokee\u00a6Cobb"],
+            },
+            id="separators-in-text",
+        ),
+    ],
+)
+def test_incomplete_nws_alert_is_still_shown(
+    record, shapefile, cap_xml, shown, tmp_path, monkeypatch
+):
+    """A person under an alert must see it, with its own text, even when NWS
+    leaves a field empty or uses the store's separators in the text. Such alerts
+    were dropped without a log line, or lost their description and area to a
+    product name and an office code.
+    """
+    shapefile_rows = _shapefile_rows([ORIGINAL_ID], [ZONE]).assign(**shapefile)
+    other_alert = _active_alert(RESENT_ID, ORIGINAL_SENT, [])
+    active_alerts = [other_alert]
+    if record is not None:
+        active_alerts.append(_active_alert(ORIGINAL_ID, ORIGINAL_SENT, []) | record)
+
+    read_alerts = _ingest_and_read(
+        monkeypatch, tmp_path, shapefile_rows, active_alerts, cap_xml
+    )
+
+    expected = {
+        "title": "Special Weather Statement",
+        "regions": ["Cherokee", "Forsyth", "Cobb"],
+        "severity": "Moderate",
+        "time": int(datetime.datetime.fromisoformat(ORIGINAL_SENT).timestamp()),
+        "expires": int(datetime.datetime.fromisoformat(EXPIRATION).timestamp()),
+        "description": "Relative humidities of 28 percent or less are expected.",
+        "uri": "https://forecast.weather.gov/MapClick.php?lon=-84.5&lat=34.1",
+    }
+    assert read_alerts(34.1, -84.5) == [expected | shown]
