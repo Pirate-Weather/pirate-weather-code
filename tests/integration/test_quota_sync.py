@@ -8,12 +8,18 @@ CI runs them in the "quota-integration" job, with both as service containers.
 The tests create (and drop) the table quota_counter and use Valkey DBs 11-13.
 """
 
+import contextlib
+import ctypes
 import datetime as dt
 import os
+import socket
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from API.quota_sync import Hub, QuotaSync, Store, applied_hash
+from API.quota_sync import Hub, QuotaSync, Store, _env_hub, applied_hash
 
 VALKEY_URL = os.getenv("QUOTA_TEST_VALKEY_URL")
 PG_DSN = os.getenv("QUOTA_TEST_PG_DSN")
@@ -257,3 +263,51 @@ def test_startup_seed_already_includes_counts_only_aws_has(servers):
     kong(c, KEY, 7)
     sa.cycle(full=True)
     assert value(a, KEY) == 7
+
+
+def drop_incoming(conn):
+    """Silently drop every packet that arrives for this connection, ACKs included,
+    with a socket filter that accepts nothing (needs no privileges)."""
+    sock = socket.socket(fileno=os.dup(conn.fileno()))
+    accept_nothing = ctypes.create_string_buffer(struct.pack("HBBI", 0x06, 0, 0, 0))
+    program = struct.pack("HP", 1, ctypes.addressof(accept_nothing))
+    so_attach_filter = 26
+    sock.setsockopt(socket.SOL_SOCKET, so_attach_filter, program)
+    return sock
+
+
+@needs_servers
+def test_a_silently_dropped_hub_connection_fails_and_is_replaced(servers, monkeypatch):
+    """A dropped hub connection once blocked the sync thread until the liveness
+    probe (180 s) restarted the container. It must fail well before that, both when
+    a query gets no acknowledgement and when the server went quiet after accepting
+    one, and the next cycle must reconnect. Takes about 30 s."""
+    import psycopg
+
+    (a, _, _), _ = servers
+    dsn = psycopg.conninfo.conninfo_to_dict(PG_DSN)
+    monkeypatch.setenv("QUOTA_PG_HOST", dsn["host"])
+    monkeypatch.setenv("QUOTA_PG_PORT", dsn.get("port", "5432"))
+    monkeypatch.setenv("QUOTA_PG_USER", dsn["user"])
+    monkeypatch.setenv("QUOTA_PG_PASSWORD", dsn.get("password", ""))
+    monkeypatch.setenv("QUOTA_PG_DATABASE", dsn["dbname"])
+    monkeypatch.setenv("QUOTA_PG_SSLMODE", "disable")
+    sync = QuotaSync(_env_hub(), [Store(a, "rbx/pod-a")])
+    kong(a, KEY, 5)
+    assert sync.cycle(full=True)
+    waiting = _env_hub()._db()
+
+    with ThreadPoolExecutor() as pool:
+        reply = pool.submit(waiting.execute, "SELECT pg_sleep(15)")
+        time.sleep(1)  # the server has acknowledged the query
+        dropped = [drop_incoming(waiting), drop_incoming(sync.hub.conn)]
+        try:
+            assert pool.submit(sync.cycle, full=True).result(timeout=60) is False
+            with pytest.raises(psycopg.OperationalError):
+                reply.result(timeout=10)
+        finally:
+            for sock in dropped:
+                with contextlib.suppress(OSError):  # already disconnected
+                    sock.shutdown(socket.SHUT_RDWR)  # end the threads if still blocked
+                sock.close()
+    assert sync.cycle(full=True)

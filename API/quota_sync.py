@@ -383,6 +383,13 @@ def _env_hub() -> Hub:
             autocommit=True,
             # A hung query must not stall the thread past its liveness heartbeat.
             options="-c statement_timeout=20000",
+            # Nor must a connection that dies silently. tcp_user_timeout (ms) fails
+            # it when sent data isn't acknowledged; keepalives (s) do when it is
+            # only waiting for a reply, after the same 30 s: on Linux
+            # tcp_user_timeout replaces keepalives_count.
+            tcp_user_timeout=30000,
+            keepalives_idle=10,
+            keepalives_interval=5,
         )
 
     return Hub(connect)
