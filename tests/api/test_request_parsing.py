@@ -54,7 +54,7 @@ async def _prepare(
         tf=TF,
         translations={"en": {}},
         timing_enabled=False,
-        force_now=str(force_now),
+        force_now=force_now,
         logger=MagicMock(),
         start_time=NOW,
         cfs_store=cfs_store,

@@ -221,7 +221,7 @@ This setup disables all the file updating processes within the response script a
 The other alternative is to setup a Python environment following the same process the dockerfile does. There's now a [handy script for this](https://github.com/Pirate-Weather/pirate-weather-code/blob/dev/scripts/setup_ingest_test_env) in the repository. On Debian/Ubuntu it installs any missing system packages via `apt-get` (using `sudo` when not run as root), including `python3.14-dev`, `python3.14-venv`, `build-essential`, `cmake`, `gfortran`, BLAS/LAPACK, NetCDF, and OpenJPEG; set `PW_INGEST_SKIP_SYSTEM_PACKAGES=1` to skip this step and manage them yourself. It's been tested on Ubuntu, but should work on other distributions. 
 
 **Notes:**
-- The `force_now` environmental variable tells the script to pretend that it is currently this time (Unix seconds) in order to avoid switching to historic mode;
+- The `force_now` environmental variable tells the script to pretend that it is currently this time (Unix seconds) in order to avoid switching to historic mode. Unset, `0`, `false`, `no` and `off` use the real time; any other value that isn't a Unix time stops the start;
 - The `TIMING=True` environmental variable enables detailed timing outputs;
 - Eagle eyed observes will note that the script has the capacity to read the sharded Zarr stores directly from S3. This is used internally for testing, since it's too slow for the production API.
 

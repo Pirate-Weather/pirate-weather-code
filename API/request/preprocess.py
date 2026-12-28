@@ -635,7 +635,7 @@ async def prepare_initial_request(
     tf: TimezoneFinder,
     translations: dict,
     timing_enabled: bool,
-    force_now: str | bool | None,
+    force_now: int | None,
     logger: logging.Logger,
     start_time: datetime.datetime,
     cfs_store: ModelStore | None = None,
@@ -662,7 +662,7 @@ async def prepare_initial_request(
         tf: TimezoneFinder instance.
         translations: Translations dictionary.
         timing_enabled: Whether timing is enabled.
-        force_now: Forced current time.
+        force_now: Unix time (s) to use as the current time, or None.
         logger: Logger instance.
         start_time: Request start time.
         cfs_store: The loaded CFS store, which sets how far ahead a future
@@ -673,12 +673,12 @@ async def prepare_initial_request(
     """
     stage = os.environ.get("STAGE", "PROD")
 
-    if not force_now:
+    if force_now is None:
         now_time = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
     else:
-        now_time = datetime.datetime.fromtimestamp(
-            int(force_now), datetime.UTC
-        ).replace(tzinfo=None)
+        now_time = datetime.datetime.fromtimestamp(force_now, datetime.UTC).replace(
+            tzinfo=None
+        )
         logger.info("Forced Current Time to:")
         logger.info(now_time)
 

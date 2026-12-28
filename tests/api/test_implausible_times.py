@@ -5,6 +5,7 @@ import json
 import logging
 
 import numpy as np
+import pytest
 import zarr
 from fastapi import Request
 
@@ -115,3 +116,21 @@ def test_store_with_implausible_times_is_refused_and_requests_survive(
     blank = _publish(tmp_path, "NBM", "blank", nbm_times, NBM, nbm_grid, np.nan)
     poll()
     assert stores.NBM_Zarr.version == blank
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "No", " off "])
+def test_fixed_clock_can_be_switched_off(value):
+    """force_now was an on/off setting, so existing setups hold these values.
+    Read as a time, "false" failed every request and "0" answered as if it were
+    1970.
+    """
+    assert response._parse_force_now(value) is None
+
+
+@pytest.mark.parametrize("value", ["true", "1", "2026-12-24", "1798113600000"])
+def test_invalid_fixed_clock_stops_the_start(value):
+    """A value that isn't a Unix time must stop the start and say why, rather
+    than fail every request or answer them for 1970."""
+    assert response._parse_force_now("1798113600") == 1798113600
+    with pytest.raises(ValueError, match="force_now=.*Unix time in seconds"):
+        response._parse_force_now(value)

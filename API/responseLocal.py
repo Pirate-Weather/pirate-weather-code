@@ -66,6 +66,8 @@ from API.constants.model_const import (
 from API.constants.shared_const import (
     INGEST_VERSION_STR,
     KELVIN_TO_CELSIUS,
+    MAX_PLAUSIBLE_UNIX_TIME,
+    MIN_PLAUSIBLE_UNIX_TIME,
     MISSING_DATA,
 )
 from API.current.metrics import (
@@ -117,8 +119,24 @@ save_dir = os.getenv("save_dir", default="/tmp")
 use_etopo = str(os.getenv("use_etopo", "True")).lower() not in {"0", "false", "no"}
 TIMING = str(os.environ.get("TIMING", "0")).lower() not in {"0", "false", "no"}
 
-# Unix time to answer requests as if it were now (development only)
-force_now = os.getenv("force_now") or None
+
+def _parse_force_now(value: str) -> int | None:
+    """The Unix time to answer requests as if it were now, or None when off."""
+    value = value.strip().lower()
+    if value in {"", "0", "false", "no", "off"}:
+        return None
+    if value.isdecimal() and (
+        MIN_PLAUSIBLE_UNIX_TIME <= int(value) <= MAX_PLAUSIBLE_UNIX_TIME
+    ):
+        return int(value)
+    raise ValueError(
+        f"force_now={value!r} is not a Unix time in seconds, such as 1798113600; "
+        "leave it unset, or set it to 0, false, no or off, to use the real time"
+    )
+
+
+# Development only. Parsed at import, so a bad value stops the start.
+force_now = _parse_force_now(os.getenv("force_now", ""))
 
 
 def setup_logging():
