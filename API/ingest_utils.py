@@ -1226,7 +1226,8 @@ def delete_old_versions(remote, model: str) -> None:
     the run. The first version that can't be deleted (object storage slow to answer
     bulk deletes) is logged and ends the cleanup: obstore retries a call for up to
     3 minutes, so going on to the next versions could hold back the run time for
-    longer than the job may take. The next publish lists what is left again. Keys go in
+    longer than the job may take. The next publish lists what is left again. The newest
+    goes first, so one that can never be deleted doesn't keep the later ones. Keys go in
     small batches, each tried a few times, and a version's root ``zarr.json`` is
     deleted last, in its own call once every other key is gone: versions are found
     by that file, and a bulk delete can remove some keys of a batch and still fail,
@@ -1254,7 +1255,7 @@ def delete_old_versions(remote, model: str) -> None:
             exc_info=True,
         )
         return
-    for old_version in versions[:-2]:
+    for old_version in reversed(versions[:-2]):
         root = f"{old_version}/zarr.json"
         try:
             old_keys = [
@@ -1279,7 +1280,7 @@ def delete_old_versions(remote, model: str) -> None:
         except storage_errors:
             logger.warning(
                 "Could not delete old published version %s; the next publish "
-                "will retry it and any later ones",
+                "will retry it and any older ones",
                 old_version,
                 exc_info=True,
             )

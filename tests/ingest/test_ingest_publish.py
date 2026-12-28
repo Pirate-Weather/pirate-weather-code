@@ -82,7 +82,8 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
     run time, and the next publish must remove the leftover versions, deleting
     their root ``zarr.json`` last so a half-deleted version is still found. With
     several left over, it must stop at the first failure: at up to 9 minutes each,
-    they could outlast the job before the run time was recorded.
+    they could outlast the job before the run time was recorded. One that can never
+    be deleted must not keep the later ones, which are several GB each.
     """
     import obstore
 
@@ -129,9 +130,8 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
             # Cleanup failed part-way: chunks may be gone, but the root metadata
             # stays so the next publish still finds the version. The run is published.
             assert (root / versions[0] / "zarr.json").exists()
-            assert deletes and all(
-                key.startswith(versions[0]) for batch in deletes for key in batch
-            )
+            tried = {key.split("/")[1] for batch in deletes for key in batch}
+            assert len(tried) == 1
         time.sleep(1.1)  # versions are stamped to the second
 
     # The fifth publish deleted all three older versions, the leftovers included.
@@ -143,6 +143,22 @@ def test_failed_cleanup_still_publishes_and_next_run_retries(tmp_path, monkeypat
         batches = [batch for batch in deletes if batch[0].startswith(old)]
         assert batches and batches[-1] == [f"{old}/zarr.json"]
         assert all(f"{old}/zarr.json" not in batch for batch in batches[:-1])
+
+    # The oldest version can't be deleted, however often it is tried
+    stuck, later = "GEFS/20261001T000000Z.zarr", "GEFS/20261002T000000Z.zarr"
+    for old in (stuck, later):
+        (root / old).mkdir()
+        (root / old / "zarr.json").write_text("{}")
+
+    def stuck_delete(remote, keys):
+        if any(key.startswith(stuck) for key in keys):
+            raise obstore.exceptions.PermissionDeniedError("object is locked")
+        real_delete(remote, keys)
+
+    monkeypatch.setattr(obstore, "delete", stuck_delete)
+    ingest_utils.delete_old_versions(remote, "GEFS")
+    assert (root / stuck / "zarr.json").exists()
+    assert not (root / later / "zarr.json").exists()
 
     # A coding mistake is not slow storage: it must not be retried and logged as that
     def broken_delete(remote, keys):
