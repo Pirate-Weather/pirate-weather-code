@@ -6,6 +6,7 @@ from itertools import groupby
 import numpy as np
 
 from API.constants.api_const import PRECIP_TYPES
+from API.PirateConditions import icon_of
 from API.PirateTextHelper import calculate_precip_text
 
 # Number of minutes in an hour
@@ -70,7 +71,7 @@ def minutely_summary(precipStart1, precipEnd1, precipStart2, text):
     ]
 
 
-def calcaulate_consecutive_indexes(prepIndex):
+def calculate_consecutive_indexes(prepIndex):
     """
     Calculates the consecutive indexes for the minutely precipitation arrays
 
@@ -131,71 +132,47 @@ def calculate_minutely_text(minuteArr, currentIcon, icon):
     # is the liquid equivalent, but snow is judged against
     # SNOW_INTENSITY_THRESHOLDS (mm/h of snow), so snow uses snowIntensity.
     # Using the liquid value made snow ~10x too weak (light snow read as flurries).
-    max_intensity = {
-        precip_type: max(
-            minuteArr[idx][
-                "snowIntensity"
-                if precip_type == PRECIP_TYPES["snow"]
-                else "precipIntensity"
-            ]
-            for idx in minutes
+    max_intensity = {}
+    for precip_type, minutes in type_minutes.items():
+        key = (
+            "snowIntensity"
+            if precip_type == PRECIP_TYPES["snow"]
+            else "precipIntensity"
         )
-        for precip_type, minutes in type_minutes.items()
-        if minutes
-    }
-    rain_max_intensity = max_intensity.get(PRECIP_TYPES["rain"], 0)
-    snow_max_intensity = max_intensity.get(PRECIP_TYPES["snow"], 0)
-    # Freezing rain takes precedence over sleet as the ice intensity
-    ice_max_intensity = max_intensity.get(
-        PRECIP_TYPES["ice"], max_intensity.get(PRECIP_TYPES["sleet"], 0)
-    )
+        if minutes:
+            max_intensity[precip_type] = max(minuteArr[idx][key] for idx in minutes)
 
-    # The summary is led by the type that starts first
-    first_precip = min(max_intensity, key=lambda t: type_minutes[t][0])
-
-    c_icon = None
-    num_types = len(max_intensity)
-
-    if num_types > 2:
+    if len(max_intensity) > 2:
         # More than two precipitation types uses the mixed text
-        text = "mixed-precipitation"
-        c_icon = PRECIP_TYPES["mixed"]
-    elif num_types == 2:
-        # Two types are summarised by the type that starts first
-        text, c_icon = calculate_precip_text(
-            first_precip,
-            "minute",
-            0,
-            0,
-            0,
-            1,
-            icon=icon,
-            mode="both",
-            eff_rain_intensity=rain_max_intensity,
-            eff_snow_intensity=snow_max_intensity,
-            eff_ice_intensity=ice_max_intensity,
-        )
+        text, c_icon = "mixed-precipitation", PRECIP_TYPES["mixed"]
     else:
-        # A single type. Precipitation with an unknown type is described by
-        # its own intensity, as there is no rain intensity for it.
-        if first_precip == PRECIP_TYPES["none"]:
-            rain_max_intensity = max_intensity[PRECIP_TYPES["none"]]
-        text, c_icon = calculate_precip_text(
-            first_precip,
+        # One or two types are summarised by the type that starts first
+        # and described by its own intensity, not that of the other
+        first_type = min(
+            max_intensity, key=lambda precip_type: type_minutes[precip_type][0]
+        )
+        rain, snow, frozen = (
+            max_intensity[first_type] if first_type in types else 0
+            for types in (
+                (PRECIP_TYPES["rain"], PRECIP_TYPES["none"]),
+                (PRECIP_TYPES["snow"],),
+                (PRECIP_TYPES["sleet"], PRECIP_TYPES["ice"]),
+            )
+        )
+        text = calculate_precip_text(
+            first_type,
             "minute",
             0,
             0,
             0,
-            1,
-            icon=icon,
-            mode="both",
-            eff_rain_intensity=rain_max_intensity,
-            eff_snow_intensity=snow_max_intensity,
-            eff_ice_intensity=ice_max_intensity,
+            eff_rain_intensity=rain,
+            eff_snow_intensity=snow,
+            eff_ice_intensity=frozen,
         )
+        c_icon = icon_of(text, icon)
 
     # Timing uses the start/end of precipitation as a whole, not each type
-    precip_periods = calcaulate_consecutive_indexes(precip_minutes)
+    precip_periods = calculate_consecutive_indexes(precip_minutes)
     c_text = minutely_summary(
         precip_periods[0][0],
         precip_periods[0][-1],
@@ -204,7 +181,4 @@ def calculate_minutely_text(minuteArr, currentIcon, icon):
     )
 
     # If we have no icon fallback to the current icon
-    if c_icon is None:
-        c_icon = currentIcon
-
-    return c_text, c_icon
+    return c_text, currentIcon if c_icon is None else c_icon

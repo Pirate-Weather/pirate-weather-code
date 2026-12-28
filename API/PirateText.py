@@ -2,16 +2,24 @@
 import math
 
 from API.constants.shared_const import MISSING_DATA
-from API.constants.text_const import (
-    DEFAULT_POP,
-    DEFAULT_VISIBILITY,
+from API.constants.text_const import DEFAULT_POP, DEFAULT_VISIBILITY
+from API.PirateConditions import (
+    MILD,
+    SERIOUSNESS,
+    SEVERE,
+    SKY_TEXTS,
+    icon_of,
+    is_covered_by_storm,
+    is_too_wet_for_fog,
+    join_with_and,
+    sky_level,
+    visibility_text,
+    wind_text,
 )
 from API.PirateTextHelper import (
     calculate_precip_text,
-    calculate_sky_text,
     calculate_thunderstorm_text,
-    calculate_vis_text,
-    calculate_wind_text,
+    fill_missing,
 )
 
 
@@ -31,12 +39,16 @@ def calculate_text(
     - Precipitation intensity in mm/h
     - Precipitation accumulation in mm
 
+    Precipitation or a certain thunderstorm comes first, then fog, then wind: the two
+    that matter most, and the sky without any of them. The icon shows the most
+    important thing said.
+
     Parameters:
     - hourObject (dict): A dictionary containing hourly forecast data (in SI units).
-        Expected keys include: precipType, cloudCover, windSpeed, temperature/temperatureHigh,
-        humidity, visibility, cape, smoke, dewPoint, precipProbability,
-        precipAccumulation, snowAccumulation, sleetAccumulation,
-        liquidIntensity, snowIntensity, iceIntensity
+        Expected keys: precipType, cloudCover, windSpeed, temperature. Optional:
+        windGust, humidity, visibility, smoke, dewPoint, precipProbability,
+        liquidAccumulation, snowAccumulation, iceAccumulation, rainIntensity,
+        snowIntensity, iceIntensity, cape and the other stability indices
     - isDayTime (bool): Whether it's currently daytime
     - type (str): The type of summary being generated ("current", "hour", "hourly")
     - icon (str): Which icon set to use - "darksky" or "pirate" (default: "darksky")
@@ -49,168 +61,148 @@ def calculate_text(
         - c_text (str or list): A textual summary representing the conditions for the period
         - c_icon (str): The icon representing the conditions for the period
     """
+    is_current = type == "current"
+    cloud_cover = hourObject["cloudCover"]
+    wind_speed = hourObject["windSpeed"]
+    temperature = hourObject["temperature"]
+    visibility = hourObject.get("visibility", DEFAULT_VISIBILITY)
+    dew_point = hourObject.get("dewPoint", MISSING_DATA)
+    humidity = hourObject.get("humidity", MISSING_DATA)
 
-    c_text = c_icon = precipText = precipIcon = windText = windIcon = skyText = (
-        skyIcon
-    ) = visText = visIcon = None
-
-    # Get key values from the hourObject
-    precipType = hourObject["precipType"]
-    cloudCover = hourObject["cloudCover"]
-    wind = hourObject["windSpeed"]
-
-    # If time machine, no humidity data, so set to 0
-    if "humidity" not in hourObject:
-        humidity = MISSING_DATA
-    else:
-        humidity = hourObject["humidity"]
-
-    # If type is current precipitation probability should always be 1 otherwise if it exists in the hourObject use it otherwise use 1
-    if type == "current":
-        pop = DEFAULT_POP
-    else:
-        pop = hourObject.get("precipProbability", DEFAULT_POP)
-
-    # If temperature exists in the hourObject then use it otherwise use the high temperature
-    if "temperature" in hourObject:
-        temp = hourObject["temperature"]
-    else:
-        temp = hourObject["temperatureHigh"]
-
-    # If visibility exists in the hourObject then use it otherwise use the default
-    vis = hourObject.get("visibility", DEFAULT_VISIBILITY)
-
-    # If cape exists in the hourObject then use it otherwise -999
-    cape = hourObject.get("cape", MISSING_DATA)
-
-    # If smoke exists in the hour object then use it otherwise -999
-    smoke = hourObject.get("smoke", MISSING_DATA)
-
-    # If dewPoint exists in the hour object then use it otherwise -999
-    dewPoint = hourObject.get("dewPoint", MISSING_DATA)
-
-    # Additional stability/moisture indices for thunderstorm detection
-    liftedIndex = hourObject.get("liftedIndex", None)
-    cin = hourObject.get("convectiveInhibition", None)
-    verticalVelocity = hourObject.get("verticalVelocity", None)
-    kIndex = hourObject.get("kIndex", None)
-
-    # If we missing or incomplete data then return clear icon/text instead of calculating
-    if all(math.isnan(v) for v in (temp, wind, vis, cloudCover, humidity, dewPoint)):
+    known = (temperature, wind_speed, visibility, humidity, dew_point)
+    if math.isnan(cloud_cover) and all(math.isnan(value) for value in known):
         return "unavailable", "none"
+    # Without a dew point the air is taken as saturated, as for the day
+    dew_point = fill_missing(dew_point, temperature)
 
-    # Extract liquidAccumulation, snowAccum, sleetAccum from hourObject
-    rainAccum = hourObject.get("liquidAccumulation", 0.0)
-    snowAccum = hourObject.get("snowAccumulation", 0.0)
-    sleetAccum = hourObject.get("sleetAccumulation", 0.0)
-
-    # Calculate the text/icon for precipitation, wind, visibility, sky cover, humidity and thunderstorms
-    precipText, precipIcon = calculate_precip_text(
-        precipType,
+    # Current conditions describe what is happening now, at a chance of 1
+    pop = (
+        DEFAULT_POP if is_current else hourObject.get("precipProbability", DEFAULT_POP)
+    )
+    rain_rate = hourObject.get("rainIntensity", 0.0)
+    snow_rate = hourObject.get("snowIntensity", 0.0)
+    ice_rate = hourObject.get("iceIntensity", 0.0)
+    precip_text = calculate_precip_text(
+        hourObject["precipType"],
         type,
-        rainAccum,
-        snowAccum,
-        sleetAccum,
+        hourObject.get("liquidAccumulation", 0.0),
+        hourObject.get("snowAccumulation", 0.0),
+        hourObject.get("iceAccumulation", 0.0),
         pop,
-        icon,
-        "both",
-        isDayTime=isDayTime,
-        # provide per-type intensities when available (mm/h)
-        eff_rain_intensity=hourObject.get("rainIntensity"),
-        eff_snow_intensity=hourObject.get("snowIntensity"),
-        eff_ice_intensity=hourObject.get("iceIntensity"),
+        eff_rain_intensity=rain_rate,
+        eff_snow_intensity=snow_rate,
+        eff_ice_intensity=ice_rate,
     )
 
-    # Current conditions describe what is happening now, so they carry no
-    # "possible" hedge. Current summaries fix the chance of precipitation at 1,
-    # so "possible" here only marks an intensity below the icon threshold
-    # (0.02 mm/h liquid, 0.2 mm/h snow): mostly nowcast noise, reported as no
-    # precipitation, as the legacy current summary does. Nearby observed
-    # lightning still turns it into a thunderstorm below.
-    precip_detected = precipText is not None or precipIcon is not None
-    if (
-        type == "current"
-        and precipText is not None
-        and precipText.startswith("possible-")
-    ):
-        precipText = precipIcon = None
-
-    windText, windIcon = calculate_wind_text(wind, icon, "both")
-    visText, visIcon = calculate_vis_text(
-        vis, temp, dewPoint, wind, smoke, icon, "both"
-    )
-    # Thunderstorms only ever replace precipitation text or its icon, so a dry
-    # hour (most of them) skips the stability scoring
-    thuText = thuIcon = None
-    lightning_override = False
-    if precipText is not None or precipIcon is not None:
-        thuText, thuIcon = calculate_thunderstorm_text(
-            cape,
-            mode="both",
-            pop=pop,
-            icon=icon,
-            is_day=isDayTime,
-            lifted_index=liftedIndex,
-            cin=cin,
-            vertical_velocity=verticalVelocity,
-            k_index=kIndex,
-            dewpoint=dewPoint,
-            temperature=temp,
-        )
+    storm_text = None
     # Observed lightning overrides the stability score, including for
     # precipitation too light to report on its own
-    if lightning_nearby and precip_detected:
-        thuText = thuIcon = "thunderstorm"
-        lightning_override = True
-    skyText, skyIcon = calculate_sky_text(cloudCover, isDayTime, icon, "both")
+    has_lightning = lightning_nearby and precip_text is not None
+    # Current conditions carry no "possible" hedge: at a chance of 1 it only marks
+    # an intensity below the icon threshold (0.02 mm/h liquid, 0.2 mm/h snow),
+    # mostly nowcast noise, reported as no precipitation
+    if is_current and precip_text and precip_text.startswith("possible-"):
+        precip_text = None
+    if has_lightning:
+        storm_text = "thunderstorm"
+    elif precip_text:
+        # Thunderstorms need precipitation
+        storm_text = calculate_thunderstorm_text(
+            hourObject.get("cape", MISSING_DATA),
+            pop=pop,
+            lifted_index=hourObject.get("liftedIndex"),
+            cin=hourObject.get("convectiveInhibition"),
+            vertical_velocity=hourObject.get("verticalVelocity"),
+            k_index=hourObject.get("kIndex"),
+            dewpoint=dew_point,
+            temperature=temperature,
+        )
+        # Current conditions leave out a thunderstorm that is only possible
+        if is_current and storm_text != "thunderstorm":
+            storm_text = None
 
-    # If there is precipitation text use that and join with wind texts if they exist
-    if precipText is not None or lightning_override:
-        # If there are thunderstorms then use that text instead of the precipitation text unless it's a current summary and the thunderstorm text is just "possible thunderstorms"
-        if thuText is not None and not (type == "current" and "possible" in thuText):
-            c_text = thuText
-        elif windText is not None:
-            c_text = ["and", precipText, windText]
-        else:
-            c_text = precipText
-    # If there is visibility text then use that
-    elif visText is not None and windText is None:
-        c_text = visText
-    # If there is wind text use that. If the skies are clear then just use the wind text
-    elif windText is not None:
-        if skyText == "clear":
-            c_text = windText
-        else:
-            c_text = ["and", windText, skyText]
-    else:
-        c_text = skyText
+    fog_text = visibility_text(
+        visibility,
+        temperature,
+        dew_point,
+        wind_speed,
+        hourObject.get("smoke", MISSING_DATA),
+    )
+    if fog_text and is_too_wet_for_fog(
+        rain_rate, snow_rate, ice_rate, fill_missing(pop, DEFAULT_POP)
+    ):
+        fog_text = None
+    windy_text = wind_text(wind_speed, hourObject.get("windGust", MISSING_DATA))
+    sky_text = SKY_TEXTS[sky_level(cloud_cover)]
 
-    # If precipitation icon use that unless there are thunderstorms occurring.
-    # Very light rain has text but no icon; observed lightning still shows its icon
-    if precipIcon is not None or lightning_override:
-        if thuIcon is not None:
-            c_icon = thuIcon
-        else:
-            c_icon = precipIcon
-    # If visibility icon use that
-    elif visIcon is not None and windIcon is None:
-        c_icon = visIcon
-    # If wind icon use that
-    elif windIcon is not None:
-        c_icon = windIcon
-    # Otherwise use the sky icon
-    else:
-        c_icon = skyIcon
+    return _say(
+        precip_text, storm_text, fog_text, windy_text, sky_text, icon, isDayTime
+    )
 
-    # If we somehow have no text
-    if c_text is None:
-        c_text = "clear"
 
-    # If we somehow have no icon
-    if c_icon is None:
-        if isDayTime:
-            c_icon = "clear-day"
-        else:
-            c_icon = "clear-night"
+def _say(precip_text, storm_text, fog_text, windy_text, sky_text, icon, is_day):
+    """
+    Chooses what an hour says of what it has, and its icon.
 
+    Parameters:
+    - precip_text, storm_text, fog_text, windy_text (str | None): What was found.
+      Without precip_text the thunderstorm is one that lightning was seen of beside a
+      trace of precipitation.
+    - sky_text (str): The sky.
+    - icon (str): Which icon set to use
+    - is_day (bool): Whether it's currently daytime
+
+    Returns:
+    - tuple: The text and the icon.
+    """
+    # Most hours only have their sky or their precipitation. Precipitation that is only
+    # possible has no Dark Sky icon and leaves it to the sky.
+    if not (storm_text or fog_text or windy_text):
+        c_text = precip_text or sky_text
+        c_icon = icon_of(c_text, icon, is_day)
+        return c_text, c_icon or icon_of(sky_text, icon, is_day)
+
+    # What could be said, in the order it is said
+    texts = [text for text in (fog_text, windy_text) if text]
+    # Beside stated precipitation a possible thunderstorm is added after "with", as for
+    # the day: "possible thunderstorms" alone would hide an hour of heavy rain
+    is_stated = precip_text and SERIOUSNESS[precip_text] > MILD
+    storm_beside_rain = is_stated and storm_text == "possible-thunderstorm"
+    main_text = storm_text or precip_text
+    if storm_beside_rain:
+        main_text = precip_text
+    if main_text:
+        # Mist, haze and smoke go without saying beside precipitation, fog doesn't
+        if fog_text and SERIOUSNESS[fog_text] < SEVERE:
+            texts.remove(fog_text)
+        texts.insert(0, main_text)
+
+    # An hour has room for two things and everything severe. The later one goes on a tie.
+    if len(texts) > 2:
+        least_serious = min(reversed(texts), key=SERIOUSNESS.get)
+        if SERIOUSNESS[least_serious] < SEVERE:
+            texts.remove(least_serious)
+
+    # The icon of the most serious thing said. Precipitation that is only possible has
+    # none in the Dark Sky set and leaves it to fog or wind, said or not.
+    by_seriousness = sorted(texts, key=SERIOUSNESS.get, reverse=True)
+    c_icon = None
+    for text in (*by_seriousness, fog_text, windy_text, sky_text):
+        if text and c_icon is None:
+            c_icon = icon_of(text, icon, is_day)
+
+    # A thunderstorm replaces ordinary precipitation. Heavy rain, snow and ice are said
+    # beside it.
+    if (
+        main_text != precip_text
+        and precip_text
+        and not is_covered_by_storm(precip_text)
+    ):
+        texts[0] = ["and", storm_text, precip_text]
+    # Wind on its own takes the sky's text, unless the sky is clear
+    if texts == [windy_text] and sky_text != "clear":
+        texts.append(sky_text)
+    c_text = join_with_and(texts or [sky_text])
+    if storm_beside_rain:
+        c_text = ["accompanied-by", c_text, storm_text]
     return c_text, c_icon

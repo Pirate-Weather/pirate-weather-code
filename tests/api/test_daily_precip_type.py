@@ -10,6 +10,7 @@ from API.constants.model_const import GEPS
 from API.constants.shared_const import ENSEMBLE_MEMBER_COUNTS, MISSING_DATA
 from API.data_inputs import prepare_data_inputs
 from API.hourly.block import build_hourly_block
+from API.PirateConditions import icon_of
 from API.PirateTextHelper import calculate_precip_text, estimate_snow_height
 from tests.helpers.hourly import hourly_block_kwargs
 
@@ -105,20 +106,17 @@ def test_ice_sleet_and_mixed_precip_text(precip_type, other_accum, icon_set, exp
 
     ``other_accum`` is the rain and snow accumulation (mm) next to 2 mm of ice.
     """
-    assert (
-        calculate_precip_text(
-            precipType=precip_type,
-            type="hourly",
-            rainAccum=other_accum,
-            snowAccum=other_accum,
-            sleetAccum=2.0,
-            pop=1.0,
-            icon=icon_set,
-            mode="both",
-            eff_ice_intensity=0.5,
-        )
-        == expected
+    text = calculate_precip_text(
+        precipType=precip_type,
+        type="hourly",
+        rainAccum=other_accum,
+        snowAccum=other_accum,
+        sleetAccum=2.0,
+        pop=1.0,
+        eff_ice_intensity=0.5,
     )
+
+    assert (text, icon_of(text, icon_set)) == expected
 
 
 @pytest.mark.parametrize(
@@ -163,11 +161,7 @@ def test_geps_hours_type_by_member_vote_and_split_mixed_hours():
     from API.constants.api_const import PRECIP_TYPES
     from API.daily.builder import _frozen_accum_by_type
     from API.minutely.builder import _process_geps_ptype
-    from API.PirateDailyText import (
-        HourColumns,
-        _aggregate_periods,
-        _window_accumulation,
-    )
+    from API.PirateDailyText import HourColumns
 
     members = ENSEMBLE_MEMBER_COUNTS["GEPS"]
     num_hours = 5
@@ -282,17 +276,14 @@ def test_geps_hours_type_by_member_vote_and_split_mixed_hours():
         [type_names[hour_type] for hour_type in hour_types],
     )
     window = columns.window(0, num_hours)
-    period_stats = _aggregate_periods(window, datetime.UTC, "daily", 0.0)[1]
+    parts = window.parts_of_day("UTC", "daily")
+    falls = [columns.part_precipitation(spans, 0.0) for spans in parts.values()]
     np.testing.assert_allclose(
         [
-            sum(period["sleet_accum"] for period in period_stats),
-            sum(period["frzrain_accum"] for period in period_stats),
+            sum(part.amounts["sleet"] for part in falls),
+            sum(part.amounts["freezing_rain"] for part in falls),
         ],
         [expected_sleet, expected_freezing_rain],
-    )
-    *_, window_freezing_rain, window_sleet = _window_accumulation(window)
-    np.testing.assert_allclose(
-        [window_sleet, window_freezing_rain], [expected_sleet, expected_freezing_rain]
     )
 
 

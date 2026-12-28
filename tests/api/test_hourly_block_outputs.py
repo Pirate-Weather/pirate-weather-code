@@ -68,3 +68,31 @@ def test_hourly_temperature_clipping(model_temp, expected_temp):
     np.testing.assert_array_equal(
         [hour["temperature"] for hour in hour_list], np.full(num_hours, expected_temp)
     )
+
+
+@pytest.mark.parametrize(
+    "wind_unit", [1.0, 3.6, 2.236936], ids=["si", "ca", "us-and-uk"]
+)
+def test_the_hour_text_gets_the_gust_in_si_units(monkeypatch, wind_unit):
+    """The text code compares the gust with limits in m/s, but the hour it was given
+    had none."""
+    num_hours = 3
+    seen = []
+
+    def calculate_text(hour, *_, **__):
+        seen.append(hour)
+        return "clear", "clear-day"
+
+    monkeypatch.setattr("API.hourly.block.calculate_text", calculate_text)
+    hour_list, *_ = build_hourly_block(
+        **hourly_block_kwargs(
+            num_hours,
+            summaryText=True,
+            windUnit=wind_unit,
+            wind_inputs=np.full((num_hours, 1), 13.0),
+            gust_inputs=np.full((num_hours, 1), 28.5),
+        )
+    )
+
+    assert [hour["windGust"] for hour in seen] == pytest.approx([28.5] * num_hours)
+    assert hour_list[0]["windGust"] == pytest.approx(28.5 * wind_unit, abs=0.01)

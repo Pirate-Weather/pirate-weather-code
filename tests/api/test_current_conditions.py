@@ -350,9 +350,11 @@ def test_future_day_currently_precipitation_is_the_requested_hourly_item(
         assert np.isfinite(currently["uvIndex"])
 
 
-def _currently_with_lightning(librewxr, version, lightning_age_s=300.0):
+def _currently_with_lightning(
+    librewxr, version, lightning_age_s=300.0, wind_unit=1.0, gust=np.nan
+):
     """The currently block of a wet GFS/GEFS point (GFS storm 50 km east) with
-    LibreWXR rows."""
+    LibreWXR rows. ``gust`` is in m/s, ``wind_unit`` the display unit of the wind."""
     from API.constants.forecast_const import DATA_MINUTELY
     from API.constants.model_const import GEFS
     from API.minutely.builder import build_minutely_block
@@ -373,6 +375,7 @@ def _currently_with_lightning(librewxr, version, lightning_age_s=300.0):
     ]
     gfs[:, [GFS["temp"], GFS["dew"], GFS["humidity"]]] = [25.0, 20.0, 70.0]
     gfs[:, [GFS["wind_u"], GFS["wind_v"], GFS["cloud"]]] = [3.0, 4.0, 90.0]
+    gfs[:, GFS["gust"]] = gust
     gfs[:, [GFS["intensity"], GFS["accum"], GFS["rain"]]] = [3.0, 3.0, 1.0]
     gfs[:, [GFS["snow"], GFS["ice"], GFS["freezing_rain"]]] = 0
     gfs[:, [GFS["storm_dist"], GFS["storm_dir"]]] = [50_000.0, 90.0]
@@ -412,7 +415,7 @@ def _currently_with_lightning(librewxr, version, lightning_age_s=300.0):
         dayZeroIce=0.0,
         prepAccumUnit=1.0,
         prepIntensityUnit=1.0,
-        windUnit=1.0,
+        windUnit=wind_unit,
         visUnits=0.001,  # km
         tempUnits=1.0,
         humidUnit=1.0,
@@ -532,3 +535,23 @@ def test_satellite_lightning_sets_nearest_storm_and_thunderstorm_summary():
         assert fallback["nearestStormBearing"] == 90
         assert np.isnan(fallback["lightningCount"])
         assert fallback["icon"] != "thunderstorm"
+
+
+@pytest.mark.parametrize(
+    "wind_unit", [1.0, 3.6, 2.236936], ids=["si", "ca", "us-and-uk"]
+)
+def test_the_text_gets_the_gust_in_si_units(monkeypatch, wind_unit):
+    """The text code compares the gust with limits in m/s. It used to get the
+    displayed gust, in the user's units: 12 m/s is 27 mph."""
+    seen = {}
+
+    def calculate_text(hour, *_, **__):
+        seen.update(hour)
+        return "clear", "clear-day"
+
+    monkeypatch.setattr("API.current.metrics.calculate_text", calculate_text)
+    currently = _currently_with_lightning(None, 2, wind_unit=wind_unit, gust=12.0)
+
+    assert currently["windGust"] == pytest.approx(12.0 * wind_unit, abs=0.01)
+    assert seen["windGust"] == pytest.approx(12.0)
+    assert seen["windSpeed"] == pytest.approx(5.0)

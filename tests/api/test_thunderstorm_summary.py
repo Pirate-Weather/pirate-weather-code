@@ -76,8 +76,8 @@ UNSTABLE = {
             {"cape": 1500},
             "hour",
             "pirate",
-            ("possible-thunderstorm", "possible-thunderstorm-day"),
-            id="hourly-possible-storm-pirate-icon",
+            (["accompanied-by", "medium-rain", "possible-thunderstorm"], "rain"),
+            id="hourly-possible-storm-beside-the-rain",
         ),
     ],
 )
@@ -203,9 +203,10 @@ def test_daily_storms_need_an_hour_with_storms():
     hours[0].update(cape=2000, liftedIndex=-2.0)
     hours[1].update(liftedIndex=-6.0, kIndex=20.0, cape=1300)
     hours[2].update(cape=1300, liftedIndex=-3.0, kIndex=35.0)
-    assert {calculate_text(hour, True, "hour")[0] for hour in hours} == {
-        "possible-thunderstorm"
-    }
+    assert all(
+        calculate_text(hour, True, "hour")[0][-1] == "possible-thunderstorm"
+        for hour in hours
+    )
 
     icon, summary = calculate_day_text(hours, True, "UTC", "daily")
 

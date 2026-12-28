@@ -2816,6 +2816,7 @@ def build_current_section(
     currently_si["icon"] = currently["icon"]
     currently_si["precipType"] = currently["precipType"]
     currently_si["windSpeed"] = curr_wind_si
+    currently_si["windGust"] = InterPcurrent[DATA_CURRENT["gust"]]
     currently_si["visibility"] = curr_vis_si
     currently_si["temperature"] = curr_temp_si
     currently_si["dewPoint"] = curr_dew_si
