@@ -157,7 +157,8 @@ Unproven ideas, roughly in order of likely value. Measure before building any of
 
 - **Downloading while converting:** GEFS fetches the next member while one converts (#896),
   and ECMWF reduces leads while later ones download (#898).
-- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS, NBM and ECMWF.
+- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS and ECMWF. NBM was
+  pinned to one core when it was measured; without that it gains more (#904).
 - **Processing tiles must divide final shards** (`CHUNK_SIZES` into `FINAL_SHARD_SIZES`).
   Otherwise tiles stay in memory waiting for their neighbours. A test pins this.
 - **Don't default threads to the node's core count.** Peak memory grows with threads.
