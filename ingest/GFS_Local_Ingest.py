@@ -74,8 +74,6 @@ warnings.filterwarnings("ignore", "This pattern is interpreted")
 logger = logging.getLogger(__name__)
 
 # %% Model constants
-# 0.25 degree global latitude/longitude grid
-GFS_GRID_SHAPE = (721, 1440)
 GFS_CYCLE_HOURS = 6
 # Hourly leads to 120 h, then 3-hourly to 240 h
 GFS_FORECAST_HOURS = [*FORECAST_LEAD_RANGES["GFS_1"], *FORECAST_LEAD_RANGES["GFS_2"]]
