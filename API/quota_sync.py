@@ -13,8 +13,9 @@ seconds, for each counter store it manages:
    (key, member), merged with ``GREATEST`` so retries never double-count;
 3. reads the other members' sum for every key that changed recently, and adds
    the difference to the store in one Lua script per batch, which also updates
-   ``R`` and sets a TTL on keys that lack one. Kong's own concurrent increments
-   are never overwritten (INCRBY), and re-applying is idempotent.
+   ``R``, sets a TTL on keys that lack one and moves a month counter's expiry
+   past the end of its month. Kong's own concurrent increments are never
+   overwritten (INCRBY), and re-applying is idempotent.
 
 A member is ``<label>/<store run_id>``: a store that restarts empty becomes a new
 member and is reseeded with the others' totals, while its old rows stay as frozen
@@ -39,7 +40,10 @@ from dataclasses import dataclass, field
 logger = logging.getLogger(__name__)
 
 SYNCED_PERIODS = ("month", "day", "hour")
-PERIOD_SECONDS = {"month": 2_592_000, "day": 86_400, "hour": 3_600}
+# How long counters live. Kong gives a month counter 30 days from its first
+# request, so in a 31-day month it would restart on day 31. The sync keeps it for
+# 32 days from the start of its month instead: past the end of any month.
+PERIOD_SECONDS = {"month": 32 * 86_400, "day": 86_400, "hour": 3_600}
 APPLIED_PREFIX = "quotasync:applied"
 BATCH = 500
 
@@ -47,6 +51,7 @@ BATCH = 500
 # For each key: R = what this store already added from others (0 if the counter
 # is gone, so a recreated counter gets the full total again); INCRBY the
 # difference; record R; give the counter (and the R hash) a TTL if it has none.
+# A month counter's expiry is always set, because Kong's is too short.
 APPLY_LUA = """
 local n = #KEYS
 for i, key in ipairs(KEYS) do
@@ -63,7 +68,7 @@ for i, key in ipairs(KEYS) do
     redis.call("INCRBY", key, delta)
   end
   redis.call("HSET", hash, key, others)
-  if redis.call("TTL", key) == -1 then
+  if period == "month" or redis.call("TTL", key) == -1 then
     redis.call("EXPIREAT", key, expire_at)
   end
   if redis.call("TTL", hash) == -1 then
@@ -84,13 +89,15 @@ SET own_total = GREATEST(q.own_total, EXCLUDED.own_total),
                       THEN clock_timestamp() ELSE q.updated_at END
 """
 
-# Others' totals for keys that changed since %(since)s (or every live key).
+# Others' totals for keys that changed since %(since)s (or every live key). Month
+# rows count until the cleanup deletes them, a day after they expire: rows left by
+# a replaced pod that still used Kong's 30 days expire on day 31.
 PULL_SQL = """
 SELECT key,
        COALESCE(SUM(own_total) FILTER (WHERE member <> %(member)s), 0),
        MAX(expires_at)
 FROM quota_counter
-WHERE expires_at > now() {changed}
+WHERE (expires_at > now() OR key LIKE '%%:month') {changed}
 GROUP BY key
 """
 CHANGED_FILTER = (
@@ -108,6 +115,15 @@ def parse_key(key: str) -> tuple[int, str] | None:
     if period not in SYNCED_PERIODS or not start.isdigit() or head.count(":") < 3:
         return None
     return int(start), period
+
+
+def counter_expiry(key: str, expires: dt.datetime) -> dt.datetime:
+    """When a counter expires: ``expires``, except that a month counter's expiry
+    depends only on its month, so it is the same in every store and in the hub."""
+    start_ms, period = parse_key(key)
+    if period != "month":
+        return expires
+    return dt.datetime.fromtimestamp(start_ms / 1000 + PERIOD_SECONDS["month"], dt.UTC)
 
 
 def applied_hash(key: str) -> str:
@@ -176,7 +192,8 @@ class Store:
             chunk = rows[i : i + BATCH]
             keys = [key for key, _, _ in chunk]
             args = [others for _, others, _ in chunk] + [
-                int(expires.timestamp()) for _, _, expires in chunk
+                int(counter_expiry(key, expires).timestamp())
+                for key, _, expires in chunk
             ]
             self._apply(keys=keys, args=args)
         return len(rows)
@@ -274,7 +291,11 @@ class QuotaSync:
             (
                 key,
                 own,
-                now + dt.timedelta(seconds=ttl if ttl > 0 else PERIOD_SECONDS[period]),
+                counter_expiry(
+                    key,
+                    now
+                    + dt.timedelta(seconds=ttl if ttl > 0 else PERIOD_SECONDS[period]),
+                ),
             )
             for key, own, ttl, period in store.read(store.counters())
             if own > 0

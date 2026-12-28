@@ -8,11 +8,12 @@ CI runs them in the "quota-integration" job, with both as service containers.
 The tests create (and drop) the table quota_counter and use Valkey DBs 11-13.
 """
 
+import datetime as dt
 import os
 
 import pytest
 
-from API.quota_sync import Hub, QuotaSync, Store
+from API.quota_sync import Hub, QuotaSync, Store, applied_hash
 
 VALKEY_URL = os.getenv("QUOTA_TEST_VALKEY_URL")
 PG_DSN = os.getenv("QUOTA_TEST_PG_DSN")
@@ -21,7 +22,14 @@ needs_servers = pytest.mark.skipif(
     reason="QUOTA_TEST_VALKEY_URL / QUOTA_TEST_PG_DSN not set",
 )
 
-MONTH = "ratelimit:00000000-0000-0000-0000-000000000000:00000000-0000-0000-0000-000000000000:{c}:1796083200000:month"
+# The current month: the sync expires a month's counters soon after it ends.
+THIS_MONTH = dt.datetime.now(dt.UTC).replace(
+    day=1, hour=0, minute=0, second=0, microsecond=0
+)
+MONTH = (
+    "ratelimit:00000000-0000-0000-0000-000000000000:00000000-0000-0000-0000-000000000000:{c}:"
+    f"{int(THIS_MONTH.timestamp()) * 1000}:month"
+)
 KEY = MONTH.format(c="944597ef-1111-2222-3333-444455556666")
 KEY2 = MONTH.format(c="426a1311-1111-2222-3333-444455556666")
 
@@ -161,6 +169,39 @@ def test_counters_the_sync_creates_or_finds_without_ttl_get_one(servers):
     kong(b, KEY, 1)
     full(sb, sa)
     assert value(a, KEY) == 4 and a.ttl(KEY) > 0
+
+
+@needs_servers
+def test_a_month_counter_outlives_a_31_day_month(servers):
+    """Kong gives a month counter 30 days, so one created on 1 January restarted on
+    the 31st and customers got a fresh allowance. The counter, the record of what
+    was added to it, and the counts a replaced pod left in the hub (still with 30
+    days) must all last until February; a day counter keeps Kong's expiry."""
+    (a, b, _), hub = servers
+    # Next January, so that no expiry here has passed whenever this test runs.
+    january = dt.datetime(dt.datetime.now(dt.UTC).year + 1, 1, 1, tzinfo=dt.UTC)
+    february = january.replace(month=2).timestamp()
+    start = int(january.timestamp())
+    month = f"ratelimit:a:b:customer:{start * 1000}:month"
+    day = f"ratelimit:a:b:customer:{start * 1000}:day"
+    sa = QuotaSync(hub(), [Store(a, "rbx/pod-a")])
+    sb = QuotaSync(hub(), [Store(b, "bhs/pod-b")])
+    for client, n in ((a, 5), (b, 3)):
+        kong(client, month, n)
+        client.expireat(month, start + 30 * 86_400)
+        kong(client, day, n)
+        client.expireat(day, start + 86_400)
+    # On day 31 the replaced pod's row has expired, by its own 30 days.
+    hub()._db().execute(
+        "INSERT INTO quota_counter VALUES (%s, 'rbx/old', 100, now() - interval '1 hour', now())",
+        (month,),
+    )
+    full(sa, sb, sa, sb)
+    for client in (a, b):
+        assert (value(client, month), value(client, day)) == (108, 8)
+        assert client.expiretime(month) > february
+        assert client.expiretime(applied_hash(month)) > client.expiretime(month)
+        assert client.expiretime(day) == start + 86_400
 
 
 @needs_servers
