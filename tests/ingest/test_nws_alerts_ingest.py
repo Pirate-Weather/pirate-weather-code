@@ -5,10 +5,12 @@ import io
 import json
 import logging
 import tarfile
+import types
 
 import geopandas as gp
 import numpy as np
 import pytest
+import requests
 import zarr
 from shapely.geometry import box
 
@@ -59,6 +61,13 @@ def _empty_tar_gz():
     return buffer.getvalue()
 
 
+def _response(content, status=200):
+    response = requests.Response()
+    response.status_code = status
+    response._content = content
+    return response
+
+
 def _shapefile_rows(cap_ids, polygons):
     """Rows of current_all.shp, without the columns the ingest does not read."""
     return gp.GeoDataFrame(
@@ -77,35 +86,44 @@ def _shapefile_rows(cap_ids, polygons):
 
 
 def _ingest_and_read(
-    monkeypatch, tmp_path, shapefile_rows, active_alerts, cap_xml=None
+    monkeypatch, tmp_path, shapefile_rows, active_alerts, cap_xml=None, faults=None
 ):
     """Run the ingest offline and return a function giving the alerts the API
     reads from the published store at a location. cap_xml is what the
     per-alert .cap address serves; without it, a request there fails the test.
+    faults maps the end of a URL to a list of responses (or exceptions) that it
+    gives before its normal one. Time only passes in sleeps and timeouts.
     """
+    clock = types.SimpleNamespace(now=0.0)
 
-    class FakeWxAPI:
-        def __init__(self, useragent_id):
-            pass
+    def fake_sleep(seconds):
+        clock.now += seconds
 
-        def active_alerts(self, return_format=None):
-            return {"@graph": active_alerts}
+    monkeypatch.setattr(
+        nws,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock.now, sleep=fake_sleep),
+    )
 
-    tar_bytes = _empty_tar_gz()
-
-    def fake_get(url, *args, **kwargs):
+    def fake_get(url, *args, timeout, **kwargs):
+        for url_end, responses in (faults or {}).items():
+            if url.endswith(url_end) and responses:
+                fault = responses.pop(0)
+                if isinstance(fault, Exception):
+                    clock.now += np.max(timeout)
+                    raise fault
+                return fault
         if url.endswith("current_all.tar.gz"):
-            content = tar_bytes
-        else:
-            # When every shapefile row has an active record, a .cap fetch would
-            # mean a superseded message was being added back.
-            assert cap_xml is not None, url
-            content = cap_xml
-        return type("Response", (), {"content": content})()
+            return _response(_empty_tar_gz())
+        if url.endswith("/alerts/active"):
+            return _response(json.dumps({"@graph": active_alerts}).encode())
+        # When every shapefile row has an active record, a .cap fetch would
+        # mean a superseded message was being added back.
+        assert cap_xml is not None, url
+        return _response(cap_xml)
 
     monkeypatch.setattr(nws.requests, "get", fake_get)
     monkeypatch.setattr(nws.gp, "read_file", lambda path: shapefile_rows.copy())
-    monkeypatch.setattr(nws.nwswx, "WxAPI", FakeWxAPI)
 
     process_dir = tmp_path / "process"
     forecast_dir = tmp_path / "forecast"
@@ -409,3 +427,100 @@ def test_field_absent_from_every_active_alert(
     )
 
     assert [a["description"] for a in read_alerts(34.1, -84.5)] == [description]
+
+
+def _cut_tar_gz():
+    """A shapefile archive whose download stopped half way."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        member = tarfile.TarInfo("current_all.shp")
+        member.size = 100_000
+        tar.addfile(member, io.BytesIO(np.random.default_rng(0).bytes(member.size)))
+    return buffer.getvalue()[:50_000]
+
+
+def test_nws_download_faults_are_retried(tmp_path, monkeypatch):
+    """One cut-off, refused or stalled download must not cost a refresh of the
+    US alerts, and a .cap error page must not be read as an alert.
+    """
+    faults = {
+        "current_all.tar.gz": [_response(_cut_tar_gz()), _response(b"", 503)],
+        "/alerts/active": [requests.ReadTimeout("stalled"), _response(b'{"@gra')],
+        ".cap": [_response(CAP_WITHOUT_OPTIONAL_TEXT, 500)],
+    }
+
+    read_alerts = _ingest_and_read(
+        monkeypatch,
+        tmp_path,
+        _shapefile_rows([ORIGINAL_ID, RESENT_ID], [ZONE, OTHER_ZONE]),
+        [_active_alert(RESENT_ID, ORIGINAL_SENT, [])],
+        faults=faults,
+    )
+
+    assert not any(faults.values())
+    # The first alert has shapefile fields only, the second its full text
+    assert [a["title"] for a in read_alerts(34.1, -84.5)] == [
+        "Special Weather Statement"
+    ]
+    assert read_alerts(35.0, -84.0)[0]["regions"] == ["Cherokee", "Forsyth", "Cobb"]
+
+
+@pytest.mark.parametrize(
+    ("n_alerts", "faults", "error"),
+    [
+        pytest.param(
+            1,
+            {"current_all.tar.gz": [_response(_cut_tar_gz())] * 3},
+            "shapefile download",
+            id="shapefile-cut",
+        ),
+        pytest.param(
+            1,
+            {"/alerts/active": [_response(b"", 503)] * 3},
+            "active alerts download",
+            id="active-list-down",
+        ),
+        pytest.param(0, {}, "no alerts", id="shapefile-empty"),
+    ],
+)
+def test_failure_to_get_alerts_publishes_nothing(
+    n_alerts, faults, error, tmp_path, monkeypatch
+):
+    """An outage at NWS must fail the run. An empty map in place of the last good
+    one would tell everyone in the US that no alert is active.
+    """
+    shapefile_rows = _shapefile_rows([ORIGINAL_ID], [ZONE]).head(n_alerts)
+    with pytest.raises(RuntimeError, match=error):
+        _ingest_and_read(
+            monkeypatch,
+            tmp_path,
+            shapefile_rows,
+            [_active_alert(ORIGINAL_ID, ORIGINAL_SENT, [])],
+            faults=faults,
+        )
+
+    assert not (tmp_path / "forecast").exists()
+
+
+def test_stalled_cap_lookups_do_not_hold_up_the_run(tmp_path, monkeypatch, caplog):
+    """When api.weather.gov stops answering, waiting for every alert's .cap would
+    keep new warnings off the map for hours. The lookups stop after a fixed time
+    and the alerts are published with their shapefile fields.
+    """
+    n_alerts = 100
+    stalls = [requests.ReadTimeout("stalled") for _ in range(n_alerts)]
+
+    read_alerts = _ingest_and_read(
+        monkeypatch,
+        tmp_path,
+        _shapefile_rows([f"urn:oid:{i}" for i in range(n_alerts)], [ZONE] * n_alerts),
+        [_active_alert(ORIGINAL_ID, ORIGINAL_SENT, [])],
+        faults={".cap": stalls},
+    )
+
+    lookups = nws.NWS_CAP_BUDGET_SECONDS // nws.NWS_CAP_TIMEOUT_SECONDS
+    assert n_alerts - len(stalls) == lookups
+    assert f"only for {n_alerts - lookups} of {n_alerts} alerts" in caplog.text
+    assert [a["title"] for a in read_alerts(34.1, -84.5)] == [
+        "Special Weather Statement"
+    ]
