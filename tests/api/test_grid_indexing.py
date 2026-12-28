@@ -12,6 +12,7 @@ import xarray as xr
 
 from API.constants.aqi_const import AQ_LEAD_IN_HOURS
 from API.constants.model_const import ERA5
+from API.constants.shared_const import FIRST_FORECAST_LEAD_HOURS, HISTORY_PERIODS
 from API.request.grid_indexing import (
     HRDPS_ROTATED_GRID,
     RDAQA_VALUE_COLUMNS,
@@ -704,53 +705,101 @@ def test_all_nan_hrrr_rows_are_not_a_source(blank):
         assert result.hrrrhRunTime is None and result.h2RunTime is None
 
 
-def test_all_nan_nbm_cell_is_dropped_not_kept_with_a_nan_run_time():
-    """Other models' freshness checks catch the OSError a NaN run time raises.
-    Keeping the store as a source would only move the failure: building the
-    source metadata converts the run time with int() and the request still
-    returns HTTP 500. The store must be dropped and its run time cleared.
+# (store name, GridIndexingResult suffix, row the run time is read from)
+MODELS_WITH_A_FRESHNESS_CHECK = [
+    ("NBM", "nbm", 0),
+    ("GFS", "gfs", HISTORY_PERIODS["GFS"] - 1),
+    ("ECMWF", "ecmwf", HISTORY_PERIODS["ECMWF"] - 3),
+    ("GEFS", "gefs", 0),
+    ("HRDPS", "hrdps", 0),
+    ("GDPS", "gdps", 0),
+    ("GEPS", "geps", 0),
+    ("REPS", "reps", 0),
+    ("AIGFS", "aigfs", 0),
+    ("AIGEFS", "aigefs", 0),
+    ("ECMWF_AIFS", "aifs", 0),
+    ("RAQDPS", "raqdps", 0),
+    ("SILAM", "silam", HISTORY_PERIODS["SILAM"] - 1),
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "name", "run_row"),
+    MODELS_WITH_A_FRESHNESS_CHECK,
+    ids=[model for model, *_ in MODELS_WITH_A_FRESHNESS_CHECK],
+)
+def test_freshness_check_drops_missing_data_but_not_on_a_coding_error(
+    model, name, run_row
+):
+    """A blank cell reads as a NaN run time. It must drop only that model: one
+    kept with a NaN run time fails later, when the source metadata converts it,
+    and the request answers HTTP 500. A coding error in the
+    check must fail loudly instead: the checks used to catch TypeError and
+    AttributeError too, so a slip would have dropped a model for everyone with
+    only a debug log line. The error here is a request time with a time zone,
+    which can't be compared with the naive run times.
     """
     now = datetime.datetime(2026, 12, 21, 12)
-
-    async def zarr_read(model, _store, x, y):
-        return np.full((6, 12), np.nan) if model == "NBM" else False
-
+    # The AI model outside North America is AIFS, inside it AIGFS and AIGEFS
+    lat, lon = (52.52, 13.40) if model == "ECMWF_AIFS" else (45.42, -75.70)
+    rows = np.ones((HISTORY_PERIODS["GFS"] + 24, 60))
+    rows[:, 0] = now.replace(tzinfo=datetime.UTC).timestamp() + 3600 * (
+        np.arange(len(rows)) - run_row
+    )
+    blank = rows.copy()
+    blank[run_row] = np.nan
+    store = SimpleNamespace(shape=(60, len(rows), 1801, 3600))
     sources = ZarrSources(
-        subh=None,
-        hrrr_6h=None,
-        hrrr=None,
-        nbm=SimpleNamespace(shape=(12, 6, 1597, 2345)),
-        gfs=None,
-        ecmwf=None,
-        gefs=None,
-    )
-    result = asyncio.run(
-        calculate_grid_indexing(
-            lat=45.42,
-            lon=-75.70 % 360,
-            az_lon=-75.70,
-            utc_time=now,
-            now_time=now,
-            time_machine=False,
-            ex_hrrr=1,
-            ex_nbm=0,
-            ex_gfs=1,
-            ex_urma=1,
-            ex_ecmwf=1,
-            ex_gefs=1,
-            ex_rtma_ru=1,
-            ex_dwd_mosmix=1,
-            ex_aigfs=1,
-            ex_aigefs=1,
-            ex_aifs=1,
-            read_wmo_alerts=False,
-            base_day_utc=now,
-            num_hours=24,
-            zarr_sources=sources,
-            weather=SimpleNamespace(zarr_read=zarr_read),
-            logger=logging.getLogger(__name__),
-        )
+        **dict.fromkeys(("subh", "hrrr_6h", "hrrr", "nbm", "gfs", "ecmwf"), store),
+        **dict.fromkeys(("gefs", "hrdps", "gdps", "geps", "reps", "rtma_ru"), store),
+        **dict.fromkeys(("aigfs", "aigefs", "ecmwf_aifs", "raqdps", "silam"), store),
+        raqdps_lat_lon={"latitude": [[lat]], "longitude": [[lon]]},
     )
 
-    assert result.nbmRunTime is None
-    assert result.dataOut_nbm is False
+    def read(data, request_time):
+        async def zarr_read(read_model, _store, x, y):
+            return data.copy() if read_model == model else False
+
+        result = asyncio.run(
+            calculate_grid_indexing(
+                lat=lat,
+                lon=lon % 360,  # the API passes 0-360
+                az_lon=lon,
+                utc_time=request_time,
+                now_time=request_time,
+                time_machine=False,
+                ex_hrrr=0,
+                ex_nbm=0,
+                ex_gfs=0,
+                ex_ecmwf=0,
+                ex_gefs=0,
+                ex_rtma_ru=0,
+                ex_dwd_mosmix=1,
+                ex_aigfs=0,
+                ex_aigefs=0,
+                ex_aifs=0,
+                inc_aimodels=1,
+                read_wmo_alerts=False,
+                base_day_utc=now,
+                num_hours=24,
+                zarr_sources=sources,
+                weather=SimpleNamespace(
+                    zarr_read=zarr_read, zarr_read_max_square=zarr_read
+                ),
+                logger=logging.getLogger(__name__),
+            )
+        )
+        return (
+            getattr(result, f"dataOut_{name}"),
+            getattr(result, f"{name}RunTime", None),
+        )
+
+    kept, run_time = read(rows, now)
+    np.testing.assert_array_equal(kept, rows)
+    lead_hours = FIRST_FORECAST_LEAD_HOURS.get(model, 0) if run_row == 0 else 0
+    assert run_time == rows[run_row, 0] - lead_hours * 3600
+
+    assert read(blank, now) == (False, None)
+
+    with pytest.raises(TypeError):
+        read(rows, now.replace(tzinfo=datetime.UTC))
