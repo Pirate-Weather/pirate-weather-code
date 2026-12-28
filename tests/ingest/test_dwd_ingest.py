@@ -1,12 +1,20 @@
 """DWD MOSMIX ingest gap-filling tests."""
 
+import pickle
+import zipfile
+
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 
-from API.ingest_utils import interpolate_temporal_gaps_efficiently
+from API.ingest_utils import (
+    interpolate_temporal_gaps_efficiently,
+    open_remote,
+    read_published_run_time,
+)
+from ingest import DWD_Mosmix_Local_Ingest as dwd_ingest
 from ingest.DWD_Mosmix_Local_Ingest import fill_station_gaps
 
 
@@ -169,3 +177,81 @@ def test_gridded_gap_fill_leaves_long_gaps_missing(times):
         _filled([nan, 5.0, 5.0, 5.0, nan, nan, nan, nan, nan]),
         [5.0, 5.0, 5.0, 5.0, nan, nan, nan, nan, nan],
     )
+
+
+def _write_mosmix_kmz(path, points):
+    """A MOSMIX-S KMZ of three hours, with one station per ``points`` entry."""
+    elements = ("TTT", "Td", "PPPP", "FF", "DD", "FX1", "RR1c", "N", "VV", "ww")
+    forecast = "".join(
+        f'<dwd:Forecast dwd:elementName="{name}"><dwd:value>280 280 280</dwd:value>'
+        "</dwd:Forecast>"
+        for name in (*elements, "Rad1h")
+    )
+    steps = "".join(
+        f"<dwd:TimeStep>2026-12-28T0{hour}:00:00.000Z</dwd:TimeStep>"
+        for hour in (1, 2, 3)
+    )
+    stations = "".join(
+        f"<kml:Placemark><kml:name>{number:05d}</kml:name>"
+        f"<kml:description>STATION {number}</kml:description>"
+        f"<kml:ExtendedData>{forecast}</kml:ExtendedData>{point}</kml:Placemark>"
+        for number, point in enumerate(points)
+    )
+    with zipfile.ZipFile(path, "w") as kmz:
+        kmz.writestr(
+            "MOSMIX_S.kml",
+            '<kml:kml xmlns:kml="http://www.opengis.net/kml/2.2" xmlns:dwd='
+            '"https://opendata.dwd.de/weather/lib/pointforecast_dwd_extension_V1_0.xsd">'
+            "<kml:Document><kml:ExtendedData><dwd:ProductDefinition>"
+            "<dwd:IssueTime>2026-12-28T00:00:00.000Z</dwd:IssueTime>"
+            f"<dwd:ForecastTimeSteps>{steps}</dwd:ForecastTimeSteps>"
+            f"</dwd:ProductDefinition></kml:ExtendedData>{stations}"
+            "</kml:Document></kml:kml>",
+        )
+
+
+def test_stations_without_coordinates_do_not_stop_the_ingest(tmp_path, monkeypatch):
+    """One station without usable coordinates failed the whole MOSMIX run, so every
+    other station went stale with it. It must be left out and the rest published. A
+    file that lost many of its stations must still fail, with nothing published.
+    """
+    no_position = [
+        "",
+        "<kml:Point></kml:Point>",
+        "<kml:Point><kml:coordinates>10.0</kml:coordinates></kml:Point>",
+        "<kml:Point><kml:coordinates>-,-,-</kml:coordinates></kml:Point>",
+    ]
+    points = no_position + [
+        f"<kml:Point><kml:coordinates>{lon}.0,50.0,100.0</kml:coordinates></kml:Point>"
+        for lon in range(46)
+    ]
+    process_dir = tmp_path / "process"
+    process_dir.mkdir()
+    monkeypatch.setattr(dwd_ingest, "forecast_process_dir", str(process_dir))
+    monkeypatch.setattr(
+        dwd_ingest, "forecast_process_path", str(process_dir / "DWD_Process")
+    )
+    monkeypatch.setattr(dwd_ingest, "tmp_dir", str(process_dir / "Downloads"))
+    monkeypatch.setattr(dwd_ingest, "save_type", "Download")
+
+    def run_ingest(prod, points):
+        monkeypatch.setattr(dwd_ingest, "forecast_path", str(prod))
+        monkeypatch.setattr(
+            dwd_ingest,
+            "download_mosmix_file",
+            lambda url, path: _write_mosmix_kmz(path, points),
+        )
+        dwd_ingest.main()
+
+    run_ingest(tmp_path / "Prod", points)
+    published = tmp_path / "Prod" / dwd_ingest.ingest_version
+    remote = open_remote(str(published), "Download")
+    run_time = read_published_run_time(remote, "DWD_MOSMIX.time.pickle")
+    assert run_time == pd.Timestamp("2026-12-28", tz="UTC")
+    station_map = pickle.loads((published / "DWD_MOSMIX_stations.pickle").read_bytes())
+    mapped = {station["id"] for cell in station_map.values() for station in cell}
+    assert mapped == {f"{number:05d}" for number in range(4, 50)}
+
+    with pytest.raises(ValueError, match="Only 10 of 14 stations"):
+        run_ingest(tmp_path / "Broken", points[:14])
+    assert not list((tmp_path / "Broken").rglob("*.pickle"))
