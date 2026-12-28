@@ -366,3 +366,46 @@ def test_nws_alert_without_a_usable_time_is_logged(tmp_path, monkeypatch, caplog
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1
     assert ORIGINAL_ID in warnings[0]
+
+
+OPTIONAL_FIELDS = set(_active_alert(ORIGINAL_ID, ORIGINAL_SENT, [])) - {"id"}
+
+
+@pytest.mark.parametrize(
+    ("absent", "description"),
+    [
+        *(
+            pytest.param(
+                {field},
+                "Special Weather Statement issued October 22"
+                if field == "description"
+                else "Relative humidities of 28 percent or less are expected.",
+                id=field,
+            )
+            for field in sorted(OPTIONAL_FIELDS)
+        ),
+        pytest.param(OPTIONAL_FIELDS, "Special Weather Statement", id="all-but-id"),
+        # An empty list: the alerts are known from the shapefile and their .cap
+        pytest.param(None, "Wind Advisory", id="no-active-records"),
+    ],
+)
+def test_field_absent_from_every_active_alert(
+    absent, description, tmp_path, monkeypatch
+):
+    """A field that no active alert has must not stop the job: it ended with a
+    KeyError, and no US alert was refreshed until some alert had the field again.
+    """
+    active_alerts = []
+    if absent is not None:
+        record = _active_alert(ORIGINAL_ID, ORIGINAL_SENT, [])
+        active_alerts = [{k: v for k, v in record.items() if k not in absent}]
+
+    read_alerts = _ingest_and_read(
+        monkeypatch,
+        tmp_path,
+        _shapefile_rows([ORIGINAL_ID], [ZONE]),
+        active_alerts,
+        CAP_WITHOUT_OPTIONAL_TEXT if absent is None else None,
+    )
+
+    assert [a["description"] for a in read_alerts(34.1, -84.5)] == [description]

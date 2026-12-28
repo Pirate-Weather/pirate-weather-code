@@ -61,6 +61,20 @@ NWS_USERAGENT_ID = "api@alexanderrey.ca"
 # bounds the pagination loop if NWS starts paging it (or keeps returning "next").
 NWS_ALERTS_MAX_PAGES = 20
 NWS_ALERTS_PAGE_TIMEOUT_S = 60
+# The fields read from each active alert
+NWS_ACTIVE_ALERT_COLUMNS = [
+    "id",
+    "messageType",
+    "references",
+    "event",
+    "headline",
+    "description",
+    "areaDesc",
+    "severity",
+    "sent",
+    "effective",
+    "expires",
+]
 # What the API shows for an NWS alert, apart from its onset time. Messages that
 # agree on all of these look identical to a user (see the collapse step below).
 NWS_ALERT_DISPLAY_KEY = ["event", "description", "areaDesc", "EXPIRATION", "severity"]
@@ -172,7 +186,12 @@ def main() -> None:
     logger.info(
         "NWS active alerts: %d records from %d page(s)", len(nws_alerts), n_pages
     )
-    nws_alert_df = pd.DataFrame.from_records(nws_alerts)
+    # Naming the columns creates the ones no record has: an optional field that
+    # every active alert leaves out, or all of them if the list is empty (every
+    # alert then takes its text from the .cap lookup or the shapefile below).
+    nws_alert_df = pd.DataFrame(
+        nws_alerts, columns=NWS_ACTIVE_ALERT_COLUMNS, dtype=object
+    )
 
     nws_alert_df["CAP_ID"] = nws_alert_df["id"]
     nws_alert_df = nws_alert_df.drop_duplicates(subset="CAP_ID")
@@ -316,7 +335,7 @@ def main() -> None:
     # Convert to geodataframe. Only the geometry goes into the join: its rows point
     # back at the alerts, so no alert field is repeated per cell.
     nws_alert_merged_gdf = gp.GeoDataFrame(
-        nws_alert_merged[["geometry_x"]], geometry="geometry_x"
+        nws_alert_merged[["geometry"]], geometry="geometry"
     )
 
     # %% Create grid of points
