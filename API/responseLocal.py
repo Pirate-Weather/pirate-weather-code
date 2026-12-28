@@ -1586,9 +1586,11 @@ async def PW_Forecast(
         returnOBJ["flags"]["version"] = API_VERSION
         if version >= 2:
             returnOBJ["flags"]["sourceIDX"] = sourceIDX
+            # Microseconds, whole duration (timedelta.microseconds is only the part
+            # below one second)
             returnOBJ["flags"]["processTime"] = (
                 datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - T_Start
-            ).microseconds
+            ) // datetime.timedelta(microseconds=1)
             returnOBJ["flags"]["ingestVersion"] = ingest_version
             # Return the approx location names, if they are found
             returnOBJ["flags"]["nearestCity"] = loc_name.get("city") or None
