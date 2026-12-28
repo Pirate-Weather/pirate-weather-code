@@ -715,6 +715,7 @@ MODELS_WITH_A_FRESHNESS_CHECK = [
     ("GDPS", "gdps", 0),
     ("GEPS", "geps", 0),
     ("REPS", "reps", 0),
+    ("RTMA_RU", "rtma_ru", 0),
     ("AIGFS", "aigfs", 0),
     ("AIGEFS", "aigefs", 0),
     ("ECMWF_AIFS", "aifs", 0),
@@ -731,9 +732,9 @@ MODELS_WITH_A_FRESHNESS_CHECK = [
 def test_freshness_check_drops_missing_data_but_not_on_a_coding_error(
     model, name, run_row
 ):
-    """A blank cell reads as a NaN run time. It must drop only that model: one
-    kept with a NaN run time fails later, when the source metadata converts it,
-    and the request answers HTTP 500. A coding error in the
+    """A blank cell reads as a NaN run time. It must drop only that model: a
+    blank RTMA-RU cell answered HTTP 500, and a model kept with a NaN run time
+    fails later, when the source metadata converts it. A coding error in the
     check must fail loudly instead: the checks used to catch TypeError and
     AttributeError too, so a slip would have dropped a model for everyone with
     only a debug log line. The error here is a request time with a time zone,
@@ -796,8 +797,9 @@ def test_freshness_check_drops_missing_data_but_not_on_a_coding_error(
 
     kept, run_time = read(rows, now)
     np.testing.assert_array_equal(kept, rows)
-    lead_hours = FIRST_FORECAST_LEAD_HOURS.get(model, 0) if run_row == 0 else 0
-    assert run_time == rows[run_row, 0] - lead_hours * 3600
+    if model != "RTMA_RU":  # an analysis: its time stays in the data
+        lead_hours = FIRST_FORECAST_LEAD_HOURS.get(model, 0) if run_row == 0 else 0
+        assert run_time == rows[run_row, 0] - lead_hours * 3600
 
     assert read(blank, now) == (False, None)
 

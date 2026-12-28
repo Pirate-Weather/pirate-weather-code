@@ -1873,7 +1873,9 @@ async def calculate_grid_indexing(
             rtma_ru_time = dataOut_rtma_ru[0, 0]
             # Freshness check for RTMA-RU
             # RTMA-RU is an analytical model with no forecast so exclude if one hour stale
-            if (
+            if not _run_time_usable(rtma_ru_time):
+                dataOut_rtma_ru = False
+            elif (
                 utc_time
                 - datetime.datetime.fromtimestamp(
                     rtma_ru_time.astype(int), datetime.UTC
