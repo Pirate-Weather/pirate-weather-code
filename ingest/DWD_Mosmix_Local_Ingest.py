@@ -83,6 +83,24 @@ KJ_PER_M2_PER_HOUR_TO_W_PER_M2 = 3.6
 STATION_MAX_GAP_HOURS = 6
 # Longest run of missing time steps filled per grid cell after gridding
 GRID_MAX_GAP_HOURS = 3
+# MOSMIX-S parameters the published variables are made from
+MOSMIX_PARAMETERS = (
+    "TTT",
+    "Td",
+    "PPPP",
+    "FF",
+    "DD",
+    "FX1",
+    "RR1c",
+    "N",
+    "VV",
+    "ww",
+    "Rad1h",
+)
+# On 2026-12-28, 5,617 of the 5,648 stations were usable; the other 31 had no
+# forecast values at all. A file that loses many more is itself broken, and is not
+# published.
+MIN_USABLE_STATION_SHARE = 0.9
 # Precipitation type (WW codes) is categorical, so its gaps take the nearest value
 nearest_neighbor_vars = ["PTYPE_surface"]
 
@@ -178,6 +196,10 @@ def parse_mosmix_kml(kml_filepath: str):
         tuple: A tuple containing:
             - pd.DataFrame: The extracted forecast data.
             - dict: A dictionary of global metadata (e.g., IssueTime).
+
+    Raises:
+        ValueError: If the file has no KML or time steps, or if fewer than
+            ``MIN_USABLE_STATION_SHARE`` of its stations are usable.
     """
     # Handle KMZ (zipped KML) files or direct KML files
     if kml_filepath.lower().endswith(".kmz"):
@@ -234,7 +256,8 @@ def parse_mosmix_kml(kml_filepath: str):
     logger.info("Found %d global forecast time steps.", len(global_forecast_times))
 
     # Iterate through Placemarks to extract station-specific data
-    for placemark in root.findall(f".//{KML_NAMESPACE}Placemark"):
+    placemarks = root.findall(f".//{KML_NAMESPACE}Placemark")
+    for placemark in placemarks:
         # Extract station ID and name
         station_id = (
             placemark.find(f"{KML_NAMESPACE}name").text.strip()
@@ -251,20 +274,23 @@ def parse_mosmix_kml(kml_filepath: str):
         coordinates_elem = placemark.find(
             f"{KML_NAMESPACE}Point/{KML_NAMESPACE}coordinates"
         )
-        lon, lat, alt = None, None, None
+        lon, lat, alt = np.nan, np.nan, np.nan
         if coordinates_elem is not None and coordinates_elem.text:
             coords = coordinates_elem.text.strip().split(",")
             try:
                 lon = float(coords[0])
                 lat = float(coords[1])
                 alt = float(coords[2]) if len(coords) > 2 else 0.0
-            except ValueError:
-                logger.warning(
-                    "Could not parse coordinates for station ID %s: %s. Setting to NaN.",
-                    station_id,
-                    coordinates_elem.text,
-                )
-                lon, lat, alt = np.nan, np.nan, np.nan
+            except (ValueError, IndexError):
+                pass  # Whatever could not be read stays NaN
+        # A station without a position can't be placed on the grid
+        if not np.isfinite([lon, lat]).all():
+            logger.warning(
+                "No usable coordinates for station ID %s: %r. Skipping.",
+                station_id,
+                None if coordinates_elem is None else coordinates_elem.text,
+            )
+            continue
 
         extended_data_pm = placemark.find(f"{KML_NAMESPACE}ExtendedData")
         if extended_data_pm is None:
@@ -299,6 +325,18 @@ def parse_mosmix_kml(kml_filepath: str):
                         station_id,
                     )
 
+        # The nearest station wins a grid cell whatever its values, so one without
+        # a forecast would blank the cells a neighbour could fill
+        if not any(
+            np.isfinite(station_forecast_data[name]).any()
+            for name in MOSMIX_PARAMETERS
+            if name in station_forecast_data
+        ):
+            logger.warning(
+                "No forecast values for station ID %s. Skipping.", station_id
+            )
+            continue
+
         # One row per forecast time. A parameter this station lacks is NaN in the
         # combined frame.
         station_frames.append(
@@ -313,6 +351,12 @@ def parse_mosmix_kml(kml_filepath: str):
                     **station_forecast_data,
                 }
             )
+        )
+
+    if len(station_frames) < MIN_USABLE_STATION_SHARE * len(placemarks):
+        raise ValueError(
+            f"Only {len(station_frames)} of {len(placemarks)} stations in "
+            f"{kml_filepath} are usable"
         )
 
     df = (
