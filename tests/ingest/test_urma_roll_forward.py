@@ -103,13 +103,16 @@ def store_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
-def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run_urma):
+def test_urma_runs_publish_the_full_merge_whichever_path_they_take(
+    tmp_path, run_urma, monkeypatch, caplog
+):
     """URMA builds most stores from the one it published before. Whatever a run
     does (roll forward, the daily rebuild, or a fallback because the previous
     store is too old, damaged or incomplete), the published store must be
     exactly the full merge of the hourly stores, or readers would get values that
     depend on the history of runs. A roll that quietly fell back would publish
-    the right store too, so each run must also take the path it is expected to.
+    the right store too, so each run must also take the path it is expected to,
+    and a coding mistake in the roll must fail the run instead of falling back.
     """
     full = "Full merge of the hourly stores: "
     # (newest analysis hour, damage to the previous store, expected log, roll fails)
@@ -143,6 +146,16 @@ def test_urma_runs_publish_the_full_merge_whichever_path_they_take(tmp_path, run
         assert store_digest(previous_store) == full_merge_digest(
             tmp_path, newest_hour
         ), newest_hour
+
+    def mistaken_merge(*args):
+        raise KeyError("not a problem with the previous store")
+
+    monkeypatch.setattr(urma, "merge_hourly_stores", mistaken_merge)
+    with pytest.raises(KeyError):
+        run_urma("2026-12-25 16:00")
+    # The mistake was met while rolling forward, not in the full merge
+    assert "reusing 11 hours" in caplog.text
+    assert "Rolling forward failed" not in caplog.text
 
 
 def tamper(store: Path, change) -> None:

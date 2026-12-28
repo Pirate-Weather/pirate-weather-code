@@ -100,18 +100,18 @@ URMA_MERGE_WORKERS = 4
 URMA_MAX_ROLL_HOURS = 6
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_DAY = 86400
-# What reading the previous published store can raise: a missing or malformed
-# pointer or attribute, a failed transfer, or a shard that does not decode. Each
-# means "merge every hourly store", never a failed run.
-PREVIOUS_STORE_ERRORS = (
+# What rolling the previous store forward can raise when its data is at fault: a
+# failed transfer, a missing shard, or one that does not decode. Each means "merge
+# every hourly store", never a failed run. A KeyError or TypeError there would be
+# a mistake in this code, so it is left to fail the run.
+ROLL_FORWARD_ERRORS = (
     OSError,
     obstore.exceptions.BaseError,
     RuntimeError,
     ValueError,
-    KeyError,
-    TypeError,
-    IndexError,
 )
+# Reading its pointer and attributes can also meet JSON of an unexpected shape.
+PREVIOUS_STORE_ERRORS = (*ROLL_FORWARD_ERRORS, KeyError, TypeError, IndexError)
 
 # Variables in the published store (cfgrib short names). The API reader puts the
 # valid times (the store's time attribute) in column 0, so zarr_vars[i] is
@@ -624,7 +624,7 @@ def main() -> None:
                 zarr_store_workers,
             )
             os.rename(rolled_store_path, final_store_path)
-        except PREVIOUS_STORE_ERRORS:
+        except ROLL_FORWARD_ERRORS:
             # A previous store that cannot be read back (a damaged or missing
             # shard) must not fail every run until the daily rebuild.
             logger.exception("Rolling forward failed; merging every hourly store")
