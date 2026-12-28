@@ -59,8 +59,9 @@ for a local stack.
 | 8. Publish | Upload a new version, move the pointer, delete old versions | `publish_ingest_run` |
 
 So the data is written to local disk two to four times: NetCDF, process zarr, stack, final
-store. Each copy exists because doing the steps in one dask graph used too much memory.
-Fewer copies are worth looking for, but measure peak memory.
+store. NBM, GFS and GDPS skip the stack copy: `stack_process_tiles` reads the process zarr
+straight into step 7. Each copy exists because doing the steps in one dask graph used too
+much memory. Fewer copies are worth looking for, but measure peak memory.
 
 **History models** (GFS, ECMWF, SILAM, URMA, RTMA, RDAQA) also keep recent hours. Most
 archive each earlier run as its own store, then download and merge all of them on every

@@ -36,12 +36,12 @@ from API.ingest_utils import (
     configure_herbie_request_timeouts,
     configure_zarr_writes,
     interp_time_take_blend,
-    mask_invalid_data,
     open_remote,
     pad_to_chunk_size,
     positive_int_env,
     publish_ingest_run,
     read_published_run_time,
+    stack_process_tiles,
     validate_stacked_time_alignment,
     write_final_zarr,
 )
@@ -574,7 +574,7 @@ def main() -> None:
     )
 
     # %% Stack the variables into the (variable, time, y, x) layout the API reads
-    daskVarArrayList = []
+    forecast_var_arrays = []
     for dask_var in zarr_vars:
         forecast_var_zarr_path = forecast_var_zarr_dir + "/" + dask_var + ".zarr"
         if not os.path.exists(forecast_var_zarr_path):
@@ -583,30 +583,13 @@ def main() -> None:
                 f"{forecast_var_zarr_path}. This usually means another ingest "
                 "run cleared the shared processing directory while this run was active."
             )
-        daskForecastArray = da.from_zarr(forecast_var_zarr_path, inline_array=True)
-        daskVarArrayList.append(
-            daskForecastArray.rechunk(
-                (len(stacked_timesUnix), process_chunk, process_chunk)
-            ).astype("float32")
-        )
-
-    daskVarArrayListMergeNaN = mask_invalid_data(da.stack(daskVarArrayList, axis=0))
-
-    # Write the stacked array to disk before interpolating; doing both in one
-    # graph overflows memory
-    stage_start = time.perf_counter()
-    daskVarArrayListMergeNaN.to_zarr(
-        forecast_process_path + "_stack.zarr", overwrite=True, compute=True
-    )
-    _timing_log(
-        f"NBM_FORECAST stage=stack_to_zarr elapsed={time.perf_counter() - stage_start:.2f}s"
-    )
-    daskVarArrayStackDisk = da.from_zarr(forecast_process_path + "_stack.zarr")
+        forecast_var_arrays.append([zarr.open_array(forecast_var_zarr_path, mode="r")])
+    daskVarArrayStack = stack_process_tiles(forecast_var_arrays, process_chunk)
 
     # %% Interpolate to hourly and write the final store
     stage_start = time.perf_counter()
     daskVarArrayStackDiskInterp = interp_time_take_blend(
-        daskVarArrayStackDisk,
+        daskVarArrayStack,
         stacked_timesUnix=stacked_timesUnix,
         hourly_timesUnix=hourly_timesUnix,
         dtype="float32",
