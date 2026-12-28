@@ -156,8 +156,7 @@ Unproven ideas, roughly in order of likely value. Measure before building any of
 
 ## Already settled
 
-- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS and ECMWF. NBM gains
-  more, but was pinned to one core when that was measured.
+- **More CPU:** going from 2 to 4 cores saved 0–15% on MOSMIX, GFS, NBM and ECMWF.
 - **Processing tiles must divide final shards** (`CHUNK_SIZES` into `FINAL_SHARD_SIZES`).
   Otherwise tiles stay in memory waiting for their neighbours. A test pins this.
 - **Don't default threads to the node's core count.** Peak memory grows with threads.
