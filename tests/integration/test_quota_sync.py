@@ -87,6 +87,7 @@ def full(*syncs):
 
 @needs_servers
 def test_two_stacks_converge_and_repeated_cycles_dont_double_count(servers):
+    """Both regions must enforce the combined count, and syncing again must not add it twice."""
     (a, b, _), hub = servers
     sa = QuotaSync(hub(), [Store(a, "rbx/pod-a")])
     sb = QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -106,6 +107,7 @@ def test_two_stacks_converge_and_repeated_cycles_dont_double_count(servers):
 
 @needs_servers
 def test_kong_increments_during_a_sync_are_kept(servers):
+    """Requests that Kong counts while a sync runs must not be lost."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -126,6 +128,7 @@ def test_kong_increments_during_a_sync_are_kept(servers):
 
 @needs_servers
 def test_a_crash_between_push_and_apply_does_not_double_count(servers):
+    """A sync killed halfway must not charge customers twice after the restart."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -145,6 +148,7 @@ def test_a_crash_between_push_and_apply_does_not_double_count(servers):
 
 @needs_servers
 def test_a_wiped_store_rejoins_as_a_new_member_with_the_global_count(servers):
+    """A replaced pod starts empty: customers must not get a fresh allowance."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -163,6 +167,7 @@ def test_a_wiped_store_rejoins_as_a_new_member_with_the_global_count(servers):
 
 @needs_servers
 def test_counters_the_sync_creates_or_finds_without_ttl_get_one(servers):
+    """A counter without an expiry would stay in the store for ever."""
     (a, b, _), hub = servers
     sa, sb = (
         QuotaSync(hub(), [Store(a, "rbx/pod-a")]),
@@ -212,6 +217,7 @@ def test_a_month_counter_outlives_a_31_day_month(servers):
 
 @needs_servers
 def test_a_dry_run_store_is_never_written(servers):
+    """A dry run must not change what customers are charged."""
     (a, b, c), hub = servers
     sa = QuotaSync(
         hub(), [Store(a, "rbx/pod-a"), Store(c, "aws", dry_run=True, locked=True)]
@@ -226,6 +232,7 @@ def test_a_dry_run_store_is_never_written(servers):
 
 @needs_servers
 def test_second_and_minute_counters_stay_local(servers):
+    """Short periods end before a sync could share them, so they must not reach the hub."""
     (a, b, _), hub = servers
     sa, sb = (
         QuotaSync(hub(), [Store(a, "rbx/pod-a")]),
@@ -241,6 +248,7 @@ def test_second_and_minute_counters_stay_local(servers):
 
 @needs_servers
 def test_only_one_pod_writes_a_shared_store(servers):
+    """Two pods adding the same difference to one store would count it twice."""
     (a, b, c), hub = servers
     first = QuotaSync(hub(), [Store(a, "rbx/pod-a"), Store(c, "aws", locked=True)])
     second = QuotaSync(hub(), [Store(b, "rbx/pod-b"), Store(c, "aws", locked=True)])
