@@ -1222,9 +1222,11 @@ CLEANUP_RETRY_SECONDS = 5
 def delete_old_versions(remote, model: str) -> None:
     """Delete the published versions of ``model`` older than the previous one.
 
-    This is cleanup after the new version is live, so it never fails the run: a
-    version that can't be deleted (object storage slow to answer bulk deletes)
-    is logged and left for the next publish, which lists it again. Keys go in
+    This is cleanup after the new version is live, so a storage failure never fails
+    the run. The first version that can't be deleted (object storage slow to answer
+    bulk deletes) is logged and ends the cleanup: obstore retries a call for up to
+    3 minutes, so going on to the next versions could hold back the run time for
+    longer than the job may take. The next publish lists what is left again. Keys go in
     small batches, each tried a few times, and a version's root ``zarr.json`` is
     deleted last, in its own call once every other key is gone: versions are found
     by that file, and a bulk delete can remove some keys of a batch and still fail,
@@ -1232,6 +1234,9 @@ def delete_old_versions(remote, model: str) -> None:
     """
     import obstore
 
+    # obstore raises Python's FileNotFoundError for a missing key and its own
+    # errors, which are not OSErrors, for the rest, for a bucket and a disk alike
+    storage_errors = (OSError, obstore.exceptions.BaseError)
     try:
         versions = sorted(
             prefix.rstrip("/")
@@ -1242,7 +1247,7 @@ def delete_old_versions(remote, model: str) -> None:
             if prefix.rstrip("/").endswith(".zarr")
             and remote_object_exists(remote, f"{prefix.rstrip('/')}/zarr.json")
         )
-    except Exception:
+    except storage_errors:
         logger.warning(
             "Could not list old versions of %s; the next publish will clean up",
             model,
@@ -1267,18 +1272,18 @@ def delete_old_versions(remote, model: str) -> None:
                     try:
                         obstore.delete(remote, keys)
                         break
-                    except Exception:
+                    except storage_errors:
                         if attempt == CLEANUP_ATTEMPTS:
                             raise
                         time.sleep(CLEANUP_RETRY_SECONDS * attempt)
-        except Exception:
+        except storage_errors:
             logger.warning(
                 "Could not delete old published version %s; the next publish "
-                "will retry",
+                "will retry it and any later ones",
                 old_version,
                 exc_info=True,
             )
-            continue
+            return
         logger.info("Deleted old published version %s", old_version)
 
 
