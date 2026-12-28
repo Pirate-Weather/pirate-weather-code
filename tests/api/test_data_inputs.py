@@ -5,7 +5,17 @@ import numpy as np
 import pytest
 
 from API.constants.api_const import PRECIP_IDX
-from API.constants.model_const import ECMWF, ERA5, GDPS, GEPS, GFS, HRDPS, REPS, URMA
+from API.constants.model_const import (
+    ECMWF,
+    ERA5,
+    GDPS,
+    GEPS,
+    GFS,
+    HRDPS,
+    REPS,
+    RTMA,
+    URMA,
+)
 from API.data_inputs import prepare_data_inputs
 
 # Importing responseLocal only touches the network when STAGE is TESTING/TM_TESTING.
@@ -311,6 +321,7 @@ def test_thunderstorm_indices_use_regional_source_priority(lat, lon, expected_so
     ("argument", "model_idx"),
     [
         pytest.param("dataOut_urma", URMA, id="urma"),
+        pytest.param("dataOut_rtma", RTMA, id="rtma"),
         pytest.param("dataOut_hrdps", HRDPS, id="hrdps"),
         pytest.param("dataOut_gdps", GDPS, id="gdps"),
     ],

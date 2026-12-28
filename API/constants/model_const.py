@@ -206,6 +206,21 @@ URMA = {
     "wind_v": 9,
 }
 
+# Hourly RTMA (ingest/RTMA_Local_Ingest.py): URMA's columns, then the precipitation
+# analysis (mm over the hour ending at the row's time; NaN outside its smaller grid)
+RTMA = {
+    "vis": 1,
+    "gust": 2,
+    "pressure": 3,
+    "temp": 4,
+    "dew": 5,
+    "humidity": 6,
+    "cloud": 7,
+    "wind_u": 8,
+    "wind_v": 9,
+    "accum": 10,
+}
+
 ERA5 = {
     "instantaneous_10m_wind_gust": 1,
     "mean_sea_level_pressure": 2,

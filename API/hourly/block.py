@@ -474,7 +474,8 @@ def _calculate_derived_metrics(
         hourlyDayIndex: Hourly day index.
         baseTimeOffset: First hour row returned; precipitation before it is zeroed.
         timeMachine: Whether this is a time machine request.
-        urma_hour_mask: Hours where URMA supplied the temperature, humidity or wind.
+        urma_hour_mask: Hours where URMA (or the hourly RTMA filling it) supplied the
+            temperature, humidity or wind.
         currentHourOffset: Hour row of the requested time, where the day-zero
             (currentDay*) totals stop; defaults to baseTimeOffset. A future day
             starts its rows at midnight but totals up to the requested hour.

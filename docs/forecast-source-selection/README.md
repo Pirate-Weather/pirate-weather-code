@@ -131,6 +131,60 @@ ERA5 is read only for Time Machine requests (and requests more than ten days
 old). There it leads GFS, and GFS's history fills the hours ERA5 does not have
 yet, so ERA5's place in these orders does not affect forecasts.
 
+Time Machine requests on the URMA grid (the contiguous US and nearby Canada and
+Mexico) put analyses ahead of these orders for recent hours, per hour and per field:
+
+- Temperature, dew point, humidity, wind, gust, cloud cover, visibility and station
+  pressure come from URMA (last 10 days, about 7 hours behind), then the hourly RTMA
+  (last 48 hours, 1 to 2 hours behind), then the usual order. Feels-like is computed
+  from them.
+- Precipitation amounts come from the hourly RTMA for the 48 hours it covers, then the
+  usual order where it has none (its precipitation grid stops near 52 N). RTMA has no
+  precipitation type; see below. The probability is unchanged.
+
+`exclude=urma` and `exclude=rtma` switch each off; `exclude=rtma_ru` is the separate
+15-minute RTMA-RU. Forecast requests read neither URMA nor the hourly RTMA.
+
+#### Precipitation type of RTMA hours
+
+RTMA analyses how much fell, not what. An hour with RTMA precipitation is typed in this
+order (`prepare_data_inputs` in `API/data_inputs.py`):
+
+1. **Too warm for anything frozen:** rain, whatever GFS says. Too warm is an analysed 2 m
+   wet bulb of 1 C or more (`WET_BULB_RAIN_SNOW_THRESHOLD_C`), from URMA's or RTMA's
+   temperature and dew point.
+2. **Otherwise GFS's type**, if it has one: rain, snow, sleet or freezing rain.
+3. **Otherwise snow.** GFS is dry there, missing, or excluded, and it is cold enough.
+
+Without an analysed temperature or dew point, step 1 is skipped, and an hour GFS has no
+type for is rain or snow by the wet bulb of whichever source gave its temperature and dew
+point (`API/hourly/block.py`). As for every source, rain at or below -1 C is then reported
+as freezing rain.
+
+GFS is used because it keeps past hours for all of RTMA's window; NBM and GEFS do not.
+Checked against 26,790 reports of rain, snow or ice from weather stations on 28 days from
+November 2025 to April 2026, every second hour:
+
+| Type from | All | Rain | Snow | Freezing rain | Sleet |
+|---|---|---|---|---|---|
+| **This rule** | 94.8% | 95.1% | 95.9% | 43% | 13% |
+| GFS, wet bulb only where GFS has no type | 93.3% | 92.5% | 96.1% | 43% | 13% |
+| Wet bulb only | 93.4% | 91.5% | 99.2% | 0% | 0% |
+| This rule with NBM's type instead of GFS's | 90.6% | 96.3% | 83.1% | 34% | 0% |
+
+- **Freezing rain is the weak spot,** because it depends on warm air aloft. More than half of
+  it is missed, and when the rule says freezing rain it is right about a third of the time
+  (113 of 352; most of the rest was rain or snow). There were 263 reports of it, and only 23
+  of sleet, so treat those columns as a rough guide.
+- **How it was scored:** GFS's type is from its 1 to 6 hour forecast, as in the store, and the
+  wet bulb from RTMA at the station's own grid cell, where the analysis is at its best. The
+  121 reports of mixed types count as right if the type is one of them; the columns by type
+  leave them out.
+- GFS has no precipitation in about a quarter of the hours RTMA does, so step 3 and the
+  wet bulb matter.
+- GEFS scored 95.3% against GFS's 94.8% on a smaller sample (00, 06, 12 and 18 UTC), but
+  the stores keep none of its past hours.
+
 When `include=aimodels` is enabled, the CMC sources are excluded and the order
 changes so the AI-backed schemas come first. Canada uses the North America
 order in this mode.

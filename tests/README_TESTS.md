@@ -8,7 +8,7 @@ wrong if the test is removed. The standard for adding tests is section 27 of
 
 | Folder | Tests | Network | Runs by default | Runs in CI |
 |---|---|---|---|---|
-| `tests/api` | 164 | no | yes | yes (`Tests` workflow, API requirements) |
+| `tests/api` | 188 | no | yes | yes (`Tests` workflow, API requirements) |
 | `tests/ingest` | 53 | no | yes | yes (`Ingest Test` workflow, ingest requirements) |
 | `tests/live` | 25 | **yes** | no, opt-in with `PW_RUN_LIVE_TESTS=1` | no; manual `Live tests` workflow only |
 | `tests/integration` | 9 | local services | no, opt-in with `QUOTA_TEST_VALKEY_URL` and `QUOTA_TEST_PG_DSN` | yes (`quota-integration` job, Valkey and Postgres service containers) |
@@ -76,7 +76,7 @@ against real stores.
 
 | File | Protects |
 |---|---|
-| `test_request_parsing.py` | Relative and invalid request times; `City,Country[,time]` locations; AI-model mode dropping CMC models; `exclude=` flags (URMA independent of GFS, #746); Time Machine `days`/`hours` sizing and range validation; future-day shape and horizon (218 h, or the CFS store's last hour unless CFS is excluded, missing or stale). |
+| `test_request_parsing.py` | Relative and invalid request times; `City,Country[,time]` locations; AI-model mode dropping CMC models; `exclude=` flags (URMA, hourly RTMA, RTMA-RU and GFS independent of each other, #746); Time Machine `days`/`hours` sizing and range validation; future-day shape and horizon (218 h, or the CFS store's last hour unless CFS is excluded, missing or stale). |
 | `test_offline_geocode.py` | Country-name normalisation; unknown places returning 404 instead of a NaN location. |
 | `test_filtering_queryparams.py` | The MCP `blocks` and `*_indices` parameters, which return 400 on bad input; version/`include` gating of the air-quality fields (an API-compatibility contract). |
 | `test_mcp_public_url.py` | MCP server: public-origin rewriting behind the proxy, `tmextra` forwarding, `get_forecast` response shaping, City,Country forwarding, and no tool exposing a `version` argument (#641). |
@@ -96,7 +96,7 @@ against real stores.
 | `test_minutely_sources.py` | Minutely fallbacks: no sources gives a dry block; DWD without RR1c falls back to ECMWF; AI models override HRRR-SubH/NBM; Canada uses REPS probability with NBM amounts; AIGEFS precip type comes from temperature. |
 | `test_data_inputs.py` | Short ERA5 series padded to `num_hours` (#624); Canadian model fields stacked in priority with unit handling; Kelvin to Celsius for every model ingested in Kelvin. |
 | `test_dwd_mosmix_hourly.py` | DWD cloud % becomes a fraction, visibility stays in metres, and present-weather codes map to a precip type. |
-| `test_urma_response.py` | URMA as the recent Time Machine source: alignment by timestamp, per-hour GFS fallback, station versus sea-level pressure, recomputed feels-like on URMA hours, gaps kept for GFS to fill, read only when recent and in-domain (#746). |
+| `test_urma_response.py` | URMA and the hourly RTMA as the recent Time Machine sources: URMA, RTMA, then GFS per hour and field, with RTMA's precipitation typed by GFS or the wet bulb (#883); alignment by timestamp, per-hour GFS fallback, station versus sea-level pressure, recomputed feels-like on URMA hours, gaps kept for GFS to fill, read only when recent and in-domain (#746). |
 | `test_forecast_merge_alignment.py` | Forecast-only model stores (no short-term history) are placed at their valid hours, HRRR/NBM are kept when they start after local midnight, and GFS fills the earlier hours. |
 | `test_aq_timemachine_sources.py` | RAQDPS/SILAM are listed and used only when they cover the requested hours (#751/#752); RAQDPS is forecast-only, so recent Time Machine AQ comes from SILAM, including at half-hour UTC offsets (#684). |
 
@@ -131,7 +131,7 @@ runs a whole ingest end to end; only the live RTMA-RU and HRRR_6H tests do that.
 
 | File | Protects |
 |---|---|
-| `test_ingest_output_layout.py` | Each ingest's `zarr_vars` order (no time: the reader adds it as column 0) matches the index map the API reads it with in `API/constants/model_const.py` (HRRR, HRRR_6H, SubH, RTMA-RU, URMA, DWD, SILAM, RAQDPS). This is the most important ingest/API contract. |
+| `test_ingest_output_layout.py` | Each ingest's `zarr_vars` order (no time: the reader adds it as column 0) matches the index map the API reads it with in `API/constants/model_const.py` (HRRR, HRRR_6H, SubH, RTMA-RU, RTMA, URMA, DWD, SILAM, RAQDPS). This is the most important ingest/API contract. |
 | `test_urma_zarr_encoding.py` | URMA's hourly store is written in the format the historic merge reads back (Zarr v3, float32, chunking, names). |
 | `test_history_stores.py` | Short-term history stores published to the remote are seen as complete and read back; one missing an expected variable fails the merge and is deleted so the next run rebuilds it (#644). |
 | `test_ingest_publish.py` | Publishing a newer run creates a new version and only then moves the `<MODEL>.current.json` pointer, keeps the previous version, and the time pickle carries the new run time the next ingest relies on; a store's root `zarr.json` is uploaded after its chunks. |

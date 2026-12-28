@@ -424,6 +424,8 @@ class ZarrSources:
     ecmwf: Any
     gefs: Any
     urma: Any = None
+    # Hourly RTMA, on the same grid as URMA
+    rtma: Any = None
     hrdps: Any = None
     gdps: Any = None
     geps: Any = None
@@ -535,6 +537,7 @@ class GridIndexingResult:
     # When the LibreWXR export computed its lightning fields (store attribute)
     librewxrLightningTime: float | None = None
     dataOut_urma: np.ndarray | bool = False
+    dataOut_rtma: np.ndarray | bool = False
     urmaRunTime: float | None = None
     x_urma: float | None = None
     y_urma: float | None = None
@@ -726,6 +729,7 @@ async def calculate_grid_indexing(
     ex_nbm: int,
     ex_gfs: int,
     ex_urma: int = 0,
+    ex_rtma: int = 0,
     ex_ecmwf: int,
     ex_gefs: int,
     ex_rtma_ru: int,
@@ -761,6 +765,7 @@ async def calculate_grid_indexing(
     readNBM = False
     readGFS = False
     readURMA = False
+    readRTMA = False
     readECMWF = False
     readGEFS = False
     readHRDPS = False
@@ -905,15 +910,28 @@ async def calculate_grid_indexing(
     timer.log("### RTMA_RU Start ###")
 
     dataOut_urma = False
+    dataOut_rtma = False
     x_urma = y_urma = urma_lat = urma_lon = None
-    if (
+    recent_history = (
         time_machine
-        and ex_urma != 1
-        and zarr_sources.urma is not None
         and utc_time < now_time
         and utc_time + datetime.timedelta(hours=num_hours)
         > now_time - datetime.timedelta(days=10)
-    ):
+    )
+    want_urma = recent_history and ex_urma != 1 and zarr_sources.urma is not None
+    # RTMA keeps 48 hours, so its read is skipped when the requested hours end
+    # before its first one (the store's times are already in memory)
+    want_rtma = (
+        recent_history
+        and ex_rtma != 1
+        and zarr_sources.rtma is not None
+        and (base_day_utc or utc_time).replace(tzinfo=datetime.UTC).timestamp()
+        + num_hours * 3600
+        > zarr_sources.rtma.times[0]
+    )
+    # The two share one grid, so one lookup serves both. The projection has no value
+    # at the South Pole.
+    if (want_urma or want_rtma) and lat > -90:
         urma_lat, urma_lon, x_urma, y_urma, urma_in_bounds = _get_grid_coords(
             lat,
             lon,
@@ -930,7 +948,8 @@ async def calculate_grid_indexing(
             RTMA_RU_Y_MAX,
         )
         if urma_in_bounds:
-            readURMA = True
+            readURMA = want_urma
+            readRTMA = want_rtma
         else:
             x_urma = y_urma = urma_lat = urma_lon = None
 
@@ -1400,6 +1419,8 @@ async def calculate_grid_indexing(
         zarrTasks["GFS"] = weather.zarr_read("GFS", zarr_sources.gfs, x_p, y_p)
     if readURMA:
         zarrTasks["URMA"] = weather.zarr_read("URMA", zarr_sources.urma, x_urma, y_urma)
+    if readRTMA:
+        zarrTasks["RTMA"] = weather.zarr_read("RTMA", zarr_sources.rtma, x_urma, y_urma)
     if readECMWF:
         zarrTasks["ECMWF"] = weather.zarr_read(
             "ECMWF", zarr_sources.ecmwf, x_p_eur, y_p_eur
@@ -1702,6 +1723,10 @@ async def calculate_grid_indexing(
             and np.isfinite(dataOut_urma[:, 0]).any()
         ):
             urmaRunTime = float(np.nanmax(dataOut_urma[:, 0]))
+
+    if readRTMA:
+        # False if the read failed; URMA and GFS then serve the hours as before
+        dataOut_rtma = zarr_results["RTMA"]
 
     if readECMWF:
         dataOut_ecmwf = zarr_results["ECMWF"]
@@ -2141,6 +2166,7 @@ async def calculate_grid_indexing(
         dataOut_nbm=dataOut_nbm,
         dataOut_gfs=dataOut_gfs,
         dataOut_urma=dataOut_urma,
+        dataOut_rtma=dataOut_rtma,
         dataOut_ecmwf=dataOut_ecmwf,
         dataOut_gefs=dataOut_gefs,
         dataOut_hrdps=dataOut_hrdps,
