@@ -8,11 +8,13 @@ CI runs them in the "quota-integration" job, with both as service containers.
 The tests create (and drop) the table quota_counter and use Valkey DBs 11-13.
 """
 
+import datetime as dt
 import os
+import socket
 
 import pytest
 
-from API.quota_sync import Hub, QuotaSync, Store
+from API.quota_sync import Hub, QuotaSync, Store, _env_hub, applied_hash
 
 VALKEY_URL = os.getenv("QUOTA_TEST_VALKEY_URL")
 PG_DSN = os.getenv("QUOTA_TEST_PG_DSN")
@@ -21,7 +23,14 @@ needs_servers = pytest.mark.skipif(
     reason="QUOTA_TEST_VALKEY_URL / QUOTA_TEST_PG_DSN not set",
 )
 
-MONTH = "ratelimit:00000000-0000-0000-0000-000000000000:00000000-0000-0000-0000-000000000000:{c}:1796083200000:month"
+# The current month: the sync expires a month's counters soon after it ends.
+THIS_MONTH = dt.datetime.now(dt.UTC).replace(
+    day=1, hour=0, minute=0, second=0, microsecond=0
+)
+MONTH = (
+    "ratelimit:00000000-0000-0000-0000-000000000000:00000000-0000-0000-0000-000000000000:{c}:"
+    f"{int(THIS_MONTH.timestamp()) * 1000}:month"
+)
 KEY = MONTH.format(c="944597ef-1111-2222-3333-444455556666")
 KEY2 = MONTH.format(c="426a1311-1111-2222-3333-444455556666")
 
@@ -73,6 +82,7 @@ def full(*syncs):
 
 @needs_servers
 def test_two_stacks_converge_and_repeated_cycles_dont_double_count(servers):
+    """Both regions must enforce the combined count, and syncing again must not add it twice."""
     (a, b, _), hub = servers
     sa = QuotaSync(hub(), [Store(a, "rbx/pod-a")])
     sb = QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -92,6 +102,7 @@ def test_two_stacks_converge_and_repeated_cycles_dont_double_count(servers):
 
 @needs_servers
 def test_kong_increments_during_a_sync_are_kept(servers):
+    """Requests that Kong counts while a sync runs must not be lost."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -112,6 +123,7 @@ def test_kong_increments_during_a_sync_are_kept(servers):
 
 @needs_servers
 def test_a_crash_between_push_and_apply_does_not_double_count(servers):
+    """A sync killed halfway must not charge customers twice after the restart."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -131,6 +143,7 @@ def test_a_crash_between_push_and_apply_does_not_double_count(servers):
 
 @needs_servers
 def test_a_wiped_store_rejoins_as_a_new_member_with_the_global_count(servers):
+    """A replaced pod starts empty: customers must not get a fresh allowance."""
     (a, b, _), hub = servers
     store_a = Store(a, "rbx/pod-a")
     sa, sb = QuotaSync(hub(), [store_a]), QuotaSync(hub(), [Store(b, "bhs/pod-b")])
@@ -149,6 +162,7 @@ def test_a_wiped_store_rejoins_as_a_new_member_with_the_global_count(servers):
 
 @needs_servers
 def test_counters_the_sync_creates_or_finds_without_ttl_get_one(servers):
+    """A counter without an expiry would stay in the store for ever."""
     (a, b, _), hub = servers
     sa, sb = (
         QuotaSync(hub(), [Store(a, "rbx/pod-a")]),
@@ -164,7 +178,41 @@ def test_counters_the_sync_creates_or_finds_without_ttl_get_one(servers):
 
 
 @needs_servers
+def test_a_month_counter_outlives_a_31_day_month(servers):
+    """Kong gives a month counter 30 days, so one created on 1 January restarted on
+    the 31st and customers got a fresh allowance. The counter, the record of what
+    was added to it, and the counts a replaced pod left in the hub (still with 30
+    days) must all last until February; a day counter keeps Kong's expiry."""
+    (a, b, _), hub = servers
+    # Next January, so that no expiry here has passed whenever this test runs.
+    january = dt.datetime(dt.datetime.now(dt.UTC).year + 1, 1, 1, tzinfo=dt.UTC)
+    february = january.replace(month=2).timestamp()
+    start = int(january.timestamp())
+    month = f"ratelimit:a:b:customer:{start * 1000}:month"
+    day = f"ratelimit:a:b:customer:{start * 1000}:day"
+    sa = QuotaSync(hub(), [Store(a, "rbx/pod-a")])
+    sb = QuotaSync(hub(), [Store(b, "bhs/pod-b")])
+    for client, n in ((a, 5), (b, 3)):
+        kong(client, month, n)
+        client.expireat(month, start + 30 * 86_400)
+        kong(client, day, n)
+        client.expireat(day, start + 86_400)
+    # On day 31 the replaced pod's row has expired, by its own 30 days.
+    hub()._db().execute(
+        "INSERT INTO quota_counter VALUES (%s, 'rbx/old', 100, now() - interval '1 hour', now())",
+        (month,),
+    )
+    full(sa, sb, sa, sb)
+    for client in (a, b):
+        assert (value(client, month), value(client, day)) == (108, 8)
+        assert client.expiretime(month) > february
+        assert client.expiretime(applied_hash(month)) > client.expiretime(month)
+        assert client.expiretime(day) == start + 86_400
+
+
+@needs_servers
 def test_a_dry_run_store_is_never_written(servers):
+    """A dry run must not change what customers are charged."""
     (a, b, c), hub = servers
     sa = QuotaSync(
         hub(), [Store(a, "rbx/pod-a"), Store(c, "aws", dry_run=True, locked=True)]
@@ -179,6 +227,7 @@ def test_a_dry_run_store_is_never_written(servers):
 
 @needs_servers
 def test_second_and_minute_counters_stay_local(servers):
+    """Short periods end before a sync could share them, so they must not reach the hub."""
     (a, b, _), hub = servers
     sa, sb = (
         QuotaSync(hub(), [Store(a, "rbx/pod-a")]),
@@ -194,6 +243,7 @@ def test_second_and_minute_counters_stay_local(servers):
 
 @needs_servers
 def test_only_one_pod_writes_a_shared_store(servers):
+    """Two pods adding the same difference to one store would count it twice."""
     (a, b, c), hub = servers
     first = QuotaSync(hub(), [Store(a, "rbx/pod-a"), Store(c, "aws", locked=True)])
     second = QuotaSync(hub(), [Store(b, "rbx/pod-b"), Store(c, "aws", locked=True)])
@@ -216,3 +266,33 @@ def test_startup_seed_already_includes_counts_only_aws_has(servers):
     kong(c, KEY, 7)
     sa.cycle(full=True)
     assert value(a, KEY) == 7
+
+
+@needs_servers
+def test_a_dead_hub_connection_times_out_and_is_replaced(servers, monkeypatch):
+    """A silently dropped hub connection once blocked the sync thread until the
+    liveness probe (180 s) restarted the container. The socket must carry the
+    time limits that end such a connection (dropping packets for real needs
+    privileges that CI lacks), and a cycle after a broken one must reconnect."""
+    import psycopg
+
+    (a, _, _), _ = servers
+    dsn = psycopg.conninfo.conninfo_to_dict(PG_DSN)
+    monkeypatch.setenv("QUOTA_PG_HOST", dsn["host"])
+    monkeypatch.setenv("QUOTA_PG_PORT", dsn.get("port", "5432"))
+    monkeypatch.setenv("QUOTA_PG_USER", dsn["user"])
+    monkeypatch.setenv("QUOTA_PG_PASSWORD", dsn.get("password", ""))
+    monkeypatch.setenv("QUOTA_PG_DATABASE", dsn["dbname"])
+    monkeypatch.setenv("QUOTA_PG_SSLMODE", "disable")
+    sync = QuotaSync(_env_hub(), [Store(a, "rbx/pod-a")])
+    kong(a, KEY, 5)
+    assert sync.cycle(full=True)
+
+    with socket.socket(fileno=os.dup(sync.hub.conn.fileno())) as sock:
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 30_000
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 10
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 5
+        sock.shutdown(socket.SHUT_RDWR)
+    assert sync.cycle(full=True) is False
+    assert sync.cycle(full=True)
