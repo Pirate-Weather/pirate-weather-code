@@ -1152,6 +1152,11 @@ def _apply_librewxr_intensity(
     where no model has a temperature. The models whose temperature typed an
     echo are added to ``used`` (flags.sources), as GFS is for AIGEFS.
 
+    A gap in the models' type (the string "nan") counts as untyped too. Covered
+    minutes without an echo then have the type none: the radar rate is 0 there,
+    so nothing falls that could need a type, and a missing one would report the
+    whole next hour as unavailable. Minutes without radar stay missing.
+
     Returns:
         Tuple of the updated intensity and precipitation types.
     """
@@ -1160,6 +1165,7 @@ def _apply_librewxr_intensity(
     if not np.any(covered):
         return intensity, precipTypes
 
+    precipTypes[covered & (precipTypes == "nan")] = PRECIP_TYPES["none"]
     untyped = covered & (precipTypes == PRECIP_TYPES["none"]) & (refc > 0)
     precipTypes[untyped] = _rain_or_snow(temperature_c[untyped], dewpoint_c[untyped])
     if used is not None:
@@ -1544,8 +1550,9 @@ def build_minutely_block(
     # mixed or none: none would zero the minutes' intensity in
     # _process_minute_items and report a missing source as dry. pTypes below
     # places MISSING_DATA after every PRECIP_IDX type, so it sits at
-    # len(PRECIP_IDX); the missing type reaches the response as -999 and the
-    # minutely summary reports the source as unavailable.
+    # len(PRECIP_IDX); outside radar coverage (_apply_librewxr_intensity) the
+    # missing type reaches the response as -999 and the minutely summary reports
+    # the source as unavailable.
     missing_type_idx = len(PRECIP_IDX)
     maxPchance = (
         np.argmax(InterTminute, axis=1)

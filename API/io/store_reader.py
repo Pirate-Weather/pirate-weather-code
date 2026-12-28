@@ -36,7 +36,11 @@ from botocore.exceptions import NoCredentialsError
 from numcodecs.zstd import Zstd
 
 from API.constants.api_const import MAX_ZARR_READ_RETRIES
-from API.constants.shared_const import INGEST_VERSION_STR
+from API.constants.shared_const import (
+    INGEST_VERSION_STR,
+    MAX_PLAUSIBLE_UNIX_TIME,
+    MIN_PLAUSIBLE_UNIX_TIME,
+)
 from API.io.ZarrHelpers import init_ERA5
 
 # How often each worker checks for newly synced store versions.
@@ -313,6 +317,8 @@ class ZarrStores:
     DWD_MOSMIX_Stations: dict | None = None
     # Tensorstore generation of each loaded support pickle, by file name
     support_generations: dict[str, bytes] = field(default_factory=dict)
+    # Version refused for its valid times, by store name
+    rejected_versions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -512,7 +518,10 @@ async def refresh_stores(
     support pickles, then write this worker's heartbeat.
 
     A failed open keeps the version already held, so a bad publish degrades to
-    serving the previous run rather than failing requests.
+    serving the previous run rather than failing requests. So does a version
+    with an implausible valid time: requests convert those times to dates, and
+    one the conversion refuses would fail every request that reads the model.
+    With no version held, the model is left out as if it weren't published.
     """
     logger = logger or _default_logger()
     forecast_stores, alert_stores = _store_names(stage)
@@ -526,6 +535,10 @@ async def refresh_stores(
                     logger.info("%s not published", name)
                 return
             if current is not None and current.version == version:
+                return
+            # A version never changes, so a refused one is reported once, not
+            # reopened on every poll.
+            if stores.rejected_versions.get(name) == version:
                 return
             if is_alert:
                 opened = await asyncio.to_thread(
@@ -544,6 +557,24 @@ async def refresh_stores(
         ) as exc:
             logger.warning("Could not open %s, keeping the held version: %s", name, exc)
             return
+        if not is_alert:
+            plausible = (opened.times >= MIN_PLAUSIBLE_UNIX_TIME) & (
+                opened.times <= MAX_PLAUSIBLE_UNIX_TIME
+            )
+            if not plausible.all():
+                stores.rejected_versions[name] = version
+                logger.error(
+                    "Refused %s: %d of %d valid times are not plausible Unix "
+                    "seconds (first: %s); %s",
+                    version,
+                    np.count_nonzero(~plausible),
+                    len(plausible),
+                    opened.times[~plausible][0],
+                    f"keeping {current.version}"
+                    if current is not None
+                    else "no older version is held, so the model is left out",
+                )
+                return
         setattr(stores, attr, opened)
         logger.info("Opened %s", version)
 

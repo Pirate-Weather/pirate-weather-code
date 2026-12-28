@@ -1649,22 +1649,20 @@ async def calculate_grid_indexing(
         dataOut_nbm = zarr_results["NBM"]
         if dataOut_nbm is not False:
             nbmRunTime = _forecast_run_time(dataOut_nbm, "NBM")
-            try:
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    nbmRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for NBM
-                # NBM has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_nbm = False
-                    nbmRunTime = None
-                    logger.warning("OLD NBM")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            # Freshness check for NBM
+            # NBM has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(nbmRunTime):
                 dataOut_nbm = False
                 nbmRunTime = None
-                logger.debug("Failed to parse NBM runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    nbmRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_nbm = False
+                nbmRunTime = None
+                logger.warning("OLD NBM")
 
         if dataOut_nbm is not False:
             sourceIDX["nbm"] = {}
@@ -1677,22 +1675,20 @@ async def calculate_grid_indexing(
         dataOut_gfs = zarr_results["GFS"]
         if dataOut_gfs is not False:
             gfsRunTime = dataOut_gfs[HISTORY_PERIODS["GFS"] - 1, 0]
-            try:
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    gfsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for GFS
-                # GFS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_gfs = False
-                    gfsRunTime = None
-                    logger.warning("OLD GFS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            # Freshness check for GFS
+            # GFS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(gfsRunTime):
                 dataOut_gfs = False
                 gfsRunTime = None
-                logger.debug("Failed to parse GFS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    gfsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_gfs = False
+                gfsRunTime = None
+                logger.warning("OLD GFS")
 
     if readURMA:
         dataOut_urma = zarr_results["URMA"]
@@ -1707,22 +1703,20 @@ async def calculate_grid_indexing(
         dataOut_ecmwf = zarr_results["ECMWF"]
         if dataOut_ecmwf is not False:
             ecmwfRunTime = dataOut_ecmwf[HISTORY_PERIODS["ECMWF"] - 3, 0]
-            try:
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    ecmwfRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for ECMWF
-                # ECMWF has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_ecmwf = False
-                    ecmwfRunTime = None
-                    logger.warning("OLD ECMWF")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            # Freshness check for ECMWF
+            # ECMWF has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(ecmwfRunTime):
                 dataOut_ecmwf = False
                 ecmwfRunTime = None
-                logger.debug("Failed to parse ECMWF runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    ecmwfRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_ecmwf = False
+                ecmwfRunTime = None
+                logger.warning("OLD ECMWF")
 
         if dataOut_ecmwf is not False:
             sourceIDX["ecmwf_ifs"] = {}
@@ -1734,23 +1728,21 @@ async def calculate_grid_indexing(
     if readGEFS:
         dataOut_gefs = zarr_results["GEFS"]
         if dataOut_gefs is not False:
-            try:
-                gefsRunTime = _forecast_run_time(dataOut_gefs, "GEFS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    gefsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for GEFS
-                # GEFS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_gefs = False
-                    gefsRunTime = None
-                    logger.warning("OLD GEFS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            gefsRunTime = _forecast_run_time(dataOut_gefs, "GEFS")
+            # Freshness check for GEFS
+            # GEFS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(gefsRunTime):
                 dataOut_gefs = False
                 gefsRunTime = None
-                logger.debug("Failed to parse GEFS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    gefsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_gefs = False
+                gefsRunTime = None
+                logger.warning("OLD GEFS")
         else:
             gefsRunTime = None
 
@@ -1770,23 +1762,21 @@ async def calculate_grid_indexing(
     if readHRDPS:
         dataOut_hrdps = zarr_results["HRDPS"]
         if dataOut_hrdps is not False:
-            try:
-                hrdpsRunTime = _forecast_run_time(dataOut_hrdps, "HRDPS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    hrdpsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for HRDPS
-                # HRDPS has 48 hours of data so exclude if 34 hours stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(hours=34):
-                    dataOut_hrdps = False
-                    hrdpsRunTime = None
-                    logger.warning("OLD HRDPS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            hrdpsRunTime = _forecast_run_time(dataOut_hrdps, "HRDPS")
+            # Freshness check for HRDPS
+            # HRDPS has 48 hours of data so exclude if 34 hours stale
+            if not _run_time_usable(hrdpsRunTime):
                 dataOut_hrdps = False
                 hrdpsRunTime = None
-                logger.debug("Failed to parse HRDPS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    hrdpsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(hours=34):
+                dataOut_hrdps = False
+                hrdpsRunTime = None
+                logger.warning("OLD HRDPS")
         if dataOut_hrdps is not False:
             sourceIDX["hrdps"] = {}
             sourceIDX["hrdps"]["x"] = int(x_hrdps)
@@ -1799,23 +1789,21 @@ async def calculate_grid_indexing(
     if readGDPS:
         dataOut_gdps = zarr_results["GDPS"]
         if dataOut_gdps is not False:
-            try:
-                gdpsRunTime = _forecast_run_time(dataOut_gdps, "GDPS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    gdpsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for GDPS
-                # GDPS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_gdps = False
-                    gdpsRunTime = None
-                    logger.warning("OLD GDPS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            gdpsRunTime = _forecast_run_time(dataOut_gdps, "GDPS")
+            # Freshness check for GDPS
+            # GDPS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(gdpsRunTime):
                 dataOut_gdps = False
                 gdpsRunTime = None
-                logger.debug("Failed to parse GDPS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    gdpsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_gdps = False
+                gdpsRunTime = None
+                logger.warning("OLD GDPS")
         if dataOut_gdps is not False:
             sourceIDX["gdps"] = {}
             sourceIDX["gdps"]["x"] = int(x_gdps)
@@ -1828,23 +1816,21 @@ async def calculate_grid_indexing(
     if readGEPS:
         dataOut_geps = zarr_results["GEPS"]
         if dataOut_geps is not False:
-            try:
-                gepsRunTime = _forecast_run_time(dataOut_geps, "GEPS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    gepsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for GEPS
-                # GEPS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_geps = False
-                    gepsRunTime = None
-                    logger.warning("OLD GEPS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            gepsRunTime = _forecast_run_time(dataOut_geps, "GEPS")
+            # Freshness check for GEPS
+            # GEPS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(gepsRunTime):
                 dataOut_geps = False
                 gepsRunTime = None
-                logger.debug("Failed to parse GEPS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    gepsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_geps = False
+                gepsRunTime = None
+                logger.warning("OLD GEPS")
         if dataOut_geps is not False:
             sourceIDX["geps"] = {}
             sourceIDX["geps"]["x"] = int(x_geps)
@@ -1857,23 +1843,21 @@ async def calculate_grid_indexing(
     if readREPS:
         dataOut_reps = zarr_results["REPS"]
         if dataOut_reps is not False:
-            try:
-                repsRunTime = _forecast_run_time(dataOut_reps, "REPS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    repsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for REPS
-                # REPS has 72 hours of data so exclude if 51 hours stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(hours=51):
-                    dataOut_reps = False
-                    repsRunTime = None
-                    logger.warning("OLD REPS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            repsRunTime = _forecast_run_time(dataOut_reps, "REPS")
+            # Freshness check for REPS
+            # REPS has 72 hours of data so exclude if 51 hours stale
+            if not _run_time_usable(repsRunTime):
                 dataOut_reps = False
                 repsRunTime = None
-                logger.debug("Failed to parse REPS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    repsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(hours=51):
+                dataOut_reps = False
+                repsRunTime = None
+                logger.warning("OLD REPS")
         if dataOut_reps is not False:
             sourceIDX["reps"] = {}
             sourceIDX["reps"]["x"] = int(x_reps)
@@ -1889,7 +1873,9 @@ async def calculate_grid_indexing(
             rtma_ru_time = dataOut_rtma_ru[0, 0]
             # Freshness check for RTMA-RU
             # RTMA-RU is an analytical model with no forecast so exclude if one hour stale
-            if (
+            if not _run_time_usable(rtma_ru_time):
+                dataOut_rtma_ru = False
+            elif (
                 utc_time
                 - datetime.datetime.fromtimestamp(
                     rtma_ru_time.astype(int), datetime.UTC
@@ -1953,69 +1939,63 @@ async def calculate_grid_indexing(
     if readAIGFS:
         dataOut_aigfs = zarr_results["AIGFS"]
         if dataOut_aigfs is not False:
-            try:
-                aigfsRunTime = _forecast_run_time(dataOut_aigfs, "AIGFS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    aigfsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for AIGFS
-                # AIGFS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_aigfs = False
-                    aigfsRunTime = None
-                    logger.warning("OLD AIGFS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            aigfsRunTime = _forecast_run_time(dataOut_aigfs, "AIGFS")
+            # Freshness check for AIGFS
+            # AIGFS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(aigfsRunTime):
                 dataOut_aigfs = False
                 aigfsRunTime = None
-                logger.debug("Failed to parse AIGFS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    aigfsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_aigfs = False
+                aigfsRunTime = None
+                logger.warning("OLD AIGFS")
     else:
         dataOut_aigfs = False
 
     if readAIGEFS:
         dataOut_aigefs = zarr_results["AIGEFS"]
         if dataOut_aigefs is not False:
-            try:
-                aigefsRunTime = _forecast_run_time(dataOut_aigefs, "AIGEFS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    aigefsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for AIGEFS
-                # AIGEFS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_aigefs = False
-                    aigefsRunTime = None
-                    logger.warning("OLD AIGEFS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            aigefsRunTime = _forecast_run_time(dataOut_aigefs, "AIGEFS")
+            # Freshness check for AIGEFS
+            # AIGEFS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(aigefsRunTime):
                 dataOut_aigefs = False
                 aigefsRunTime = None
-                logger.debug("Failed to parse AIGEFS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    aigefsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_aigefs = False
+                aigefsRunTime = None
+                logger.warning("OLD AIGEFS")
     else:
         dataOut_aigefs = False
 
     if readAIFS:
         dataOut_aifs = zarr_results["ECMWF_AIFS"]
         if dataOut_aifs is not False:
-            try:
-                aifsRunTime = _forecast_run_time(dataOut_aifs, "ECMWF_AIFS")
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    aifsRunTime.astype(int), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for ECMWF AIFS
-                # ECMWF AIFS has data for the full 7 day period so exclude after 5 days stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(days=5):
-                    dataOut_aifs = False
-                    aifsRunTime = None
-                    logger.warning("OLD ECMWF_AIFS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            aifsRunTime = _forecast_run_time(dataOut_aifs, "ECMWF_AIFS")
+            # Freshness check for ECMWF AIFS
+            # ECMWF AIFS has data for the full 7 day period so exclude after 5 days stale
+            if not _run_time_usable(aifsRunTime):
                 dataOut_aifs = False
                 aifsRunTime = None
-                logger.debug("Failed to parse ECMWF_AIFS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    aifsRunTime.astype(int), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(days=5):
+                dataOut_aifs = False
+                aifsRunTime = None
+                logger.warning("OLD ECMWF_AIFS")
     else:
         dataOut_aifs = False
 
@@ -2080,23 +2060,21 @@ async def calculate_grid_indexing(
         ):
             dataOut_raqdps = False
         if isinstance(dataOut_raqdps, np.ndarray):
-            try:
-                raqdpsRunTime = float(_forecast_run_time(dataOut_raqdps, "RAQDPS"))
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    int(raqdpsRunTime), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for RAQDPS
-                # RAQDPS has 72 hours of data so exclude if 51 hours stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(hours=51):
-                    dataOut_raqdps = False
-                    raqdpsRunTime = None
-                    logger.warning("OLD RAQDPS")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            raqdpsRunTime = float(_forecast_run_time(dataOut_raqdps, "RAQDPS"))
+            # Freshness check for RAQDPS
+            # RAQDPS has 72 hours of data so exclude if 51 hours stale
+            if not _run_time_usable(raqdpsRunTime):
                 dataOut_raqdps = False
                 raqdpsRunTime = None
-                logger.debug("Failed to parse RAQDPS runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    int(raqdpsRunTime), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(hours=51):
+                dataOut_raqdps = False
+                raqdpsRunTime = None
+                logger.warning("OLD RAQDPS")
 
     if "SILAM" in zarr_results:
         dataOut_silam = zarr_results["SILAM"]
@@ -2116,23 +2094,21 @@ async def calculate_grid_indexing(
         ):
             dataOut_silam = False
         if isinstance(dataOut_silam, np.ndarray):
-            try:
-                silamRunTime = float(dataOut_silam[HISTORY_PERIODS["SILAM"] - 1, 0])
-                timestamp_dt = datetime.datetime.fromtimestamp(
-                    int(silamRunTime), datetime.UTC
-                ).replace(tzinfo=None)
-                # Freshness check for SILAM
-                # SILAM has 168 hours of data so exclude if 118 hours stale
-                if (run_age_reference - timestamp_dt) > datetime.timedelta(hours=118):
-                    dataOut_silam = False
-                    silamRunTime = None
-                    logger.warning("OLD SILAM")
-            except (ValueError, TypeError, AttributeError, OSError, OverflowError):
-                # An off-grid cell reads as NaN; keeping it as a source would fail later
-                # (build_source_metadata converts the run time), so drop it.
+            silamRunTime = float(dataOut_silam[HISTORY_PERIODS["SILAM"] - 1, 0])
+            # Freshness check for SILAM
+            # SILAM has 168 hours of data so exclude if 118 hours stale
+            if not _run_time_usable(silamRunTime):
                 dataOut_silam = False
                 silamRunTime = None
-                logger.debug("Failed to parse SILAM runtime for freshness check")
+            elif (
+                run_age_reference
+                - datetime.datetime.fromtimestamp(
+                    int(silamRunTime), datetime.UTC
+                ).replace(tzinfo=None)
+            ) > datetime.timedelta(hours=118):
+                dataOut_silam = False
+                silamRunTime = None
+                logger.warning("OLD SILAM")
 
     return GridIndexingResult(
         dataOut=dataOut,

@@ -5,12 +5,18 @@ selection now marks the source of each hour's value, and the final selection
 keeps the sources whose hours (or block selections) reach a returned block.
 """
 
+import asyncio
 import datetime
+import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fastapi import Request
 
+import API.responseLocal as response
 from API.constants.model_const import ECMWF, GFS, HRRR, NBM
+from API.constants.shared_const import HISTORY_PERIODS
 from API.forecast_sources import (
     USED_SOURCE_COLUMN,
     USED_SOURCE_KEYS,
@@ -19,6 +25,7 @@ from API.forecast_sources import (
     select_used_sources,
 )
 from API.hourly.block import build_hourly_block
+from API.io.store_reader import ModelStore, ZarrStores
 from tests.helpers.hourly import hourly_block_kwargs
 from tests.helpers.model_arrays import hourly_inputs, model_array
 
@@ -223,3 +230,58 @@ def test_next_update_is_the_earliest_future_refresh_of_the_used_sources():
 
     metadata.used_sources = ["ETOPO1", "era5", "gefs"]
     assert next_update_time(metadata, now) is None
+
+
+def test_process_time_counts_whole_seconds(monkeypatch):
+    """flags.processTime (microseconds) reported only the part below one second,
+    so a 2.3 s request looked like a 0.3 s one: the slow requests, the ones
+    people time, were the wrong ones. This runs a whole version 2 request on one
+    GFS store, with a handler clock that moves 2.3 s per reading.
+    """
+    this_hour = datetime.datetime.now(datetime.UTC).timestamp() // 3600 * 3600
+    times = this_hour + 3600 * (np.arange(528.0) - HISTORY_PERIODS["GFS"])
+    values = np.full((max(GFS.values()), len(times)), 280.0)
+
+    class GfsArray:
+        shape = (*values.shape, 721, 1440)
+
+        def __getitem__(self, _cell):
+            return SimpleNamespace(read=lambda: SimpleNamespace(result=values.copy))
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            stores=ZarrStores(GFS_Zarr=ModelStore(GfsArray(), times, "GFS/test"))
+        )
+    )
+
+    class SlowClock(datetime.datetime):
+        readings = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.readings += 1
+            return super().now(tz) + cls.readings * datetime.timedelta(seconds=2.3)
+
+    monkeypatch.setattr(
+        response,
+        "datetime",
+        SimpleNamespace(
+            datetime=SlowClock, timedelta=datetime.timedelta, UTC=datetime.UTC
+        ),
+    )
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "path": "/forecast/key/45.42,-75.70",
+            "query_string": b"version=2",
+            "headers": [],
+        }
+    )
+    reply = asyncio.run(
+        response.PW_Forecast(request, location="45.42,-75.70", version="2")
+    )
+
+    assert 2_300_000 <= json.loads(reply.body)["flags"]["processTime"] < 60_000_000
