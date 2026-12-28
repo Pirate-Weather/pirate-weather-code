@@ -1650,6 +1650,50 @@ def _wet(precip_type, text, amount, rate, wind=None):
             "wind",
             id="at-most-three-sentences",
         ),
+        # Read "Light rain on Monday", with a rain icon
+        pytest.param(
+            {
+                3: _wet("rain", ["and", "light-rain", "medium-freezing-rain"], 5, 1.0),
+            },
+            [["during", ["and", "light-rain", "medium-freezing-rain"], "monday"]],
+            "sleet",
+            id="freezing-rain-beside-rain",
+        ),
+        # Five severe things on five days
+        pytest.param(
+            {
+                0: _wet("rain", "medium-rain", 20, 5.0),
+                2: _wet("snow", ["and", "medium-snow", "medium-freezing-rain"], 90, 20),
+                3: _wet("snow", "medium-snow", 90, 20.0),
+                4: _dry("fog"),
+                6: _dry("heavy-wind"),
+            },
+            [
+                [
+                    "and",
+                    ["during", "medium-rain", "today"],
+                    ["during", "medium-snow", ["and", "sunday", "monday"]],
+                ],
+                ["during", "medium-freezing-rain", "sunday"],
+                [
+                    "and",
+                    ["during", "fog", "tuesday"],
+                    ["during", "heavy-wind", "thursday"],
+                ],
+            ],
+            "sleet",
+            id="five-things-in-three-sentences",
+        ),
+        # Read "Rain on Monday", as only the first type of a day carries its "possible"
+        pytest.param(
+            {
+                3: _wet("rain", ["and", "possible-light-snow", "medium-rain"], 1.2, 1.2)
+                | {"icon": "clear-day"},
+            },
+            [["during", "possible-light-rain", "monday"]],
+            "clear-day",
+            id="two-types-that-are-only-possible",
+        ),
         # The peak rate of the midnight totals made "Rain" of it
         pytest.param(
             {

@@ -26,6 +26,7 @@ from API.constants.text_const import (
 )
 from API.PirateConditions import (
     BACKGROUND,
+    ICY_TEXTS,
     MILD,
     PRECIP_TEXTS,
     SERIOUSNESS,
@@ -123,11 +124,13 @@ class _WeekDay(NamedTuple):
     pop: float
     # Every text of its own summary, empty when that failed
     texts: set
-    # The strongest fog, smoke, mist or haze, the strongest wind and the main
-    # precipitation of the summary, or None
+    # The strongest fog, smoke, mist or haze and the strongest wind of the summary, or None
     visibility_text: str | None
     wind_text: str | None
+    # The main precipitation the summary states, and the sleet or freezing rain beside it,
+    # or None
     main_text: str | None
+    icy_text: str | None
     has_storms: bool
     # Whether it is likely to reach the daily accumulation that counts
     reaches_limit: bool
@@ -153,7 +156,17 @@ def _read_day(index, name, day):
 
     said = list(leaves(day.get("summaryText")))
     texts = set(said)
-    stated = [text for text in said if text in PRECIPITATION_TEXTS]
+    hedged = texts & POSSIBLE_PRECIPITATION_TEXTS
+    # "Possible flurries and rain" states nothing, though its second type isn't hedged;
+    # "light rain, with possible thunderstorms" states the rain
+    is_only_possible = not hedged <= {"possible-thunderstorm"}
+    stated = [
+        text
+        for text in said
+        if text in PRECIPITATION_TEXTS
+        and (text == "thunderstorm" or not is_only_possible)
+    ]
+    main_text, icy_text = _precipitation_stated(said, stated)
     visibility_text = _strongest_said(texts, VISIBILITY_TEXTS)
     wind_text = _strongest_said(texts, WIND_TEXTS)
 
@@ -162,13 +175,7 @@ def _read_day(index, name, day):
     # on the day before, unlike the midnight totals, and its icon can be the wind's or the
     # fog's. A day that only says "possible" also has to reach the daily accumulation.
     if texts:
-        # "Possible flurries and rain" is only possible, though its second type isn't
-        # hedged; "light rain, with possible thunderstorms" is certain, as is any day with
-        # certain thunderstorms
-        hedged = texts & POSSIBLE_PRECIPITATION_TEXTS
-        is_certain = bool(stated) and (
-            "thunderstorm" in stated or hedged <= {"possible-thunderstorm"}
-        )
+        is_certain = bool(stated)
         is_wet = is_certain or (reaches_limit and bool(hedged))
     else:  # The day's text generation failed
         is_certain = True
@@ -183,25 +190,38 @@ def _read_day(index, name, day):
         texts=texts,
         visibility_text=visibility_text,
         wind_text=wind_text,
-        main_text=_main_precipitation(said),
+        main_text=main_text,
+        icy_text=icy_text,
         has_storms="thunderstorm" in texts or day["icon"] == "thunderstorm",
         reaches_limit=reaches_limit,
         is_wet=is_wet,
         is_certain=is_certain,
         is_trace=not reaches_limit
-        and _is_trace(day, stated, has_other=bool(visibility_text or wind_text)),
+        and _is_trace(
+            day,
+            stated,
+            has_other=bool(visibility_text or wind_text),
+        ),
     )
 
 
-def _main_precipitation(said):
-    """The main precipitation of a day's summary, from its texts in order, or None. Its
-    main type comes first; the expected amount after it ("1-3 cm of snow") names a type
-    without its intensity."""
+def _precipitation_stated(said, stated):
+    """
+    The main precipitation a day's summary states and the sleet or freezing rain beside
+    it, or None. The main type comes first; the expected amount after it ("1-3 cm of
+    snow") names a type without its intensity.
+
+    Parameters:
+    - said (list): The texts of the summary, in order.
+    - stated (list): Those that state precipitation.
+    """
     before_amount = takewhile(lambda text: text != "of-expected", said)
-    stated = [text for text in before_amount if text in PRECIPITATION_TEXTS]
+    texts = [text for text in before_amount if text in stated]
     # "Thunderstorms and heavy snow" is a day of heavy snow
-    beside_storm = [text for text in stated if text != "thunderstorm"]
-    return (beside_storm or stated or [None])[0]
+    beside_storm = [text for text in texts if text != "thunderstorm"]
+    main_text = (beside_storm or texts or [None])[0]
+    icy_text = next((text for text in beside_storm[1:] if text in ICY_TEXTS), None)
+    return main_text, icy_text
 
 
 def _is_trace(day, stated, has_other):
@@ -331,13 +351,17 @@ def _days_with(text, text_by_day):
 
 def _days_by_type(days):
     """The days of each precipitation type, so that rain on some days and snow on others
-    are said apart. Three types are mixed precipitation on all of them."""
+    are said apart, and a day of rain and freezing rain counts for both. When the days
+    have three main types it is mixed precipitation on all of them."""
     by_type = {}
+    main_types = set()
     for day in days:
         # The main type of the summary, which can differ from the midnight totals'
-        by_type.setdefault(
-            PRECIP_TYPE_OF.get(day.main_text, day.precip_type), []
-        ).append(day)
+        main_type = PRECIP_TYPE_OF.get(day.main_text, day.precip_type)
+        by_type.setdefault(main_type, []).append(day)
+        main_types.add(main_type)
+        if day.icy_text:
+            by_type.setdefault(PRECIP_TYPE_OF[day.icy_text], []).append(day)
     # Days without a known type go with the first other one; they can be included because
     # their daily icon shows precipitation
     unknown = by_type.pop(PRECIP_TYPES["none"], [])
@@ -345,9 +369,19 @@ def _days_by_type(days):
         first_type = next(iter(by_type), PRECIP_TYPES["none"])
         known = by_type.get(first_type, [])
         by_type[first_type] = [day for day in days if day in (*known, *unknown)]
-    if len(by_type) >= WEEK_MIXED_PRECIP_MIN_TYPES:
+    main_types.discard(PRECIP_TYPES["none"])
+    # Rain, snow and an hour of freezing rain beside one of them still are three sentences
+    if (
+        len(main_types) >= WEEK_MIXED_PRECIP_MIN_TYPES
+        or len(by_type) > WEEK_MAX_SENTENCES
+    ):
         return {PRECIP_TYPES["mixed"]: days}
     return by_type
+
+
+def _is_beside(day, precip_type):
+    """Whether a type is the sleet or freezing rain beside the main one of a day."""
+    return PRECIP_TYPE_OF.get(day.icy_text) == precip_type
 
 
 def _week_precip_text(days, any_certain, precip_type):
@@ -365,7 +399,10 @@ def _week_precip_text(days, any_certain, precip_type):
     # The strongest text of the days' own summaries. The midnight totals can hold a rate
     # of another day's night or of an hour that is only possible. A day without a summary,
     # or one that only says "thunderstorms", gives no strength.
-    stated = [day.main_text for day in days if day.main_text]
+    texts = [
+        day.icy_text if _is_beside(day, precip_type) else day.main_text for day in days
+    ]
+    stated = [text for text in texts if text]
     strongest_stated = min(stated, key=PRECIPITATION_TEXTS.index, default=None)
     all_say_it = "thunderstorm" not in stated and all(day.texts for day in days)
     if strongest_stated and all_say_it and precip_type != PRECIP_TYPES["mixed"]:
@@ -422,8 +459,11 @@ def _precipitation(week, icon):
             continue
         seriousness, c_icon = SERIOUSNESS[text], icon_of(text, icon)
         # Certain thunderstorms on enough of the days lead the text and take the icon. On
-        # fewer they follow it as possible thunderstorms.
-        num_storm_days = sum(day.has_storms for day in days)
+        # fewer they follow it as possible thunderstorms. A storm belongs to the main type
+        # of its day, or the week would name it twice.
+        num_storm_days = sum(
+            day.has_storms and not _is_beside(day, precip_type) for day in days
+        )
         if num_storm_days and text != "thunderstorm":
             if num_storm_days >= len(days) * WEEK_THUNDERSTORM_MIN_SHARE:
                 text = ["and", "thunderstorm", text]
@@ -475,23 +515,24 @@ def _summarise_conditions(week, icon):
             break
         conditions.remove(condition)
         sentences = choose_sentences(conditions, len(week), room=len(conditions))
-    # Two types of precipitation, fog and very strong wind can still make four. Fog and
-    # wind then share one: "Foggy on Monday and very windy on Friday." There is no other
-    # way to four: everything milder is gone by now, and each kind of precipitation, fog
-    # and wind has at most one severe condition. So fog and wind both start a sentence.
-    fog_text = None
-    if len(sentences) > WEEK_MAX_SENTENCES:
-        fog = next(sentence for sentence in sentences if sentence[0].text == "fog")
-        sentences.remove(fog)
-        fog_text = say(fog)
-
-    texts = []
-    for sentence in sentences:
-        text = say(sentence)
-        if fog_text and sentence[0].text == "heavy-wind":
-            text = ["and", fog_text, text]
-        texts.append(text)
-    return texts, _week_icon(week, sentences)
+    # Up to three types of precipitation, fog and very strong wind can still make five:
+    # everything milder is gone by now. Fog and wind then share one, "Foggy on Monday and
+    # very windy on Friday.", and if that isn't enough the first two types do.
+    fog, wind = (
+        next((found for found in sentences if found[0].text == text), None)
+        for text in ("fog", "heavy-wind")
+    )
+    wet = [sentence for sentence in sentences if sentence not in (fog, wind)]
+    shared = [[sentence] for sentence in sentences]
+    for pair in ((fog, wind), wet[:2]):
+        if len(shared) > WEEK_MAX_SENTENCES and all(pair):
+            first, second = pair
+            shared.remove([first])
+            shared[shared.index([second])].insert(0, first)
+    texts = [join_with_and([say(sentence) for sentence in group]) for group in shared]
+    # The wind leads the sentence it shares with fog
+    leading = [found for found in sentences if found != fog or [fog] in shared]
+    return texts, _week_icon(week, leading)
 
 
 def _week_icon(week, sentences):

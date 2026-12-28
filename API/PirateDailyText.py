@@ -72,6 +72,7 @@ from API.constants.text_const import (
 )
 from API.PirateConditions import (
     BACKGROUND,
+    ICY_TEXTS,
     MILD,
     SERIOUSNESS,
     SEVERE,
@@ -104,9 +105,6 @@ from API.PirateTextHelper import (
 PARTS_OF_DAY = ("night", "morning", "afternoon", "evening")
 HOURS_PER_PART = 6
 SECONDS_PER_HOUR = 3600
-
-# Sleet and freezing rain as the second type of a summary
-ICY_TEXTS = ("medium-sleet", "medium-freezing-rain")
 
 # %% The hours of a forecast, and what holds in each part of the day
 

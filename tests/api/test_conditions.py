@@ -5,7 +5,7 @@ import random
 
 import pytest
 
-from API.PirateConditions import CONDITIONS, icon_of, leaves
+from API.PirateConditions import CONDITIONS, PRECIP_TEXTS, icon_of, leaves
 from API.PirateDailyText import calculate_day_text
 from API.PirateText import calculate_text
 from API.PirateWeeklyText import calculate_weekly_text
@@ -104,7 +104,13 @@ SEVERE_HOURS = (
             "iceIntensity": 0.5,
             "iceAccumulation": 0.5,
         },
-        {"very-light-freezing-rain", "light-freezing-rain"},
+        # Beside rain it is the second type, which has no strength
+        {
+            "very-light-freezing-rain",
+            "light-freezing-rain",
+            "medium-freezing-rain",
+            "mixed-precipitation",
+        },
     ),
 )
 PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
@@ -115,6 +121,13 @@ OTHER_WEATHER = (
     {"windSpeed": 12.0},
     {"windSpeed": 1.0, "visibility": 3000, "dewPoint": 23.0},
     {"visibility": 3000, "dewPoint": 10.0},
+    {**LIKELY_RAIN, "rainIntensity": 0.5, "liquidAccumulation": 0.5},
+    {
+        "precipType": "snow",
+        "precipProbability": 0.15,
+        "snowIntensity": 2.0,
+        "snowAccumulation": 2.0,
+    },
     {
         "precipType": "rain",
         "precipProbability": 0.15,
@@ -148,7 +161,7 @@ def _parts_named(text, wanted):
     kind, said, *names = text
     if kind == "accompanied-by":
         # "Rain in the evening, with thunderstorms": a bare storm has the parts of the rain
-        if names[0] in wanted:
+        if isinstance(names[0], str) and names[0] in wanted:
             return _parts_named(said, set(leaves(said)))
         return _parts_named(said, wanted) | _parts_named(names[0], wanted)
     if kind in ("sentence", "multiple-sentences", "and"):
@@ -168,13 +181,40 @@ def _parts_named(text, wanted):
     return set(parts) or set(range(4))
 
 
+def _week_with(day_text, hours, index):
+    """A dry week but for one day with these hours. Its chance and amounts are those of
+    the calendar day, which can be likelier than the hours from 06:00 its text is about."""
+    week = [
+        {
+            "time": BASE_TIME + day * 24 * HOUR,
+            "icon": "clear-day",
+            "precipType": "none",
+            "precipProbability": 0.0,
+            "liquidAccumulation": 0.0,
+            "snowAccumulation": 0.0,
+            "iceAccumulation": 0.0,
+            "temperatureHigh": 20.0,
+            "summaryText": ["for-day", "clear"],
+        }
+        for day in range(8)
+    ]
+    for key in ("liquidAccumulation", "snowAccumulation", "iceAccumulation"):
+        week[index][key] = sum(hour[key] for hour in hours)
+    week[index].update(precipType="rain", precipProbability=0.33, summaryText=day_text)
+    return week
+
+
 def test_severe_weather_is_always_said():
     """The promise of the summaries: very strong wind, dense fog, a certain thunderstorm,
     freezing rain and heavy rain or snow are said from a single hour on and of the right
     part of the day, whatever else happens. "Drizzle and windy" for a day with a
-    hurricane's gusts, or a storm named in the wrong half of the day, is the failure to
-    prevent."""
-    for seed in range(400):
+    hurricane's gusts, a storm named in the wrong half of the day, or a week that only
+    says "Light rain" of a day of rain and freezing rain, is the failure to prevent.
+
+    Nor is anything made worse than it is: precipitation that is only possible isn't
+    certain in the week."""
+    certain_precipitation = {text for texts in PRECIP_TEXTS.values() for text in texts}
+    for seed in range(800):
         hours, severe_hours, expected = _day_with_a_severe_hour(seed)
         severe_parts = {index // 6 for index in severe_hours}
 
@@ -192,7 +232,6 @@ def test_severe_weather_is_always_said():
         assert expected & set(leaves(next_24_hours)), seed
         hour_text, _ = calculate_text(hours[severe_hours[0]], True, "hour")
         assert expected & set(leaves(hour_text)), seed
-
         # Lightning makes a thunderstorm of any precipitation and hides nothing severe
         severe_hour = hours[severe_hours[0]]
         text, _ = calculate_text(severe_hour, True, "current", lightning_nearby=True)
@@ -201,19 +240,8 @@ def test_severe_weather_is_always_said():
         # A week of rain with few storms calls them possible
         if "thunderstorm" in expected:
             expected = expected | {"possible-thunderstorm"}
-        week = [
-            {
-                "time": BASE_TIME + index * 24 * HOUR,
-                "icon": "clear-day",
-                "precipType": "none",
-                "precipProbability": 0.0,
-                "liquidAccumulation": 0.0,
-                "snowAccumulation": 0.0,
-                "iceAccumulation": 0.0,
-                "temperatureHigh": 20.0,
-                "summaryText": day_text if index == seed % 8 else ["for-day", "clear"],
-            }
-            for index in range(8)
-        ]
+        week = _week_with(day_text, hours, seed % 8)
         week_text, _ = calculate_weekly_text(week, "UTC")
         assert expected & set(leaves(week_text)), seed
+        if all(hour["precipProbability"] < 0.25 for hour in hours):
+            assert certain_precipitation.isdisjoint(leaves(week_text)), seed

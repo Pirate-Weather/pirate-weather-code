@@ -183,6 +183,9 @@ PRECIP_TEXTS = {
     PRECIP_TYPES["mixed"]: ("mixed-precipitation",) * 4,
 }
 
+# Sleet and freezing rain as the second type of a day
+ICY_TEXTS = ("medium-sleet", "medium-freezing-rain")
+
 SERIOUSNESS = {text: row[0] for text, row in CONDITIONS.items()}
 
 
