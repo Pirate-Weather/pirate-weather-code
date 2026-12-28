@@ -19,7 +19,7 @@ numpy==2.5.3
 nwswx==0.1.2
 obstore==0.12.1
 pandas==3.1.2
-pyarrow==26.0.1
+pyarrow==27.0.0
 python-dotenv==1.2.4
 pykml==0.2.0
 rioxarray==0.25.3
